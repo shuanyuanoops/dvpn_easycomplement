@@ -94,6 +94,7 @@ func main() {
 	echConfigPath := flag.String("ech-config", "", "ECHConfigList file for TLS ECH")
 	usageOut := flag.String("usage-out", "", "write periodic client-signed usage grants here")
 	usageEpoch := flag.Int64("usage-epoch", 1, "usage epoch")
+	singleMode := flag.Bool("single", false, "single-layer payload encrypted to exit (no per-hop onion)")
 	flag.Parse()
 
 	var clientIP4 [4]byte
@@ -420,13 +421,20 @@ func main() {
 				log.Printf("tun packet %d > payload %d, dropping", n, payloadSize)
 				continue
 			}
-			cell, err := onion.Build(path, buf[:n], keys, *cellSize)
+			var cell []byte
+			typ := frame.TypeForward
+			if *singleMode {
+				cell, err = handshake.SealPayload(keys[path[len(path)-1]], buf[:n])
+				typ = frame.TypeSingle
+			} else {
+				cell, err = onion.Build(path, buf[:n], keys, *cellSize)
+			}
 			if err != nil {
-				log.Printf("onion build: %v", err)
+				log.Printf("build: %v", err)
 				continue
 			}
 			seq++
-			out, err := frame.Encode(cell, *frameSize, frame.TypeForward, tag, seq)
+			out, err := frame.Encode(cell, *frameSize, typ, tag, seq)
 			if err != nil {
 				log.Printf("frame encode: %v", err)
 				continue
@@ -446,12 +454,19 @@ func main() {
 				binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
 				binary.BigEndian.PutUint64(payload[8:16], uint64(sent))
 
-				cell, err := onion.Build(path, payload, keys, *cellSize)
+				var cell []byte
+				typ := frame.TypeForward
+				if *singleMode {
+					cell, err = handshake.SealPayload(keys[path[len(path)-1]], payload)
+					typ = frame.TypeSingle
+				} else {
+					cell, err = onion.Build(path, payload, keys, *cellSize)
+				}
 				if err != nil {
 					log.Fatal(err)
 				}
 				seq++
-				out, err := frame.Encode(cell, *frameSize, frame.TypeForward, tag, seq)
+				out, err := frame.Encode(cell, *frameSize, typ, tag, seq)
 				if err != nil {
 					log.Fatal(err)
 				}

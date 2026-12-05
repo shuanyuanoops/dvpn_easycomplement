@@ -72,8 +72,9 @@ python3 -m http.server 8080 --bind 10.99.0.1 --directory "$ROOT" \
 PIDS+=($!)
 
 echo "== client in client netns =="
+SINGLE_FLAG="${SINGLE_FLAG:-}"
 nsenter -t "$CLIENT_NS_PID" -n "$TMP/client" \
-	-tun -tun-name dvpn0 -tun-ip 10.99.0.2/24 -tun-mtu 800 \
+	-tun -tun-name dvpn0 -tun-ip 10.99.0.2/24 -tun-mtu 800 $SINGLE_FLAG \
 	-entry 10.200.0.1:17101 -path entry-0,middle-0,exit-0 \
 	-id-entry "$TMP/entry.id" -id-middle "$TMP/middle.id" -id-exit "$TMP/exit.id" \
 	> "$TMP/client.log" 2>&1 &

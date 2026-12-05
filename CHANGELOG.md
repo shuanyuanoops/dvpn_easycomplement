@@ -11,6 +11,24 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.31.0] - 2026-12-05
+
+### Added
+- Real-UDP `-single` mode: client encrypts payload once to the exit; entry/middle
+  forward the opaque ciphertext using the next-hop learned during handshake.
+- Frame `TypeSingle`; relay stores `routeNext[tag]` from the handshake, so
+  entry/middle do not need per-hop payload keys in this mode.
+- `SINGLE_FLAG=-single bash scripts/run_tun_lab.sh` demonstrates HTTP through
+  the single-layer path.
+
+### Measured
+- TUN lab single mode returns the HTTP directory listing; onion mode still
+  passes.
+
+### Limits
+- Client still knows the full path in both modes; route blob is still simulated.
+- Single mode keeps per-hop handshake keys but only uses the exit key for payload.
+
 ## [0.30.0] - 2026-12-05
 
 ### Added

@@ -319,6 +319,8 @@ func main() {
 	keys := newKeyStore()
 	replyKeys := newKeyStore()
 	hsNonces := newKeyStore()
+	var routeMu sync.Mutex
+	routeNext := map[uint64]model.NodeID{}
 	tr := newTracker(*id, identityPub, identityPriv)
 	if *controlAddr != "" {
 		tr.serve(*controlAddr)
@@ -438,7 +440,7 @@ func main() {
 			log.Printf("bad frame: %v", err)
 			continue
 		}
-		if typ == frame.TypeForward {
+		if typ == frame.TypeForward || typ == frame.TypeSingle {
 			tr.recv(tag, seq, len(inner))
 		}
 
@@ -487,6 +489,9 @@ func main() {
 				continue
 			}
 			keys.set(tag, sessionKey)
+			routeMu.Lock()
+			routeNext[tag] = hop
+			routeMu.Unlock()
 			tr.sender(st.OutTag, *id, string(hop))
 			nextHopAddr, ok := rt.resolve(hop)
 			if !ok {
@@ -538,6 +543,85 @@ func main() {
 		}
 		if key == nil {
 			log.Printf("no key for tag %d", tag)
+			continue
+		}
+
+		if typ == frame.TypeSingle {
+			if isExit {
+				plain, err := handshake.OpenPayload(key, inner)
+				if err != nil {
+					log.Printf("single decrypt: %v", err)
+					continue
+				}
+				pkt := plain
+				if n := ipLen(pkt); n > 0 {
+					pkt = pkt[:n]
+				}
+				if tunDev != nil {
+					if _, err := tunDev.Write(pkt); err != nil {
+						log.Printf("tun write: %v", err)
+						continue
+					}
+					if cip := clientIPs[tag]; cip != nil {
+						tunMu.Lock()
+						us := tunStats[cip.String()]
+						us.bytes += int64(len(pkt))
+						us.packets++
+						tunStats[cip.String()] = us
+						tunMu.Unlock()
+					}
+					rk := replyKeys.get(tag)
+					if rk != nil {
+						tunMu.Lock()
+						tunPeers[tag] = tunPeer{addr: st.Prev, key: rk, tag: tag, ip: clientIPs[tag]}
+						tunMu.Unlock()
+					}
+					continue
+				}
+				if dest == nil {
+					log.Printf("no -dest configured, dropping single payload")
+					continue
+				}
+				if _, err := conn.WriteToUDP(pkt, dest); err != nil {
+					log.Printf("write dest: %v", err)
+					continue
+				}
+				bytesOut.Add(uint64(len(pkt)))
+				rk := replyKeys.get(tag)
+				if rk == nil {
+					continue
+				}
+				enc, err := handshake.SealPayload(rk, pkt)
+				if err == nil {
+					out, err := frame.Encode(enc, *frameSize, frame.TypeReply, tag, 0)
+					if err == nil {
+						conn.WriteToUDP(out, st.Prev)
+						replyOut.Add(uint64(len(out)))
+					}
+				}
+				continue
+			}
+			routeMu.Lock()
+			nextID, ok := routeNext[tag]
+			routeMu.Unlock()
+			if !ok {
+				log.Printf("no single route for tag %d", tag)
+				continue
+			}
+			nextAddr, ok := rt.resolve(nextID)
+			if !ok {
+				continue
+			}
+			tr.sent(st.OutTag, seq, len(inner))
+			out, err := frame.Encode(inner, *frameSize, frame.TypeSingle, st.OutTag, seq)
+			if err != nil {
+				continue
+			}
+			if _, err := conn.WriteToUDP(out, nextAddr); err != nil {
+				log.Printf("single forward: %v", err)
+				continue
+			}
+			bytesOut.Add(uint64(len(out)))
 			continue
 		}
 

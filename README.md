@@ -23,6 +23,7 @@ go run ./cmd/tunnelsim          # client 只知道 entry，逐跳扩展 3 个密
 go run ./cmd/tunnelsim -routeblob -threshold 2  # route blob + 2-of-3 门限模拟
 go run ./cmd/settle             # 客户端签 grant -> 节点 claim 封顶 demo
 # 集群脚本还会跑 cmd/linkaudit：逐链路双签 + 随机 challenge
+SINGLE_FLAG=-single bash scripts/run_tun_lab.sh  # 单层模式：payload 只加密到 exit
 # TUN 模式（需要 root/TUN 权限）：
 #   client -tun -tun-name dvpn0 ... ; exit relay -tun -tun-name dvpn1 ...
 ```

@@ -36,6 +36,7 @@
 | v0.28 | telescoping 模拟数据面（client 只知道 entry） | `cmd/tunnelsim` |
 | v0.29 | blind pickup（board 不存 client 身份） | `internal/assign`、`TestAnonymousPickupHidesClient` |
 | v0.30 | route blob + 2-of-3 门限模拟、CLI 开关 | `internal/assign/routeblob.go`、`cmd/tunnelsim` |
+| v0.31 | 真实 UDP 单层 `-single` 模式（payload 只加密到 exit） | `cmd/client`、`cmd/relay`、`run_tun_lab.sh` |
 
 全量：`go test ./...` 通过。
 

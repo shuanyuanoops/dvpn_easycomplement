@@ -10,6 +10,7 @@ const (
 	TypeReply     byte = 1
 	TypeHandshake byte = 2
 	TypeAck       byte = 3
+	TypeSingle    byte = 4
 	HeaderSize         = 19 // 2 length + 1 type + 8 tag + 8 seq
 )
 
