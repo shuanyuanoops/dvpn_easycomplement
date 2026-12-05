@@ -201,7 +201,16 @@ client -> 自己套洋葱
 - **blind pickup**：client 拿一个 pickup secret，board 只存 `H(secret) -> ticket`，不存 client 身份；
 - 100 relay / 1000 client 模拟：987/1000 不同路径，0 重复 ID，100% AS 不同。
 
-blind pickup 的代码在 `internal/assign` 的 `AssignAnonymous`/`Pickup`；测试确认 board 只存 hash、不存 raw secret。注意：board 仍然知道 ticket 的完整路径，只是不知道“哪个 client 拿了它”；要连路径也隐藏，需要 route blob + shuffle/门限。
+blind pickup 的代码在 `internal/assign` 的 `AssignAnonymous`/`Pickup`；测试确认 board 只存 hash、不存 raw secret。注意：board 仍然知道 ticket 的完整路径，只是不知道“哪个 client 拿了它”。
+
+`internal/assign/routeblob.go` 另有 route blob + 2-of-3 Shamir 模拟：
+
+- `PackRoute` 把 entry/middle/exit 段逐层加密，client 只拿到外层 blob；
+- entry 解自己段得到 middle，middle 解出 exit，exit 解出 dest；
+- `SealThreshold`/`OpenThreshold` 用 2-of-3 分享包住 blob；
+- `cmd/tunnelsim -routeblob -threshold 2` 演示开关。
+
+这些仍没有接真实 UDP。
 
 **但 board 仍持有完整 ticket**；没有 Neff shuffle，没有门限解密。client 只拿 entry 后，真实数据面还没接。
 

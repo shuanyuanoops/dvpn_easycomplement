@@ -11,6 +11,20 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.30.0] - 2026-12-05
+
+### Added
+- `internal/assign/routeblob.go`: layered route blob (entry/middle/exit segments
+  encrypted per hop); client only carries the outer blob.
+- 2-of-3 Shamir secret sharing over GF(256); `SealThreshold`/`OpenThreshold`
+  wrap the blob under a package key.
+- `cmd/tunnelsim -routeblob -threshold 2` toggle; default remains telescope.
+- Tests: hop-by-hop route opening, threshold reopen with any 2 shares.
+
+### Limits
+- Simulation only; not wired into real UDP transport.
+- Board still stores the full ticket; route blob currently built outside board.
+
 ## [0.29.0] - 2026-12-05
 
 ### Added
