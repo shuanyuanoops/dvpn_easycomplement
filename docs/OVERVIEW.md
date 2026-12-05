@@ -10,6 +10,15 @@
 
 ---
 
+## 0.1 项目目标（以此为准）
+
+**不是复现 TorPath。** 目标是做一个综合实现：
+
+- 让中间节点尽可能少知道信息，同时还能完成传输；
+- 不追求论文里所有密码学组件；
+- Neff shuffle、门限解密、commit/reveal 这些可以借鉴，但只在它们真正改善“中间节点知道多少”时采用；
+- 当前真实传输仍是 controller 分配 + client 知道三跳；分布式选路是模拟，不是最终形态。
+
 ## 0. 一分钟版本
 
 - **真实数据面**：client TUN → TLS 网关 → entry → middle → exit → exit TUN / NAT。用 UDP 洋葱、X25519 会话密钥、AES-GCM、per-hop tag、seq。
@@ -82,6 +91,12 @@
 ---
 
 ## 3. 真实传输：一条数据怎么走
+
+### 3.0 为什么用 UDP
+
+- 隧道本身不做可靠传输，避免 TCP-over-TCP 的头阻塞；
+- 丢包交给两端 TCP/QUIC 或应用处理；
+- 代价是 UDP 可能被封锁，需要 TCP fallback（当前没做）。
 
 ### 3.1 拓扑
 
@@ -355,6 +370,29 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 8. **“洋葱是 t-of-n”**：不是。是分层加密 + 源路由；t-of-n 是论文里 assignment server 的门限解密。
 
 ---
+
+## 11.1 失败模式
+
+| 失败 | 现象 | 当前处理 |
+|---|---|---|
+| 帧长度错 | relay 丢包 | 丢弃并日志 |
+| GCM 校验失败 | relay 丢包 | 丢弃 |
+| next hop 不匹配 | relay 丢弃 | 丢弃 |
+| UDP 丢包 | 收不到 | 由两端 TCP/QUIC 处理；计费需容忍 |
+| relay 挂 | 路径断 | 重新选路（未做） |
+| 收据不符 | 审计失败 | 标记/罚没（链是模拟） |
+
+## 11.2 更硬但当前不做的方案
+
+- TEE 计数器：信任硬件，侧信道风险；
+- 逐包票据（Orchid/HOPR）：支付与转发绑定，开销大；
+- ZK 计量证明：证明计数一致，电路复杂；
+- DKG + Neff shuffle：无可信 dealer 的门限解密 + 可洗牌；
+- 真实混网/cover traffic：抗时序，延迟高；
+- TCP fallback / 多路径；
+- 真实链上结算。
+
+这些不是做不到，是当前不做；报告里要写清 trade-off。
 
 ## 12. 下一步的选择
 

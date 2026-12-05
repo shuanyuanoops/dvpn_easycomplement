@@ -87,7 +87,7 @@ internal/onion/    AES-GCM 洋葱信元（build/peel）
 internal/model/    Node, Circuit, Packet, Receipt
 internal/sim/      事件循环、链路、计量、审计
 scripts/           run_local.sh
-docs/              ENGINEERING.md（设计文档）
+docs/              OVERVIEW/DESIGN/PRIVACY（总览/设计/隐私边界）
 STATUS.md          当前状态/指标/限制
 docs/DESIGN.md     设计说明：选路/握手/sessionKey/洋葱/收据/链
 docs/OVERVIEW.md   全项目总览：真实/仿真/原型/链/状态矩阵
