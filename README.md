@@ -1,6 +1,8 @@
 # dvpn-sim
 
-3-hop dVPN 仿真骨架。Go 标准库，无第三方依赖。
+3-hop dVPN 原型（仿真 + 本机真实 UDP/TUN demo）。Go 标准库为主。
+
+完整说明（所有模块、状态、边界）：[docs/OVERVIEW.md](docs/OVERVIEW.md)。
 
 ## 运行
 
@@ -51,7 +53,7 @@ go test ./...
 - **X25519 握手 + 身份绑定**：Ed25519 身份签 X25519 公钥；exit 回 ACK，失败重试。
 - **反向加密**：exit 用握手带回的 reply key 加密回复。
 - **seq 防重放**：relay 按 tag 拒绝重复/旧包。
-- **交叉签 + 挑战**（仿真）：相邻 hop 双签链路收据；每包 hash + 随机抽查。
+- **交叉签 + 挑战**：相邻 hop 双签链路收据；每包 hash + 随机抽查；仿真和真传输都有。
   - 每跳只解一层，只知道下一跳；出口才知道 `dest`。
   - 交换节点看不到最终目标；只有出口看到。
 - 每个包按链路延迟 + 串行化时间推进；链路有排队（`nextFree`）。
@@ -64,13 +66,13 @@ go test ./...
   - `-dns local`：模拟本地解析，`local_dns_leaks` 计数（泄漏）。
 - 知识矩阵：C/E/M/X/D 各自能看到什么。
 
-## 已知限制（下一轮补）
+## 已知限制（当前）
 
-- 电路密钥由模拟器预共享，还没有 X25519 电路建立。
-- 收据是单方签 + 链，不是相邻节点交叉签。
-- 审计是“读数比对”，不是随机数据挑战。
-- 没有 E+X 关联实验、padding、质押账本/结算。
-- 签名/验签做了，但收据没有在审计里验签。
+- 真实传输的 client 仍知道完整三跳；`internal/assign`/`tunnelsim` 只是模拟，未接真实 UDP。
+- 链是独立模拟；controller 读本地 `relays.json`，收据不上链。
+- NAT demo 是假 WAN；TLS 证书自签 + `-tls-insecure`；没有 cover/PKI/REALITY。
+- `linkaudit` 在真实传输里精确比对，没有丢包容忍。
+- 完整清单和“哪些是模拟”见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。
 
 ## 目录
 
@@ -88,6 +90,7 @@ scripts/           run_local.sh
 docs/              ENGINEERING.md（设计文档）
 STATUS.md          当前状态/指标/限制
 docs/DESIGN.md     设计说明：选路/握手/sessionKey/洋葱/收据/链
+docs/OVERVIEW.md   全项目总览：真实/仿真/原型/链/状态矩阵
 docs/PRIVACY.md    隐私声明与边界（明确降级）
 internal/chain/     模拟链（注册/质押/结算/罚没）
 internal/merkle/    收据 Merkle root / proof

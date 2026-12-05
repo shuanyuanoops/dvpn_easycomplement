@@ -1,4 +1,4 @@
-# 项目状态（截至 v0.10.0）
+# 项目状态（截至 v0.28.0）
 
 ## 已完成
 
@@ -54,12 +54,11 @@ go run ./cmd/chain` → `results/bench.csv`。
 
 ## 已知限制
 
-- 集群 demo 有 2 个 entry / 2 个 middle / 2 个 exit，controller 随机分配；controller 只监听本地、无鉴权。
-- 真传输有身份绑定/ACK/反向加密/seq；TUN 数据面已跑通；逐链路双签/挑战已进真传输。
-- 挑战只能抓“没转发”，抓不到“转了却多报字节”；后者靠交叉签字节比对。
-- tag 表没有 idle 过期。
-- cover 是合成观测，不是真实 cover 流量。
-- 没做 ECH 真实集成、TCP fallback、多路径、TEE、ZK、真实链。
+- 真实传输 client 仍知道完整三跳；`internal/assign`/`tunnelsim` 只是模拟。
+- 链未接真实传输；controller 读本地 JSON，收据不上链。
+- NAT 是假 WAN；TLS 自签 + `-tls-insecure`；无 cover/PKI/REALITY。
+- `linkaudit` 精确比对，无丢包容忍。
+- 完整状态矩阵见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。
 
 ## 命令
 
@@ -74,7 +73,8 @@ bash scripts/run_local.sh
 
 ## 下一步
 
-1. tag idle timeout。
-2. 真传输上的交叉签/挑战。
-3. 真实 trace（包长/时序）替代合成观测。
-4. 报告/图表。
+1. 把 telescoping 接进真实 UDP transport（client 只知道 entry）。
+2. 完整 TorPath（shuffle + 门限）或链接入。
+3. 真实公网出口/cover/PKI。
+
+详见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。

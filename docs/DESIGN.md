@@ -2,6 +2,8 @@
 
 这份文档解释“现在到底怎么工作、为什么这么设计、哪些还没做”。不是论文，是给实现和答辩用的底稿。
 
+> 全项目总览（真实/仿真/原型/链/状态矩阵）以 [OVERVIEW.md](OVERVIEW.md) 为准。
+
 ## 1. 拓扑和角色
 
 ```
@@ -196,9 +198,10 @@ TLS 只保护 client→gateway，不保护 middle/exit 之间的 UDP 洋葱。
 
 ## 11. 当前边界
 
-- 多客户端：exit 已按内层 IP 分流，但双客户端 e2e 还没跑；
-- 公网出口：没有 NAT/代理，只有 exit TUN 本地 HTTP；
-- 计费：邻居双签 + 精确比对，没有客户端签用量；
+- 多客户端：exit 已按内层 IP 分流，双客户端 `run_multi.sh` 已验证；
+- 公网出口：`run_nat.sh` 用假 WAN 验证了转发+MASQUERADE；真实公网未做；
+- 计费：逐链路双签 + 挑战；客户端签 grant/exit 签 claim 已接入；真实丢包容忍未做；
 - 链：模拟，未接真传输；
+- 选路：真实传输仍由单 controller 分配且 client 知道三跳；`internal/assign` 是模拟；
 - 流量分析：没有 cover/padding；
 - 身份：TOFU + 自签证书。
