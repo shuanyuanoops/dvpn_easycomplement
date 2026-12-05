@@ -11,6 +11,19 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.29.0] - 2026-12-05
+
+### Added
+- Blind pickup in `internal/assign`: `AssignAnonymous` returns a pickup secret;
+  the board stores only `H(secret) -> ticket`, not the secret or client identity.
+- `Pickup(secret)` returns the client view; wrong secret is denied.
+- Tests: pickup works, wrong secret fails, board stores only the hash and the
+  anonymous view has no middle/exit fields.
+
+### Limits
+- Board still knows each ticket's path; only the client identity is hidden.
+- Route blob (encrypted per-hop next-hop) and shuffle/threshold are next.
+
 ## [0.28.0] - 2026-11-28
 
 ### Added

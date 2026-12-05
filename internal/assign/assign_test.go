@@ -1,6 +1,7 @@
 package assign
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -610,5 +611,51 @@ func TestAssignConcurrent(t *testing.T) {
 	}
 	if got := board.Metrics().Circuits; got != clients {
 		t.Fatalf("Circuits = %d, want %d", got, clients)
+	}
+}
+
+func TestAnonymousPickupHidesClient(t *testing.T) {
+	board := newTestBoard(t, rolePool(), false, 7, 16)
+	view, err := board.AssignAnonymous()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Entry.ID == "" || view.Token == "" || view.Pickup == "" {
+		t.Fatalf("incomplete view: %+v", view)
+	}
+	got, err := board.Pickup(view.Pickup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Entry.ID != view.Entry.ID || got.Token != view.Token {
+		t.Fatalf("pickup=%+v want entry=%s token=%s", got, view.Entry.ID, view.Token)
+	}
+	if _, err := board.Pickup("wrong-secret"); err == nil {
+		t.Fatal("wrong pickup secret must fail")
+	}
+
+	// The board stores H(secret), not the secret itself.
+	h := sha256.Sum256([]byte(view.Pickup))
+	board.mu.Lock()
+	_, ok := board.pickups[h]
+	stored := len(board.pickups)
+	board.mu.Unlock()
+	if !ok || stored != 1 {
+		t.Fatalf("pickup hash not stored: ok=%v n=%d", ok, stored)
+	}
+	for k := range board.pickups {
+		if string(k[:]) == view.Pickup {
+			t.Fatal("board stored the raw pickup secret")
+		}
+	}
+
+	// The anonymous view still must not leak middle/exit.
+	b, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if strings.Contains(s, "middle-") || strings.Contains(s, "exit-") {
+		t.Fatalf("anonymous view leaks hop identities: %s", s)
 	}
 }

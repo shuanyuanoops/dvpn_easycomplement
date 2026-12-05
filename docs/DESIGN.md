@@ -61,6 +61,10 @@ exit TUN -> 本地服务，或（将来）公网出口
 **但 board 仍持有完整 ticket**：这是“分布式选择”的第一步，不是完整 TorPath
 （没有 Neff shuffle、没有门限解密）。
 
+已经加了 blind pickup：client 拿到一个 pickup secret，board 只存 `H(secret)`，
+不存 client 身份。它能隐藏“谁拿了哪条 ticket”，但 board 仍知道 ticket 的路径；
+下一步是 route blob（路径段加密，board 看不到明文）和 shuffle/门限。
+
 `internal/assign/telescope.go` 做了 telescoping 模拟：client 只拿 entry，逐跳扩展
 得到 3 个会话密钥，但拿不到 middle/exit 的身份；数据能经过 entry/middle/exit
 解到明文。`cmd/tunnelsim` 演示了这条路径。

@@ -34,6 +34,7 @@
 | v0.26 | 客户端签用量接入 client/exit | `scripts/run_usage.sh` |
 | v0.27 | 3 个 assignment server + 受限 client/relay 视图模拟 | `internal/assign`、`cmd/assignsim` |
 | v0.28 | telescoping 模拟数据面（client 只知道 entry） | `cmd/tunnelsim` |
+| v0.29 | blind pickup（board 不存 client 身份） | `internal/assign`、`TestAnonymousPickupHidesClient` |
 
 全量：`go test ./...` 通过。
 

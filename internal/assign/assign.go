@@ -19,6 +19,7 @@ package assign
 
 import (
 	crand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -183,6 +184,14 @@ type ClientView struct {
 	Token string         `json:"token"`
 }
 
+// AnonymousView is the client-side view for blind pickup. The board stores only
+// PickupHash = H(Pickup), never Pickup or the client's identity.
+type AnonymousView struct {
+	Entry  registry.Relay `json:"entry"`
+	Token  string         `json:"token"`
+	Pickup string         `json:"pickup"`
+}
+
 // Neighbor is one adjacent hop as seen by a relay. Position is the hop's
 // position in the circuit (entry, middle or exit), not its advertised role.
 type Neighbor struct {
@@ -249,6 +258,7 @@ type Board struct {
 	mu      sync.Mutex
 	hops    map[string]hopRef   // hop token -> circuit + position (relay query space)
 	issued  map[string]struct{} // every token ever issued, hop and client
+	pickups map[[32]byte]Ticket // H(pickup secret) -> circuit
 	metrics Metrics
 }
 
@@ -275,6 +285,7 @@ func NewBoard(entry, middle, exit Picker, maxAttempts int) (*Board, error) {
 		maxAttempts: maxAttempts,
 		hops:        make(map[string]hopRef),
 		issued:      make(map[string]struct{}),
+		pickups:     make(map[[32]byte]Ticket),
 	}, nil
 }
 
@@ -387,6 +398,42 @@ func (b *Board) newTokenLocked() (string, error) {
 		}
 	}
 	return "", errors.New("assign: could not allocate a unique circuit token")
+}
+
+// AssignAnonymous returns a client view plus a blind pickup secret. The board
+// stores only H(secret), so a client's identity is not recorded next to the
+// circuit.
+func (b *Board) AssignAnonymous() (AnonymousView, error) {
+	t, err := b.Assign()
+	if err != nil {
+		return AnonymousView{}, err
+	}
+	var raw [32]byte
+	if _, err := crand.Read(raw[:]); err != nil {
+		return AnonymousView{}, err
+	}
+	secret := hex.EncodeToString(raw[:])
+	h := sha256.Sum256([]byte(secret))
+	b.mu.Lock()
+	b.pickups[h] = t
+	b.mu.Unlock()
+	return AnonymousView{Entry: t.Entry, Token: t.clientToken, Pickup: secret}, nil
+}
+
+// Pickup returns the circuit for a pickup secret. The board only sees the
+// secret's hash; it cannot map the request to a client identity.
+func (b *Board) Pickup(secret string) (ClientView, error) {
+	if secret == "" {
+		return ClientView{}, ErrAccessDenied
+	}
+	h := sha256.Sum256([]byte(secret))
+	b.mu.Lock()
+	t, ok := b.pickups[h]
+	b.mu.Unlock()
+	if !ok {
+		return ClientView{}, ErrAccessDenied
+	}
+	return t.ClientView(), nil
 }
 
 // Neighbors returns the adjacent hops of the relay identified by relayID,
