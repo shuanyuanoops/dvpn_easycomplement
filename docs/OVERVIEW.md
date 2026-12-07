@@ -203,6 +203,18 @@ client -> 自己套洋葱
 
 blind pickup 的代码在 `internal/assign` 的 `AssignAnonymous`/`Pickup`；测试确认 board 只存 hash、不存 raw secret。注意：board 仍然知道 ticket 的完整路径，只是不知道“哪个 client 拿了它”。
 
+`internal/torpath` 是按论文结构做的矩阵/path lookup 模拟：
+
+- 每个 client/relay 生成临时 X25519 公钥；
+- 矩阵一行只有 `client/entry/middle/exit` 的临时公钥，没有 ID/地址/AS；
+- path lookup 用 `(owner_pub, to_pub, sealed_ip)` tuple，shuffle 后每个参与者只解自己需要的 tuple；
+- client 只得到 entry IP；relay 只得到相邻 IP；
+- client 用矩阵里的临时公钥 + 自己的私钥算每跳 sessionKey，套三层 onion。
+
+`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
+
+**注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密；单进程 builder 仍知道映射。真实 UDP 还没接。
+
 `internal/assign/routeblob.go` 另有 route blob + 2-of-3 Shamir 模拟：
 
 - `PackRoute` 把 entry/middle/exit 段逐层加密，client 只拿到外层 blob；

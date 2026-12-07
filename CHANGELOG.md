@@ -11,6 +11,22 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.32.0] - 2026-12-07
+
+### Added
+- `internal/torpath`: temporary public-key matrix, simulated 3-pass shuffle,
+  path-lookup tuples, client-only entry IP, relay-only neighbor IPs.
+- Client derives per-hop session keys from matrix temp public keys + its private
+  key; onion data round-trip.
+- `cmd/torpathsim`: 1000 clients / 30 relays matrix + path lookup demo.
+- Tests: matrix leaks no ID/address/AS, client only entry, relay neighbors,
+  data round-trip.
+
+### Limits
+- Shuffle is a simulated random permutation, not Neff; no threshold decryption.
+- Single-process builder still knows the mapping.
+- Not wired into real UDP.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
