@@ -50,6 +50,7 @@
 | v0.42 | 真实 UDP DHT 节点 put/get | `internal/dhtnet`、`run_dht.sh` |
 | v0.43 | DHT Join 引导发现 | `dhtnet.Join`、`TestJoinDiscoversPeers` |
 | v0.44 | DHT demo 只用 bootstrap/join | `run_dht.sh` |
+| v0.45 | 主 client 删除 controller；registry 移入 legacy | `cmd/client`、`legacy/` |
 
 全量：`go test ./...` 通过。
 

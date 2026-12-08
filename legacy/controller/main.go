@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"time"
 
-	"dvpn-sim/internal/registry"
+	"dvpn-sim/legacy/registry"
 )
 
 type assignment struct {

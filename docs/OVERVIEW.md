@@ -320,7 +320,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 | 脚本 | 证明什么 | 用到的组件 |
 |---|---|---|
 | `run_local.sh` | 固定 3 跳 UDP、收据/字节链 | client/relay/sink/audit |
-| `legacy/run_cluster.sh` | 旧 controller 中央分配 demo；不是最终方案 | legacy/controller |
+| `legacy/controller` | 旧中央分配，仅作历史参考；不是最终方案 | legacy/registry |
 | `run_tun_lab.sh` | client TUN → exit TUN → HTTP | TUN |
 | `run_tls.sh` | TLS 1.3 入口 | tlsgate |
 | `run_tls_ech.sh` | TLS 1.3 + ECH | tlsgate/ech |

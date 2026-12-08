@@ -5,7 +5,8 @@ the current architecture.
 
 - `controller/`: central random assignment. It returns the full three-hop path
   to the client and must not be used in the final design.
-- `run_cluster.sh`: demo for the central controller path.
+- `registry/`: the old central relay directory used only by `legacy/controller`.
+  The main client no longer has `-controller`.
 
 Deleted earlier (recover from git history if needed):
 - `internal/assign` board / route blob / telescoping prototypes;

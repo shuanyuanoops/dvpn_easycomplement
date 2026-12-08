@@ -11,6 +11,14 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.45.0] - 2026-12-08
+
+### Changed
+- Main `cmd/client` no longer has `-controller`; it uses a fixed `-path` only.
+- `internal/registry` moved to `legacy/registry`; the central controller/registry
+  are no longer in the main binary path.
+- `run_local` regression still passes; controller is legacy-only.
+
 ## [0.44.0] - 2026-12-08
 
 ### Changed

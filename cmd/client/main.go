@@ -9,9 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -27,7 +25,6 @@ import (
 	"dvpn-sim/internal/model"
 	"dvpn-sim/internal/onion"
 	"dvpn-sim/internal/receipt"
-	"dvpn-sim/internal/registry"
 	"dvpn-sim/internal/transport"
 	"dvpn-sim/internal/tun"
 	"dvpn-sim/internal/usage"
@@ -36,36 +33,8 @@ import (
 // hopFieldSize is the width of a node id in an onion next-hop field.
 const hopFieldSize = 16
 
-// assignment mirrors the controller's GET /assign response.
-type assignment struct {
-	Entry  registry.Relay `json:"entry"`
-	Middle registry.Relay `json:"middle"`
-	Exit   registry.Relay `json:"exit"`
-}
-
-// fetchAssignment asks the controller for a random entry/middle/exit triple.
-func fetchAssignment(base string) (assignment, error) {
-	url := strings.TrimRight(base, "/") + "/assign"
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return assignment{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return assignment{}, fmt.Errorf("GET %s: %s: %s", url, resp.Status, strings.TrimSpace(string(body)))
-	}
-	var a assignment
-	if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
-		return assignment{}, fmt.Errorf("decode %s: %w", url, err)
-	}
-	return a, nil
-}
-
 func main() {
 	entry := flag.String("entry", "127.0.0.1:17001", "entry relay UDP address (fallback when -controller is unset)")
-	controller := flag.String("controller", "", "controller base URL; GET /assign replaces -entry/-path/-id-*")
 	pathStr := flag.String("path", "entry-0,middle-0,exit-0", "comma-separated hop ids (fallback when -controller is unset)")
 	pubEntry := flag.String("pub-entry", "", "entry X25519 public key hex")
 	pubMiddle := flag.String("pub-middle", "", "middle X25519 public key hex")
@@ -107,29 +76,6 @@ func main() {
 	ids := strings.Split(*pathStr, ",")
 	entryAddr := *entry
 	idPaths := []string{*idEntry, *idMiddle, *idExit}
-	if *controller != "" {
-		// The controller assignment replaces -entry/-path/-id-*; the old flags
-		// remain as the non-controller fallback.
-		a, err := fetchAssignment(*controller)
-		if err != nil {
-			log.Fatalf("controller: %v", err)
-		}
-		if a.Entry.Role != string(model.RoleEntry) || a.Middle.Role != string(model.RoleMiddle) || a.Exit.Role != string(model.RoleExit) {
-			log.Fatalf("controller: bad roles entry=%q middle=%q exit=%q", a.Entry.Role, a.Middle.Role, a.Exit.Role)
-		}
-		ids = []string{a.Entry.ID, a.Middle.ID, a.Exit.ID}
-		idPaths = []string{a.Entry.Identity, a.Middle.Identity, a.Exit.Identity}
-		entryAddr = a.Entry.Addr
-		if entryAddr == "" {
-			log.Fatal("controller: empty entry address")
-		}
-		for i, p := range idPaths {
-			if p == "" {
-				log.Fatalf("controller: empty identity path %d", i)
-			}
-		}
-		fmt.Printf("controller assigned entry=%s (%s) middle=%s exit=%s\n", a.Entry.ID, a.Entry.Addr, a.Middle.ID, a.Exit.ID)
-	}
 	if len(ids) != 3 {
 		log.Fatal("-path needs exactly 3 ids")
 	}

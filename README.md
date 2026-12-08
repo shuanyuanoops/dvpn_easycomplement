@@ -10,7 +10,7 @@
 
 ```bash
 bash scripts/run_local.sh       # 固定 3 跳 demo
-# legacy: legacy/run_cluster.sh (central controller, not final)
+# legacy: legacy/controller (central assignment, not final)
 bash scripts/run_tun_lab.sh     # TUN 端到端：client TUN -> 洋葱 -> exit TUN -> HTTP
 bash scripts/run_tls.sh         # TLS 1.3 入口网关
 bash scripts/run_tls_ech.sh     # TLS 1.3 + ECH 入口网关
