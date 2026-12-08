@@ -11,6 +11,17 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.38.0] - 2026-12-08
+
+### Added
+- `Submission` + `PublishSubmissions`: anonymous temporary public keys grouped
+  by role; no relay ID/address/AS/client identity in the submission.
+- `CombineSeed` verifies each share's commit before Lagrange reconstruction.
+
+### Limits
+- Still not Neff shuffle/threshold decryption.
+- Real UDP controller remains central.
+
 ## [0.37.0] - 2026-12-08
 
 ### Added

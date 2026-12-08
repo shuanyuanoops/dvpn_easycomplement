@@ -90,3 +90,35 @@ func TestASPublishMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestTamperedSeedShareFails(t *testing.T) {
+	shares, _ := NewSeedShares(3, 2)
+	shares[0].Y[0] ^= 1
+	if _, err := CombineSeed(shares[:2]); err == nil {
+		t.Fatal("tampered share must fail commit check")
+	}
+}
+
+func TestPublishSubmissions(t *testing.T) {
+	nodes, _ := NewASNodes(3, 2)
+	cp, _ := NewClient("c0", "10.99.0.2")
+	relays := mkRelays(t)
+	subs := []Submission{{Role: 3, Pub: cp.Pub()}}
+	for _, r := range relays {
+		switch {
+		case strings.HasPrefix(r.ID, "entry"):
+			subs = append(subs, Submission{Role: 0, Pub: r.Pub()})
+		case strings.HasPrefix(r.ID, "middle"):
+			subs = append(subs, Submission{Role: 1, Pub: r.Pub()})
+		case strings.HasPrefix(r.ID, "exit"):
+			subs = append(subs, Submission{Role: 2, Pub: r.Pub()})
+		}
+	}
+	n, err := PublishSubmissions(nodes[:2], subs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n.Rows) != 1 {
+		t.Fatalf("rows=%d", len(n.Rows))
+	}
+}

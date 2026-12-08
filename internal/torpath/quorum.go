@@ -100,6 +100,9 @@ func CombineSeed(shares []SeedShare) ([32]byte, error) {
 		if shares[i].T != t {
 			return [32]byte{}, errors.New("torpath: threshold mismatch")
 		}
+		if shares[i].Commit != sha256.Sum256(shares[i].Y[:]) {
+			return [32]byte{}, errors.New("torpath: share commit mismatch")
+		}
 		for j := i + 1; j < len(shares); j++ {
 			if shares[i].X == shares[j].X {
 				return [32]byte{}, errors.New("torpath: duplicate x")
@@ -123,6 +126,37 @@ func CombineSeed(shares []SeedShare) ([32]byte, error) {
 		out[j] = acc
 	}
 	return out, nil
+}
+
+// Submission is one anonymous temporary public key submission. It contains no
+// relay ID, address, AS, or client identity.
+type Submission struct {
+	Role int // 0 entry, 1 middle, 2 exit, 3 client
+	Pub  []byte
+}
+
+// PublishSubmissions groups anonymous submissions by role and publishes a
+// blind matrix. The AS quorum never sees who submitted a key.
+func PublishSubmissions(nodes []ASNode, subs []Submission) (*BlindNetwork, error) {
+	var clients, entries, middles, exits [][]byte
+	for _, s := range subs {
+		if len(s.Pub) != 32 {
+			return nil, errors.New("torpath: submission pub must be 32 bytes")
+		}
+		switch s.Role {
+		case 0:
+			entries = append(entries, s.Pub)
+		case 1:
+			middles = append(middles, s.Pub)
+		case 2:
+			exits = append(exits, s.Pub)
+		case 3:
+			clients = append(clients, s.Pub)
+		default:
+			return nil, errors.New("torpath: bad submission role")
+		}
+	}
+	return PublishMatrix(nodes, clients, entries, middles, exits)
 }
 
 // BuildBlindSeeded pairs temporary public keys using a deterministic seed. The
