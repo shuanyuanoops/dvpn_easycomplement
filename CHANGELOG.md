@@ -11,6 +11,19 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.34.0] - 2026-12-08
+
+### Changed
+- Removed duplicate `internal/assign` board/routeblob/telescope prototypes and
+  their CLIs. `internal/torpath` is the only assignment prototype left.
+- `torpath.Build` (central, identity-aware) is now unexported `buildTest`;
+  `cmd/torpathsim` uses `BuildBlind` with temporary public keys only.
+- Blind path lookup/data round-trip are wired into `torpathsim`.
+
+### Measured
+- `go run ./cmd/torpathsim -clients 1000 -relays 30` passes; matrix rows have
+  no relay IDs/addresses/AS.
+
 ## [0.33.0] - 2026-12-08
 
 ### Added

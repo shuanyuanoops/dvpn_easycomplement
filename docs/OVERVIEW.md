@@ -201,14 +201,14 @@ client -> 自己套洋葱
 
 `cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
 
-**注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密。`torpath.Build` 作为测试 harness 仍拿 relay 对象；`torpath.BuildBlind` 只接受临时公钥，测试确认矩阵里没有 ID/地址/AS。真实 UDP 还没接。
+**注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密。单进程的 `buildTest` 只是测试 harness，已不导出；`cmd/torpathsim` 走 `BuildBlind`，只接受临时公钥，测试确认矩阵里没有 ID/地址/AS。真实 UDP 还没接。
 
 ### 关于“又造一个知道全局的人”
 
 - **relay registry 知道所有 relay 的 ID/地址/长期公钥是正常的**：它只是目录，Tor consensus 也是公开的；
 - 不能让它知道 **临时公钥属于谁**，也不能让它知道 **哪个 client 用了哪条路径**；
 - 所以临时公钥必须和身份解耦、匿名提交；矩阵/公告板只存临时公钥；
-- 当前 `BuildBlind` 是这个方向的最小代码；`Build` 仍是测试 harness，不能当成最终信任模型。
+- 当前 `BuildBlind` 是这个方向的最小代码；`buildTest` 是未导出的测试 harness，不能当成最终信任模型。
 
 ### 4.3 和 TorPath 的区别
 

@@ -36,7 +36,7 @@ func mkRelays(t *testing.T) []*Relay {
 
 func TestMatrixHidesIdentity(t *testing.T) {
 	c, _ := NewClient("c0", "10.99.0.2")
-	n, err := Build([]*Client{c}, mkRelays(t))
+	n, err := buildTest([]*Client{c}, mkRelays(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestMatrixHidesIdentity(t *testing.T) {
 
 func TestPathLookupAndData(t *testing.T) {
 	c, _ := NewClient("c0", "10.99.0.2")
-	n, err := Build([]*Client{c}, mkRelays(t))
+	n, err := buildTest([]*Client{c}, mkRelays(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestPathLookupAndData(t *testing.T) {
 func TestPathLookupRelayNeighbors(t *testing.T) {
 	c, _ := NewClient("c0", "10.99.0.2")
 	rs := mkRelays(t)
-	n, err := Build([]*Client{c}, rs)
+	n, err := buildTest([]*Client{c}, rs)
 	if err != nil {
 		t.Fatal(err)
 	}

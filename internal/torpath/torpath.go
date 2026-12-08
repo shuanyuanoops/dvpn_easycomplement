@@ -82,11 +82,10 @@ type Network struct {
 	byRow   [][3]*Relay
 }
 
-// Build assigns each client a distinct entry/middle/exit (AS-distinct when
-// possible), publishes only temporary public keys, then applies three
-// simulated shuffle passes. This is a prototype: the shuffle is not a Neff
-// proof and there is no threshold decryption yet.
-func Build(clients []*Client, relays []*Relay) (*Network, error) {
+// buildTest is a test/harness-only builder. It still sees relay identities, so
+// production code must use BuildBlind instead. It is unexported to keep the
+// central-knower path out of the public API.
+func buildTest(clients []*Client, relays []*Relay) (*Network, error) {
 	if len(clients) == 0 || len(relays) == 0 {
 		return nil, errors.New("torpath: need clients and relays")
 	}

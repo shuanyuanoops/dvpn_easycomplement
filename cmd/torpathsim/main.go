@@ -31,11 +31,25 @@ func main() {
 		}
 		clients = append(clients, c)
 	}
-	n, err := torpath.Build(clients, relays)
+	var clientPubs, entryPubs, middlePubs, exitPubs [][]byte
+	for _, c := range clients {
+		clientPubs = append(clientPubs, c.Pub())
+	}
+	for _, r := range relays {
+		switch {
+		case len(r.ID) >= 5 && r.ID[:5] == "entry":
+			entryPubs = append(entryPubs, r.Pub())
+		case len(r.ID) >= 6 && r.ID[:6] == "middle":
+			middlePubs = append(middlePubs, r.Pub())
+		case len(r.ID) >= 4 && r.ID[:4] == "exit":
+			exitPubs = append(exitPubs, r.Pub())
+		}
+	}
+	n, err := torpath.BuildBlind(clientPubs, entryPubs, middlePubs, exitPubs)
 	if err != nil {
 		log.Fatal(err)
 	}
-	neigh, err := n.Lookup()
+	neigh, err := n.Lookup(clients, relays)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -43,7 +57,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	got, err := n.PeelData(clients[0].Row, data)
+	got, err := n.PeelData(clients[0], data)
 	if err != nil {
 		log.Fatal(err)
 	}
