@@ -57,6 +57,7 @@
 | v0.49 | 3 个独立 AS share 文件，publish 只合并 | `matrixlab as-share` |
 | v0.50 | 矩阵经 DHT 发布/获取 | `publish/tuple/resolve -dht` |
 | v0.51 | setup 的 tuple/resolve 也走 DHT | `run_matrix_dist.sh` |
+| v0.52 | DHT put 校验/重试；pub 提交仍本地 | `matrixlab` |
 
 全量：`go test ./...` 通过。
 

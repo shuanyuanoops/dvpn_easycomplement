@@ -11,6 +11,17 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.52.0] - 2026-12-08
+
+### Changed
+- Added DHT put verification/retry for `matrixlab`; matrix distribution remains
+  DHT-backed.
+- Participant `pub-*` submissions remain local: the DHT pub path did not verify
+  reliably in the setup script, so it is not claimed as working.
+
+### Measured
+- `run_matrix_dist.sh` still passes end-to-end with matrix fetched from DHT.
+
 ## [0.51.0] - 2026-12-08
 
 ### Changed

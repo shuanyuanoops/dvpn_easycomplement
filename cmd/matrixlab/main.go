@@ -517,17 +517,32 @@ func resolve(args []string) {
 }
 
 func dhtPut(key string, val []byte, bootstrap string) error {
-	n, err := dhtnet.New("127.0.0.1:0", nil)
-	if err != nil {
-		return err
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		n, err := dhtnet.New("127.0.0.1:0", nil)
+		if err != nil {
+			return err
+		}
+		err = n.Join(bootstrap)
+		if err == nil {
+			n.Put(key, val, 3)
+			time.Sleep(500 * time.Millisecond)
+		}
+		n.Close()
+		if err != nil {
+			last = err
+			continue
+		}
+		if got, err := dhtGet(key, bootstrap); err == nil && string(got) == string(val) {
+			return nil
+		} else if err != nil {
+			last = err
+		}
 	}
-	defer n.Close()
-	if err := n.Join(bootstrap); err != nil {
-		return err
+	if last == nil {
+		last = fmt.Errorf("dhtnet: put verify failed")
 	}
-	n.Put(key, val, 3)
-	time.Sleep(500 * time.Millisecond)
-	return nil
+	return last
 }
 
 func dhtGet(key, bootstrap string) ([]byte, error) {
