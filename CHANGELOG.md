@@ -11,6 +11,18 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.36.0] - 2026-12-08
+
+### Added
+- Shamir 2-of-3 seed shares for blind pairing (`NewSeedShares`, `CombineSeed`);
+  any two shares reconstruct the seed, one does not.
+- `cmd/torpathsim` uses a 2-of-3 quorum instead of 3-of-3 XOR.
+
+### Limits
+- Still not Neff shuffle/threshold decryption; board combines shares and sees
+  temporary public keys only.
+- Real UDP not wired.
+
 ## [0.35.0] - 2026-12-08
 
 ### Added

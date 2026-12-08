@@ -41,6 +41,7 @@
 | v0.33 | 身份盲矩阵入口（只收临时公钥） | `torpath.BuildBlind`、`blind_test.go` |
 | v0.34 | 删除重复原型；torpath 只走盲矩阵 | `internal/torpath`、`cmd/torpathsim` |
 | v0.35 | 3 个 AS 的 seed share 配额，盲配对 | `torpath.SeedShare`、`BuildBlindSeeded` |
+| v0.36 | 2-of-3 Shamir seed share | `NewSeedShares`、`CombineSeed` |
 
 全量：`go test ./...` 通过。
 

@@ -8,28 +8,29 @@ import (
 )
 
 func TestSeedSharesQuorum(t *testing.T) {
-	var shares []SeedShare
-	for i := 0; i < 3; i++ {
-		s, err := NewSeedShare(i)
-		if err != nil {
-			t.Fatal(err)
-		}
-		shares = append(shares, s)
+	shares, err := NewSeedShares(3, 2)
+	if err != nil {
+		t.Fatal(err)
 	}
-	seed, err := CombineSeed(shares)
+	seed, err := CombineSeed(shares[:2])
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range shares {
-		if bytes.Equal(s.Share[:], seed[:]) {
+		if bytes.Equal(s.Y[:], seed[:]) {
 			t.Fatal("single share equals seed")
 		}
-		if s.Commit != sha256.Sum256(s.Share[:]) {
+		if s.Commit != sha256.Sum256(s.Y[:]) {
 			t.Fatal("commit mismatch")
 		}
 	}
-	if _, err := CombineSeed(shares[:2]); err == nil {
-		t.Fatal("two shares must not combine")
+	if _, err := CombineSeed(shares[:1]); err == nil {
+		t.Fatal("one share must not combine")
+	}
+	// Any two distinct shares reconstruct the same seed.
+	seed2, err := CombineSeed([]SeedShare{shares[0], shares[2]})
+	if err != nil || seed2 != seed {
+		t.Fatalf("second pair mismatch: %v %x %x", err, seed, seed2)
 	}
 }
 
@@ -47,12 +48,8 @@ func TestBuildBlindSeeded(t *testing.T) {
 			x = append(x, r.Pub())
 		}
 	}
-	var shares []SeedShare
-	for i := 0; i < 3; i++ {
-		s, _ := NewSeedShare(i)
-		shares = append(shares, s)
-	}
-	seed, _ := CombineSeed(shares)
+	shares, _ := NewSeedShares(3, 2)
+	seed, _ := CombineSeed(shares[:2])
 	n, err := BuildBlindSeeded([][]byte{c.Pub()}, e, m, x, seed)
 	if err != nil {
 		t.Fatal(err)

@@ -1,48 +1,126 @@
 package torpath
 
 import (
-	"bytes"
-	crand "crypto/rand"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	mrand "math/rand/v2"
 )
 
-// SeedShare is one assignment server's contribution to the pairing seed. A
-// single share is useless; the board can only derive the seed by combining all
-// three shares. This models "no single AS knows the final pairing".
+// SeedShare is one assignment server's Shamir share of the pairing seed.
+// T-of-N shares reconstruct it; fewer reveal nothing about the seed.
 type SeedShare struct {
 	ID     int
-	Share  [32]byte
+	T      int
+	X      byte
+	Y      [32]byte
 	Commit [32]byte
 }
 
-func NewSeedShare(id int) (SeedShare, error) {
-	var s SeedShare
-	s.ID = id
-	if _, err := crand.Read(s.Share[:]); err != nil {
-		return s, err
+func gfMul(a, b byte) byte {
+	var p byte
+	for i := 0; i < 8; i++ {
+		if b&1 != 0 {
+			p ^= a
+		}
+		hi := a & 0x80
+		a <<= 1
+		if hi != 0 {
+			a ^= 0x1b
+		}
+		b >>= 1
 	}
-	s.Commit = sha256.Sum256(s.Share[:])
-	return s, nil
+	return p
 }
 
-// CombineSeed XORs the three shares. All three are required; any one or two
-// shares cannot reconstruct the seed.
-func CombineSeed(shares []SeedShare) ([32]byte, error) {
-	if len(shares) != 3 {
-		return [32]byte{}, errors.New("torpath: need exactly three seed shares")
+func gfPow(a byte, n int) byte {
+	out := byte(1)
+	for n > 0 {
+		if n&1 != 0 {
+			out = gfMul(out, a)
+		}
+		a = gfMul(a, a)
+		n >>= 1
 	}
-	ids := map[int]bool{}
+	return out
+}
+
+func gfInv(a byte) byte {
+	if a == 0 {
+		return 0
+	}
+	return gfPow(a, 254)
+}
+
+// NewSeedShares creates n Shamir shares with threshold t.
+func NewSeedShares(n, t int) ([]SeedShare, error) {
+	if n < t || t < 1 || n > 255 {
+		return nil, errors.New("torpath: bad share parameters")
+	}
+	var seed [32]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return nil, err
+	}
+	shares := make([]SeedShare, n)
+	for i := range shares {
+		shares[i] = SeedShare{ID: i, T: t, X: byte(i + 1)}
+	}
+	for j := 0; j < len(seed); j++ {
+		coeff := make([]byte, t)
+		coeff[0] = seed[j]
+		// The first coefficient is the secret; the rest are random.
+		if _, err := rand.Read(coeff[1:]); err != nil {
+			return nil, err
+		}
+		for i := range shares {
+			x := shares[i].X
+			y := byte(0)
+			for k := len(coeff) - 1; k >= 0; k-- {
+				y = gfMul(y, x) ^ coeff[k]
+			}
+			shares[i].Y[j] = y
+		}
+	}
+	for i := range shares {
+		shares[i].Commit = sha256.Sum256(shares[i].Y[:])
+	}
+	return shares, nil
+}
+
+// CombineSeed reconstructs the pairing seed from at least T shares.
+func CombineSeed(shares []SeedShare) ([32]byte, error) {
+	if len(shares) == 0 {
+		return [32]byte{}, errors.New("torpath: no seed shares")
+	}
+	t := shares[0].T
+	if t < 1 || len(shares) < t {
+		return [32]byte{}, errors.New("torpath: not enough shares")
+	}
+	for i := range shares {
+		if shares[i].T != t {
+			return [32]byte{}, errors.New("torpath: threshold mismatch")
+		}
+		for j := i + 1; j < len(shares); j++ {
+			if shares[i].X == shares[j].X {
+				return [32]byte{}, errors.New("torpath: duplicate x")
+			}
+		}
+	}
 	var out [32]byte
-	for _, s := range shares {
-		if ids[s.ID] {
-			return [32]byte{}, errors.New("torpath: duplicate seed share")
+	for j := 0; j < 32; j++ {
+		var acc byte
+		for i, si := range shares {
+			num, den := byte(1), byte(1)
+			for k, sk := range shares {
+				if i == k {
+					continue
+				}
+				num = gfMul(num, sk.X)
+				den = gfMul(den, sk.X^si.X)
+			}
+			acc ^= gfMul(si.Y[j], gfMul(num, gfInv(den)))
 		}
-		ids[s.ID] = true
-		for i := range out {
-			out[i] ^= s.Share[i]
-		}
+		out[j] = acc
 	}
 	return out, nil
 }
@@ -72,7 +150,7 @@ func BuildBlindSeeded(clientPubs, entryPubs, middlePubs, exitPubs [][]byte, seed
 			if len(e) != 32 || len(m) != 32 || len(x) != 32 {
 				return nil, errors.New("torpath: relay pub must be 32 bytes")
 			}
-			if bytes.Equal(e, m) || bytes.Equal(e, x) || bytes.Equal(m, x) {
+			if string(e) == string(m) || string(e) == string(x) || string(m) == string(x) {
 				continue
 			}
 			break
