@@ -61,6 +61,8 @@
 | v0.53 | pub/matrix 全部走 DHT | `init/publish/tuple/resolve -dht` |
 | v0.54 | 删除中央 gen 和旧矩阵 demo | `run_matrix_dist.sh` 唯一路径 |
 | v0.55 | 旧 client/relay/TLS/脚本移入 legacy | `legacy/` |
+| v0.56 | 单层 exit payload；位置化 relay；去掉运行期 id | `cmd/matrixlab`、`internal/matrix` |
+| v0.57 | DKG 2-of-3 + 门限加密 + Neff shuffle + 矩阵 | `internal/threshold`、`run_matrix_dist.sh` |
 
 全量：`go test ./...` 通过。
 

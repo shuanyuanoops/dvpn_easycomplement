@@ -1,19 +1,43 @@
 package setup
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"encoding/json"
 	"testing"
 
+	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/torpath"
 )
 
-func TestDecentralizedSetup(t *testing.T) {
-	client, _ := New("c0", "client", "10.99.0.2", "10.99.0.2/24")
-	entry, _ := New("entry-0", "entry", "10.200.0.1:18101", "")
-	middle, _ := New("middle-0", "middle", "127.0.0.1:18102", "")
-	exit, _ := New("exit-0", "exit", "127.0.0.1:18103", "10.99.0.1/24")
-	parts := []*Participant{client, entry, middle, exit}
-	as, _ := torpath.NewASNodes(3, 2)
+type testView struct {
+	client *Participant
+	relays []*Participant
+	m      *Matrix
+	cf     matrix.ClientFile
+	rf     []matrix.RelayFile
+}
+
+func buildTestView(t *testing.T) testView {
+	t.Helper()
+	client, err := New("c0", "client", "10.99.0.2", "10.99.0.2/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relays := []*Participant{}
+	for i, ip := range []string{"10.200.0.1:18101", "10.200.0.1:18102", "10.200.0.1:18103"} {
+		r, err := New("r"+string(rune('a'+i)), "relay", ip, "10.99.0.1/24")
+		if err != nil {
+			t.Fatal(err)
+		}
+		relays = append(relays, r)
+	}
+	parts := append([]*Participant{client}, relays...)
+	as, err := torpath.NewASNodes(3, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m, err := BuildMatrix(parts, as[:2])
 	if err != nil {
 		t.Fatal(err)
@@ -22,29 +46,163 @@ func TestDecentralizedSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	cv, err := Resolve(client, m, tuples)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cf, ok := cv.(matrix.ClientFile)
-	if !ok || cf.Entry == "" || len(cf.Keys) != 3 {
-		t.Fatalf("client view %+v", cv)
+	if !ok {
+		t.Fatalf("client view type %T", cv)
 	}
-	ev, err := Resolve(entry, m, tuples)
+	var rfs []matrix.RelayFile
+	for _, r := range relays {
+		rv, err := Resolve(r, m, tuples)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rf, ok := rv.(matrix.RelayFile)
+		if !ok {
+			t.Fatalf("relay view type %T", rv)
+		}
+		rfs = append(rfs, rf)
+	}
+	return testView{client: client, relays: relays, m: m, cf: cf, rf: rfs}
+}
+
+func TestPositionBasedRolesAndSingleLayerView(t *testing.T) {
+	v := buildTestView(t)
+	if v.cf.Entry == "" {
+		t.Fatal("client has no entry address")
+	}
+	if len(v.cf.ExitPub) != 32 {
+		t.Fatalf("client exit pub len=%d", len(v.cf.ExitPub))
+	}
+	if len(v.cf.ClientPriv) != 32 {
+		t.Fatalf("client private len=%d", len(v.cf.ClientPriv))
+	}
+
+	var seen [3]bool
+	exits := 0
+	for _, rf := range v.rf {
+		if rf.Position < 0 || rf.Position > 2 {
+			t.Fatalf("bad position %d", rf.Position)
+		}
+		if seen[rf.Position] {
+			t.Fatalf("position %d used twice", rf.Position)
+		}
+		seen[rf.Position] = true
+		if rf.Listen == "" {
+			t.Fatalf("position %d has no listen address", rf.Position)
+		}
+		if rf.IsExit() {
+			exits++
+			if len(rf.ExitPriv) != 32 {
+				t.Fatalf("exit position lacks private key")
+			}
+			if rf.TUNIP == "" || rf.TUNName == "" {
+				t.Fatalf("exit position lacks TUN config: %+v", rf)
+			}
+			if rf.Prev == "" {
+				t.Fatalf("exit position lacks prev address")
+			}
+		} else {
+			if len(rf.ExitPriv) != 0 {
+				t.Fatalf("position %d carries exit private key", rf.Position)
+			}
+			if rf.Next == "" || rf.Prev == "" {
+				t.Fatalf("forwarding position %d lacks next/prev: %+v", rf.Position, rf)
+			}
+		}
+	}
+	if !seen[0] || !seen[1] || !seen[2] || exits != 1 {
+		t.Fatalf("positions=%v exits=%d", seen, exits)
+	}
+
+	// Fixed network role strings are no longer accepted as identities.
+	if _, err := New("x", "entry", "127.0.0.1:1", ""); err == nil {
+		t.Fatal("fixed role string accepted as kind")
+	}
+}
+
+func TestPublishedMatrixHasNoIDsAndRoundTrips(t *testing.T) {
+	v := buildTestView(t)
+	b, err := json.Marshal(v.m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ef, ok := ev.(matrix.RelayFile)
-	if !ok || ef.Next == "" || ef.Prev == "" {
-		t.Fatalf("entry view %+v", ev)
+	if bytes.Contains(b, []byte(`"ID"`)) || bytes.Contains(b, []byte(`"id"`)) {
+		t.Fatalf("matrix carries an id: %s", b)
 	}
-	xv, err := Resolve(exit, m, tuples)
+	var got Matrix
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != 1 {
+		t.Fatalf("rows=%d", len(got.Rows))
+	}
+	parts := append([]*Participant{v.client}, v.relays...)
+	tuples, err := BuildTuples(parts, &got)
 	if err != nil {
 		t.Fatal(err)
 	}
-	xf, ok := xv.(matrix.RelayFile)
-	if !ok || xf.Prev == "" || !xf.Exit {
-		t.Fatalf("exit view %+v", xv)
+	if _, err := Resolve(v.client, &got, tuples); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSingleLayerPayloadToExitOnly(t *testing.T) {
+	v := buildTestView(t)
+	var exit matrix.RelayFile
+	for _, rf := range v.rf {
+		if rf.IsExit() {
+			exit = rf
+		} else if len(rf.ExitPriv) != 0 {
+			t.Fatalf("non-exit position %d can open payload", rf.Position)
+		}
+	}
+	if !exit.IsExit() {
+		t.Fatal("no exit position")
+	}
+
+	payload := []byte("single-layer payload to exit")
+	sealed, err := handshake.Seal(v.cf.ExitPub, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := handshake.Open(exit.ExitPriv, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("exit plaintext mismatch: %q", got)
+	}
+
+	// Entry/middle have no payload key, so they cannot peel the same cell.
+	for _, rf := range v.rf {
+		if rf.IsExit() {
+			continue
+		}
+		if _, err := handshake.Open(rf.ExitPriv, sealed); err == nil {
+			t.Fatalf("position %d unexpectedly opened payload", rf.Position)
+		}
+	}
+
+	// Reply path: exit seals to the client's temporary public key, client
+	// opens with the private key it already holds at runtime.
+	ck, err := ecdh.X25519().NewPrivateKey(v.cf.ClientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := []byte("reply from exit")
+	sealedReply, err := handshake.Seal(ck.PublicKey().Bytes(), reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = handshake.Open(v.cf.ClientPriv, sealedReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, reply) {
+		t.Fatalf("client reply mismatch: %q", got)
 	}
 }

@@ -2,9 +2,7 @@ package setup
 
 import (
 	"crypto/ecdh"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +13,12 @@ import (
 	"dvpn-sim/internal/torpath"
 )
 
-// Participant owns a temporary private key. Only its public key is published.
+// Participant owns a temporary keypair. Label and Kind are local setup
+// metadata, never published. A participant is either a client or a generic
+// relay; its network position comes from the matrix row, not from its Kind.
 type Participant struct {
-	ID    string
-	Role  string // client|entry|middle|exit
+	Label string
+	Kind  string // client|relay
 	IP    string // relay address or client inner IP
 	TUNIP string
 	TUN   string
@@ -28,32 +28,38 @@ type Participant struct {
 	pub  []byte
 }
 
-func New(id, role, ip, tunIP string) (*Participant, error) {
-	switch role {
-	case "client", "relay", "entry", "middle", "exit":
+func New(label, kind, ip, tunIP string) (*Participant, error) {
+	switch kind {
+	case "client", "relay":
 	default:
-		return nil, fmt.Errorf("setup: bad role %q", role)
+		return nil, fmt.Errorf("setup: bad kind %q (want client|relay)", kind)
 	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	return &Participant{ID: id, Role: role, IP: ip, TUNIP: tunIP, TUN: "dvpn0", MTU: 800, priv: priv, pub: priv.PublicKey().Bytes()}, nil
+	tun := "dvpn0"
+	if kind == "relay" {
+		tun = "dvpn1"
+	}
+	return &Participant{Label: label, Kind: kind, IP: ip, TUNIP: tunIP, TUN: tun, MTU: 800, priv: priv, pub: priv.PublicKey().Bytes()}, nil
 }
 
 func (p *Participant) Pub() []byte { return p.pub }
 
-// Public is the only part of a participant that leaves its process.
+// Public is the only part of a participant that leaves its process. It has no
+// ID, label, address, or fixed position: just the temporary public key and the
+// functional client/relay class needed to build rows.
 type Public struct {
-	Role string `json:"role"`
-	Pub  []byte `json:"pub"`
+	Pub    []byte `json:"pub"`
+	Client bool   `json:"client,omitempty"`
 }
 
-func (p *Participant) Public() Public { return Public{Role: p.Role, Pub: p.pub} }
+func (p *Participant) Public() Public { return Public{Pub: p.pub, Client: p.Kind == "client"} }
 
 type privateJSON struct {
-	ID    string `json:"id"`
-	Role  string `json:"role"`
+	Label string `json:"label,omitempty"`
+	Kind  string `json:"kind"`
 	IP    string `json:"ip"`
 	TUNIP string `json:"tun_ip,omitempty"`
 	TUN   string `json:"tun,omitempty"`
@@ -62,7 +68,7 @@ type privateJSON struct {
 }
 
 func (p *Participant) Save(path string) error {
-	b, err := json.MarshalIndent(privateJSON{ID: p.ID, Role: p.Role, IP: p.IP, TUNIP: p.TUNIP, TUN: p.TUN, MTU: p.MTU, Priv: p.priv.Bytes()}, "", "  ")
+	b, err := json.MarshalIndent(privateJSON{Label: p.Label, Kind: p.Kind, IP: p.IP, TUNIP: p.TUNIP, TUN: p.TUN, MTU: p.MTU, Priv: p.priv.Bytes()}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -78,16 +84,39 @@ func Load(path string) (*Participant, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return nil, err
 	}
+	switch f.Kind {
+	case "client", "relay":
+	default:
+		return nil, fmt.Errorf("setup: bad kind %q", f.Kind)
+	}
 	priv, err := ecdh.X25519().NewPrivateKey(f.Priv)
 	if err != nil {
 		return nil, err
 	}
-	return &Participant{ID: f.ID, Role: f.Role, IP: f.IP, TUNIP: f.TUNIP, TUN: f.TUN, MTU: f.MTU, priv: priv, pub: priv.PublicKey().Bytes()}, nil
+	return &Participant{Label: f.Label, Kind: f.Kind, IP: f.IP, TUNIP: f.TUNIP, TUN: f.TUN, MTU: f.MTU, priv: priv, pub: priv.PublicKey().Bytes()}, nil
 }
 
 // Matrix is the public matrix (temporary public keys only).
 type Matrix struct {
 	Rows []torpath.Row
+}
+
+// MarshalJSON publishes only the four temporary public keys of each row. The
+// internal row index is not written: the matrix carries no participant ID.
+func (m Matrix) MarshalJSON() ([]byte, error) {
+	type publicRow struct {
+		ClientPub []byte `json:"ClientPub"`
+		EntryPub  []byte `json:"EntryPub"`
+		MiddlePub []byte `json:"MiddlePub"`
+		ExitPub   []byte `json:"ExitPub"`
+	}
+	out := struct {
+		Rows []publicRow `json:"Rows"`
+	}{Rows: make([]publicRow, 0, len(m.Rows))}
+	for _, r := range m.Rows {
+		out.Rows = append(out.Rows, publicRow{ClientPub: r.ClientPub, EntryPub: r.EntryPub, MiddlePub: r.MiddlePub, ExitPub: r.ExitPub})
+	}
+	return json.Marshal(out)
 }
 
 func BuildMatrix(parts []*Participant, as []torpath.ASNode) (*Matrix, error) {
@@ -99,15 +128,7 @@ func BuildMatrix(parts []*Participant, as []torpath.ASNode) (*Matrix, error) {
 }
 
 func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
-	var clients, relays [][]byte
-	for _, p := range pubs {
-		switch p.Role {
-		case "client":
-			clients = append(clients, p.Pub)
-		case "relay", "entry", "middle", "exit":
-			relays = append(relays, p.Pub)
-		}
-	}
+	clients, relays := splitPubs(pubs)
 	n, err := torpath.BuildBlindSeeded(clients, relays, relays, relays, seed)
 	if err != nil {
 		return nil, err
@@ -116,20 +137,23 @@ func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
 }
 
 func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
-	var clients, relays [][]byte
-	for _, p := range pubs {
-		switch p.Role {
-		case "client":
-			clients = append(clients, p.Pub)
-		case "relay", "entry", "middle", "exit":
-			relays = append(relays, p.Pub)
-		}
-	}
+	clients, relays := splitPubs(pubs)
 	n, err := torpath.PublishMatrix(as, clients, relays, relays, relays)
 	if err != nil {
 		return nil, err
 	}
 	return &Matrix{Rows: n.Rows}, nil
+}
+
+func splitPubs(pubs []Public) (clients, relays [][]byte) {
+	for _, p := range pubs {
+		if p.Client {
+			clients = append(clients, p.Pub)
+		} else {
+			relays = append(relays, p.Pub)
+		}
+	}
+	return clients, relays
 }
 
 // Tuple encrypts one participant's IP to one neighbor's temporary public key.
@@ -143,7 +167,7 @@ func (p *Participant) BuildTuples(m *Matrix) ([]Tuple, error) {
 	var out []Tuple
 	row, ok := rowFor(m, p.pub)
 	if !ok {
-		return nil, fmt.Errorf("setup: no row for %s", p.ID)
+		return nil, fmt.Errorf("setup: no row for %s", p.Label)
 	}
 	neighbors, err := neighborPubsFor(row, p.pub)
 	if err != nil {
@@ -164,7 +188,7 @@ func BuildTuples(parts []*Participant, m *Matrix) ([]Tuple, error) {
 	for _, p := range parts {
 		row, ok := rowFor(m, p.pub)
 		if !ok {
-			return nil, fmt.Errorf("setup: no row for %s", p.ID)
+			return nil, fmt.Errorf("setup: no row for %s", p.Label)
 		}
 		neighbors, err := neighborPubsFor(row, p.pub)
 		if err != nil {
@@ -181,12 +205,15 @@ func BuildTuples(parts []*Participant, m *Matrix) ([]Tuple, error) {
 	return out, nil
 }
 
-// Resolve gives one participant only its own view: client entry IP + keys, or
-// relay key + adjacent IPs. It never returns the whole path.
+// Resolve gives one participant only its own view. A client gets the first
+// relay's address, the exit temporary public key, and its own temporary
+// private key for replies. A relay gets its positional next/prev addresses and
+// no payload key, except at position 2 (exit), which gets its private key and
+// the exit TUN config. It never returns the whole path.
 func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 	row, ok := rowFor(m, p.pub)
 	if !ok {
-		return nil, fmt.Errorf("setup: no row for %s", p.ID)
+		return nil, fmt.Errorf("setup: no row for %s", p.Label)
 	}
 	neighbors, err := neighborPubsFor(row, p.pub)
 	if err != nil {
@@ -207,33 +234,25 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 			}
 		}
 	}
-	if p.Role == "client" {
-		var keys [3][]byte
-		for i, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
-			peer, err := ecdh.X25519().NewPublicKey(pub)
-			if err != nil {
-				return nil, err
-			}
-			shared, err := p.priv.ECDH(peer)
-			if err != nil {
-				return nil, err
-			}
-			keys[i], err = hkdf.Key(sha256.New, shared, nil, fmt.Sprintf("setup-%d", i), 32)
-			if err != nil {
-				return nil, err
-			}
+	if p.Kind == "client" {
+		entry, ok := ips[string(row.EntryPub)]
+		if !ok {
+			return nil, errors.New("setup: client has no entry address")
 		}
-		return matrix.ClientFile{Entry: ips[string(row.EntryPub)], Keys: keys, TUNIP: p.TUNIP, TUNName: p.TUN, MTU: p.MTU}, nil
+		return matrix.ClientFile{
+			Entry:      entry,
+			ExitPub:    append([]byte(nil), row.ExitPub...),
+			ClientPriv: append([]byte(nil), p.priv.Bytes()...),
+			TUNIP:      p.TUNIP,
+			TUNName:    p.TUN,
+			MTU:        p.MTU,
+		}, nil
 	}
 	pos := positionOf(row, p.pub)
 	if pos < 0 {
 		return nil, errors.New("setup: relay not in row")
 	}
-	key, err := relayKey(p, row.ClientPub, pos)
-	if err != nil {
-		return nil, err
-	}
-	rf := matrix.RelayFile{ID: p.ID, Role: []string{"entry", "middle", "exit"}[pos], Listen: p.IP, Key: key}
+	rf := matrix.RelayFile{Position: pos, Listen: p.IP}
 	switch pos {
 	case 0:
 		rf.Prev = ips[string(row.ClientPub)]
@@ -243,25 +262,12 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 		rf.Next = ips[string(row.ExitPub)]
 	case 2:
 		rf.Prev = ips[string(row.MiddlePub)]
-		rf.Exit = true
+		rf.ExitPriv = append([]byte(nil), p.priv.Bytes()...)
 		rf.TUNIP = p.TUNIP
-		rf.TUNName = "dvpn1"
+		rf.TUNName = p.TUN
 		rf.MTU = p.MTU
 	}
 	return rf, nil
-	return nil, errors.New("setup: bad role")
-}
-
-func relayKey(p *Participant, clientPub []byte, idx int) ([]byte, error) {
-	peer, err := ecdh.X25519().NewPublicKey(clientPub)
-	if err != nil {
-		return nil, err
-	}
-	shared, err := p.priv.ECDH(peer)
-	if err != nil {
-		return nil, err
-	}
-	return hkdf.Key(sha256.New, shared, nil, fmt.Sprintf("setup-%d", idx), 32)
 }
 
 func rowFor(m *Matrix, pub []byte) (torpath.Row, bool) {

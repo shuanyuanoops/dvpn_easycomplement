@@ -1,3 +1,26 @@
+## [0.57.0] - 2026-12-08
+
+### Added
+- `internal/threshold`: real 3-AS Pedersen DKG (threshold 2), threshold hybrid
+  ElGamal, Neff `SequencesShuffle` proof, and threshold submission decryption
+  (kyber v4).
+- `matrixlab dkg`: DKG file for participants.
+- Scheme C publish path: fetch encrypted submissions, shuffle + verify, 2-of-3
+  decrypt, build matrix; writes `shuffle-proofs.json`.
+- `init -dkg`: encrypt the submitted temporary public key under the threshold
+  key and submit under `subc:`/`subr:` random tokens.
+- Tests: DKG, 1-share failure, 2-of-3 decrypt, valid/tampered Neff proof.
+
+### Changed
+- Single-layer exit payload; first/second relay forward opaque bytes.
+- Runtime files use integer positions, no role string/ID.
+- `scripts/run_matrix_dist.sh` now runs DKG + Scheme C + TUN.
+
+### Limits
+- DKG is in-process simulation; `dkg.json` contains all shares.
+- Publish is a single combiner process, not separate AS services.
+- TLS/ECH/usage/real chain not wired.
+
 # Changelog
 
 All important changes to `dvpn-sim` are recorded here.

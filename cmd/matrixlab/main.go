@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -22,9 +25,8 @@ import (
 	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/matrix"
-	"dvpn-sim/internal/model"
-	"dvpn-sim/internal/onion"
 	"dvpn-sim/internal/setup"
+	"dvpn-sim/internal/threshold"
 	"dvpn-sim/internal/torpath"
 	"dvpn-sim/internal/tun"
 )
@@ -44,6 +46,8 @@ func main() {
 		publish(os.Args[2:])
 	case "as-share":
 		asShare(os.Args[2:])
+	case "dkg":
+		dkgCmd(os.Args[2:])
 	case "tuple":
 		makeTuple(os.Args[2:])
 	case "resolve":
@@ -53,6 +57,9 @@ func main() {
 	}
 }
 
+// relay is a generic forwarding node. It learns its position (0/1/2) from its
+// runtime file. Position 0/1 forwards the opaque inner cell; only position 2
+// (exit) opens the single-layer payload with its temporary private key.
 func relay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	file := fs.String("file", "", "relay json")
@@ -71,10 +78,11 @@ func relay(args []string) {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Printf("relay %s %s listening on %s next=%q prev=%q\n", r.ID, r.Role, r.Listen, r.Next, r.Prev)
+	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q\n", r.Position, r.Listen, r.Next, r.Prev)
+
+	var lastClientPub atomic.Pointer[[]byte]
 	var tunDev *tun.Native
-	if *tunMode && r.Exit {
-		var err error
+	if *tunMode && r.IsExit() {
 		tunDev, err = tun.Open(r.TUNName)
 		if err != nil {
 			log.Fatal(err)
@@ -84,17 +92,28 @@ func relay(args []string) {
 			log.Fatal(err)
 		}
 		go func() {
-			buf := make([]byte, r.MTU)
+			mtu := r.MTU
+			if mtu <= 0 {
+				mtu = 1500
+			}
+			buf := make([]byte, mtu)
 			for {
 				n, err := tunDev.Read(buf)
 				if err != nil {
 					return
 				}
-				enc, err := handshake.SealPayload(r.Key, buf[:n])
+				if n == 0 {
+					continue
+				}
+				cp := lastClientPub.Load()
+				if cp == nil {
+					continue
+				}
+				enc, err := handshake.Seal(*cp, buf[:n])
 				if err != nil {
 					continue
 				}
-				out, err := frame.Encode(enc, 1200, frame.TypeReply, 1, 0)
+				out, err := frame.Encode(enc, 1200, frame.TypeReply, 0, 0)
 				if err != nil {
 					continue
 				}
@@ -102,6 +121,7 @@ func relay(args []string) {
 			}
 		}()
 	}
+
 	buf := make([]byte, 4096)
 	var clientAddr *net.UDPAddr
 	for {
@@ -114,16 +134,21 @@ func relay(args []string) {
 			continue
 		}
 		switch typ {
-		case frame.TypeForward:
-			if r.Role == "entry" {
+		case frame.TypeSingle, frame.TypeForward:
+			if r.Position == 0 {
 				clientAddr = remote
 			}
-			next, payload, err := onion.Peel(inner, r.Key)
-			if err != nil {
-				log.Printf("peel: %v", err)
-				continue
-			}
-			if r.Exit {
+			if r.IsExit() {
+				if len(inner) < 32+handshake.Overhead {
+					continue
+				}
+				cp := append([]byte(nil), inner[:32]...)
+				payload, err := handshake.Open(r.ExitPriv, inner[32:])
+				if err != nil {
+					log.Printf("open: %v", err)
+					continue
+				}
+				lastClientPub.Store(&cp)
 				if tunDev != nil {
 					pkt := payload
 					if len(pkt) >= 20 && pkt[0]>>4 == 4 {
@@ -133,30 +158,34 @@ func relay(args []string) {
 						}
 					}
 					tunDev.Write(pkt)
-					_ = next
 					continue
 				}
-				enc, err := handshake.SealPayload(r.Key, payload)
+				// No exit TUN: echo the plaintext so the non-TUN client mode
+				// can still exercise the same single-layer path.
+				enc, err := handshake.Seal(cp, payload)
 				if err != nil {
 					continue
 				}
-				out, err := frame.Encode(enc, 1200, frame.TypeReply, tag, 0)
+				out, err := frame.Encode(enc, 1200, frame.TypeReply, tag, seq)
 				if err != nil {
 					continue
 				}
-				if r.Prev != "" {
-					send(conn, out, r.Prev)
-				}
-				_ = next
+				send(conn, out, r.Prev)
 				continue
 			}
-			out, err := frame.Encode(payload, 1200, frame.TypeForward, tag, seq)
+			if r.Next == "" {
+				continue
+			}
+			out, err := frame.Encode(inner, 1200, frame.TypeForward, tag, seq)
 			if err != nil {
 				continue
 			}
 			send(conn, out, r.Next)
 		case frame.TypeReply:
-			if r.Role == "entry" {
+			if r.IsExit() {
+				continue
+			}
+			if r.Position == 0 {
 				if clientAddr != nil {
 					conn.WriteToUDP(buf[:n], clientAddr)
 				}
@@ -195,16 +224,27 @@ func client(args []string) {
 	}
 	defer conn.Close()
 
-	keys := map[model.NodeID][]byte{
-		"h0": c.Keys[0],
-		"h1": c.Keys[1],
-		"h2": c.Keys[2],
+	clientKey, err := ecdh.X25519().NewPrivateKey(c.ClientPriv)
+	if err != nil {
+		log.Fatal(err)
 	}
-	path := []model.NodeID{"h0", "h1", "h2"}
+	clientPub := clientKey.PublicKey().Bytes()
+	// One sealing layer to the exit temporary public key. The client's
+	// temporary public key travels with it so the exit can seal replies.
+	seal := func(payload []byte) ([]byte, error) {
+		sealed, err := handshake.Seal(c.ExitPub, payload)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, 0, len(clientPub)+len(sealed))
+		out = append(out, clientPub...)
+		out = append(out, sealed...)
+		return out, nil
+	}
+
 	var replies atomic.Int64
 	var tunDev *tun.Native
 	if *tunMode {
-		var err error
 		tunDev, err = tun.Open(c.TUNName)
 		if err != nil {
 			log.Fatal(err)
@@ -213,7 +253,7 @@ func client(args []string) {
 		if err := tun.Configure(tunDev.Name(), c.TUNIP, c.MTU); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("matrix client TUN %s ip=%s\n", tunDev.Name(), c.TUNIP)
+		fmt.Printf("matrix client TUN %s ip=%s (single layer to exit)\n", tunDev.Name(), c.TUNIP)
 	}
 	go func() {
 		buf := make([]byte, 4096)
@@ -226,7 +266,7 @@ func client(args []string) {
 			if err != nil || typ != frame.TypeReply {
 				continue
 			}
-			plain, err := handshake.OpenPayload(c.Keys[2], inner)
+			plain, err := handshake.Open(c.ClientPriv, inner)
 			if err != nil {
 				continue
 			}
@@ -253,12 +293,12 @@ func client(args []string) {
 			if nn == 0 {
 				continue
 			}
-			cell, err := onion.Build(path, buf[:nn], keys, 1004)
+			inner, err := seal(buf[:nn])
 			if err != nil {
 				continue
 			}
 			seq++
-			out, err := frame.Encode(cell, 1200, frame.TypeForward, tag, seq)
+			out, err := frame.Encode(inner, 1200, frame.TypeSingle, tag, seq)
 			if err != nil {
 				continue
 			}
@@ -272,42 +312,46 @@ func client(args []string) {
 	for i := 0; i < *n; i++ {
 		payload := make([]byte, 64)
 		binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
-		cell, err := onion.Build(path, payload, keys, 1004)
+		inner, err := seal(payload)
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.Encode(cell, 1200, frame.TypeForward, tag, uint64(i+1))
+		out, err := frame.Encode(inner, 1200, frame.TypeSingle, tag, uint64(i+1))
 		if err != nil {
 			log.Fatal(err)
 		}
 		conn.Write(out)
 	}
 	time.Sleep(300 * time.Millisecond)
-	fmt.Printf("matrix client: sent=%d replies=%d entry=%s (no middle/exit IDs)\n", *n, replies.Load(), c.Entry)
+	fmt.Printf("matrix client: sent=%d replies=%d entry=%s (single layer to exit; no hop IDs)\n", *n, replies.Load(), c.Entry)
 }
 
 func initParticipant(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	id := fs.String("id", "", "participant id")
-	role := fs.String("role", "", "client|entry|middle|exit")
+	label := fs.String("label", "", "local label used only in local filenames")
+	kind := fs.String("kind", "", "client|relay")
 	ip := fs.String("ip", "", "relay address or client inner IP")
 	tunIP := fs.String("tun-ip", "", "client/exit TUN CIDR")
-	dhtBootstrap := fs.String("dht", "", "DHT bootstrap; publish only the public key there")
+	dhtBootstrap := fs.String("dht", "", "DHT bootstrap; submit under a random token")
+	dkgFile := fs.String("dkg", "", "Scheme C DKG file; encrypt the submitted public key")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist", "output directory")
 	fs.Parse(args)
-	p, err := setup.New(*id, *role, *ip, *tunIP)
+	if *label == "" {
+		log.Fatal("init: -label required (local only)")
+	}
+	p, err := setup.New(*label, *kind, *ip, *tunIP)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
 		log.Fatal(err)
 	}
-	if err := p.Save(filepath.Join(*out, "priv-"+*id+".json")); err != nil {
+	if err := p.Save(filepath.Join(*out, "priv-"+*label+".json")); err != nil {
 		log.Fatal(err)
 	}
 	pub := p.Public()
 	b, _ := json.MarshalIndent(pub, "", "  ")
-	if err := os.WriteFile(filepath.Join(*out, "pub-"+*id+".json"), b, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(*out, "pub-"+*label+".json"), b, 0o644); err != nil {
 		log.Fatal(err)
 	}
 	if *dhtBootstrap != "" {
@@ -316,15 +360,52 @@ func initParticipant(args []string) {
 			log.Fatal(err)
 		}
 		tok := hex.EncodeToString(token)
-		if err := os.WriteFile(filepath.Join(*out, "token-"+*id+".hex"), []byte(tok), 0o644); err != nil {
+		prefix := "sub:"
+		class := "p"
+		if *dkgFile != "" {
+			d, err := threshold.LoadDKG(*dkgFile, threshold.NewSuite())
+			if err != nil {
+				log.Fatal(err)
+			}
+			sub, err := threshold.EncryptSubmission(threshold.NewSuite(), d.PublicKey, p.Pub())
+			if err != nil {
+				log.Fatal(err)
+			}
+			raw, err := sub.MarshalBinary()
+			if err != nil {
+				log.Fatal(err)
+			}
+			b = raw
+			if *kind == "client" {
+				prefix, class = "subc:", "c"
+			} else {
+				prefix, class = "subr:", "r"
+			}
+		}
+		tokenFile := filepath.Join(*out, "token-"+class+"-"+tok[:16]+".hex")
+		if err := os.WriteFile(tokenFile, []byte(tok), 0o644); err != nil {
 			log.Fatal(err)
 		}
-		if err := dhtPut("sub:"+tok, b, *dhtBootstrap); err != nil {
+		if err := dhtPut(prefix+tok, b, *dhtBootstrap); err != nil {
 			log.Fatalf("dht sub: %v", err)
 		}
-		fmt.Printf("init %s: pub in DHT under random token\n", *id)
+		fmt.Printf("init label=%s kind=%s: submission in DHT under random token\n", *label, *kind)
 	}
-	fmt.Printf("init %s role=%s pub=%x\n", *id, *role, p.Pub())
+	fmt.Printf("init label=%s kind=%s pub=%x\n", *label, *kind, p.Pub())
+}
+
+func dkgCmd(args []string) {
+	fs := flag.NewFlagSet("dkg", flag.ExitOnError)
+	out := fs.String("out", "/tmp/dvpn-matrix-dist/dkg.json", "DKG output")
+	fs.Parse(args)
+	d, err := threshold.RunDKG(threshold.NewSuite(), 3, 2)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := d.Save(*out); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("dkg: 3 AS, threshold 2 -> %s\n", *out)
 }
 
 func asShare(args []string) {
@@ -345,31 +426,44 @@ func asShare(args []string) {
 
 func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
-	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
-	ids := fs.String("ids", "", "legacy: comma-separated participant ids")
-	tokensArg := fs.String("tokens", "", "comma-separated anonymous submission tokens")
+	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json or token-*.hex")
+	tokensArg := fs.String("tokens", "", "comma-separated anonymous submission tokens; empty = auto-discover token-*.hex in -dir")
 	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address; publish matrix there")
+	dkgFile := fs.String("dkg", "", "Scheme C DKG file")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
+	if *dkgFile != "" {
+		if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	tokens := splitCSV(*tokensArg)
+	if len(tokens) == 0 && *dhtBootstrap != "" {
+		files, _ := filepath.Glob(filepath.Join(*dir, "token-*.hex"))
+		sort.Strings(files)
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			if tok := strings.TrimSpace(string(b)); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+
 	var pubs []setup.Public
-	if *tokensArg != "" && *dhtBootstrap != "" {
-		for _, tok := range strings.Split(*tokensArg, ",") {
+	if len(tokens) > 0 {
+		if *dhtBootstrap == "" {
+			log.Fatal("publish: -tokens requires -dht")
+		}
+		for _, tok := range tokens {
 			b, err := dhtGet("sub:"+tok, *dhtBootstrap)
 			if err != nil {
 				log.Fatalf("dht sub: %v", err)
-			}
-			var p setup.Public
-			if err := json.Unmarshal(b, &p); err != nil {
-				log.Fatal(err)
-			}
-			pubs = append(pubs, p)
-		}
-	} else if *ids != "" && *dhtBootstrap != "" {
-		for _, id := range strings.Split(*ids, ",") {
-			b, err := dhtGet("pub:"+id, *dhtBootstrap)
-			if err != nil {
-				log.Fatalf("dht pub %s: %v", id, err)
 			}
 			var p setup.Public
 			if err := json.Unmarshal(b, &p); err != nil {
@@ -434,7 +528,17 @@ func publish(args []string) {
 		}
 		fmt.Printf("publish: matrix also in DHT via %s\n", *dhtBootstrap)
 	}
-	fmt.Printf("publish: %d pubs -> %d rows\n", len(pubs), len(m.Rows))
+	fmt.Printf("publish: %d submissions -> %d rows\n", len(pubs), len(m.Rows))
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func makeTuple(args []string) {
@@ -464,7 +568,7 @@ func makeTuple(args []string) {
 	if err := os.WriteFile(*out, o, 0o644); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("tuple %s: %d\n", p.ID, len(tuples))
+	fmt.Printf("tuple %s: %d\n", p.Label, len(tuples))
 }
 
 func resolve(args []string) {
@@ -507,7 +611,7 @@ func resolve(args []string) {
 	if err := os.WriteFile(*out, outBytes, 0o600); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("resolve %s -> %s\n", p.ID, *out)
+	fmt.Printf("resolve %s -> %s\n", p.Label, *out)
 }
 
 func dhtPut(key string, val []byte, bootstrap string) error {
@@ -556,4 +660,112 @@ func loadMatrix(path, bootstrap string) ([]byte, error) {
 		return dhtGet("matrix", bootstrap)
 	}
 	return os.ReadFile(path)
+}
+
+func publishSchemeC(dir, dht, dkgFile, out string) error {
+	suite := threshold.NewSuite()
+	d, err := threshold.LoadDKG(dkgFile, suite)
+	if err != nil {
+		return err
+	}
+	readBatch := func(prefix, tag string) ([]*threshold.Submission, []byte, error) {
+		files, _ := filepath.Glob(filepath.Join(dir, "token-"+tag+"-*.hex"))
+		sort.Strings(files)
+		var subs []*threshold.Submission
+		for _, f := range files {
+			tb, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			tok := strings.TrimSpace(string(tb))
+			raw, err := dhtGet(prefix+tok, dht)
+			if err != nil {
+				return nil, nil, err
+			}
+			sub, err := threshold.UnmarshalSubmission(suite, raw)
+			if err != nil {
+				return nil, nil, err
+			}
+			subs = append(subs, sub)
+		}
+		if len(subs) == 0 {
+			return nil, nil, fmt.Errorf("scheme C: no %s submissions", tag)
+		}
+		var proof []byte
+		if len(subs) >= 2 {
+			res, err := threshold.ShuffleSubmissions(suite, d.PublicKey, subs, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := threshold.VerifyShuffle(suite, d.PublicKey, subs, res); err != nil {
+				return nil, nil, fmt.Errorf("scheme C: shuffle verify: %w", err)
+			}
+			subs, proof = res.Submissions, res.Proof
+		}
+		return subs, proof, nil
+	}
+	clientSubs, cproof, err := readBatch("subc:", "c")
+	if err != nil {
+		return err
+	}
+	relaySubs, rproof, err := readBatch("subr:", "r")
+	if err != nil {
+		return err
+	}
+	decrypt := func(subs []*threshold.Submission, client bool) ([]setup.Public, error) {
+		var out []setup.Public
+		for _, sub := range subs {
+			var shares []*threshold.SubmissionShare
+			for i := 0; i < 2; i++ {
+				sh, err := threshold.PartialDecryptSubmission(suite, d.Shares[i], sub)
+				if err != nil {
+					return nil, err
+				}
+				shares = append(shares, sh)
+			}
+			pub, err := threshold.CombineSubmissionShares(suite, sub, shares, 2)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, setup.Public{Pub: pub, Client: client})
+		}
+		return out, nil
+	}
+	clients, err := decrypt(clientSubs, true)
+	if err != nil {
+		return err
+	}
+	relays, err := decrypt(relaySubs, false)
+	if err != nil {
+		return err
+	}
+	pubs := append(clients, relays...)
+	var seed [32]byte
+	h := sha256.New()
+	kb, _ := d.PublicKey.MarshalBinary()
+	h.Write(kb)
+	h.Write(cproof)
+	h.Write(rproof)
+	copy(seed[:], h.Sum(nil))
+	m, err := setup.BuildMatrixSeeded(pubs, seed)
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(out, b, 0o644); err != nil {
+		return err
+	}
+	if dht != "" {
+		if err := dhtPut("matrix", b, dht); err != nil {
+			return err
+		}
+	}
+	proofDoc := map[string]string{
+		"client": base64.StdEncoding.EncodeToString(cproof),
+		"relay":  base64.StdEncoding.EncodeToString(rproof),
+	}
+	pb, _ := json.MarshalIndent(proofDoc, "", "  ")
+	_ = os.WriteFile(filepath.Join(filepath.Dir(out), "shuffle-proofs.json"), pb, 0o644)
+	fmt.Printf("scheme C publish: %d clients + %d relays -> %d rows; shuffle proofs verified\n", len(clients), len(relays), len(m.Rows))
+	return nil
 }

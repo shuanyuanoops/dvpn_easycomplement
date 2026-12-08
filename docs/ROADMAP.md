@@ -114,15 +114,15 @@ bash scripts/run_dht.sh
 ## F. 待办清单
 
 - [x] relay 通用池，不再固定 entry/middle/exit 身份
-- [ ] 删除协议里的 id（DHT key、矩阵、publish 输入）
-- [ ] 匿名 token 提交（`submission:<random>`）
-- [ ] commit-reveal 可验证 seed
-- [ ] 2-of-3 DKG（替换 3-of-3 XOR）
-- [ ] 单层 exit payload 加密（取消三层 onion/telescoping 硬需求）
+- [x] 删除协议里的 id（DHT key、矩阵、publish 输入）
+- [x] 匿名 token 提交（`subc:<random>`/`subr:<random>`）
+- [x] 可验证 seed（DKG 公钥 + shuffle proof 派生；不是单独 commit-reveal）
+- [x] 2-of-3 DKG（kyber；dkg.json 仍是进程内模拟）
+- [x] 单层 exit payload 加密（取消三层 onion/telescoping）
 - [ ] matrix TUN 接 TLS/ECH
 - [ ] matrix TUN 接 usage grant/claim
 - [ ] 真链/模拟链边界确定
-- [ ] 清理旧文档 `docs/OVERVIEW.md` 的重复/过期段落
+- [ ] 清理旧文档 `docs/OVERVIEW.md` 的重复/过期段落（README/TORPATH/SCHEME_C 已更新）
 
 ## G. 为什么不能一轮全做完
 
