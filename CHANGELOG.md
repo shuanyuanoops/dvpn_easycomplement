@@ -11,6 +11,17 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.41.0] - 2026-12-08
+
+### Added
+- DHT `RelayRecord`, `PutRelay`, `GetRelay`: public relay directory stored on
+  the K closest nodes; no central registry.
+- Test: 20 nodes, K=3, record stored on 3 nodes and fetched from another.
+
+### Limits
+- DHT is not yet a networked transport; it is an in-process simulation.
+- Real UDP still uses the legacy registry/controller for the old path.
+
 ## [0.40.0] - 2026-12-08
 
 ### Added

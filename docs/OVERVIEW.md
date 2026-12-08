@@ -184,7 +184,8 @@ exit TUN (dvpn1)
 - 每个节点只存 K（默认 3）个最接近 key 的记录；
 - `Put` 复制到 K 个最近节点；
 - `Get` 从最近节点查，不经过中心服务器；
-- 测试 20 节点、K=3，确认只有 3 个副本。
+- 测试 20 节点、K=3，确认只有 3 个副本；
+- `RelayRecord`/`PutRelay`/`GetRelay` 提供 relay 公共目录，不含 client 分配。
 
 真实 transport 还没用 DHT；旧 `internal/registry` 只给 legacy controller/client 用。
 
