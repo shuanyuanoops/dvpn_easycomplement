@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/model"
 	"dvpn-sim/internal/onion"
+	"dvpn-sim/internal/setup"
+	"dvpn-sim/internal/torpath"
 	"dvpn-sim/internal/tun"
 )
 
@@ -32,6 +36,14 @@ func main() {
 		relay(os.Args[2:])
 	case "client":
 		client(os.Args[2:])
+	case "init":
+		initParticipant(os.Args[2:])
+	case "publish":
+		publish(os.Args[2:])
+	case "tuple":
+		makeTuple(os.Args[2:])
+	case "resolve":
+		resolve(os.Args[2:])
 	default:
 		log.Fatalf("unknown mode %q", os.Args[1])
 	}
@@ -295,4 +307,135 @@ func client(args []string) {
 	}
 	time.Sleep(300 * time.Millisecond)
 	fmt.Printf("matrix client: sent=%d replies=%d entry=%s (no middle/exit IDs)\n", *n, replies.Load(), c.Entry)
+}
+
+func initParticipant(args []string) {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	id := fs.String("id", "", "participant id")
+	role := fs.String("role", "", "client|entry|middle|exit")
+	ip := fs.String("ip", "", "relay address or client inner IP")
+	tunIP := fs.String("tun-ip", "", "client/exit TUN CIDR")
+	out := fs.String("out", "/tmp/dvpn-matrix-dist", "output directory")
+	fs.Parse(args)
+	p, err := setup.New(*id, *role, *ip, *tunIP)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.MkdirAll(*out, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	if err := p.Save(filepath.Join(*out, "priv-"+*id+".json")); err != nil {
+		log.Fatal(err)
+	}
+	pub := p.Public()
+	b, _ := json.MarshalIndent(pub, "", "  ")
+	if err := os.WriteFile(filepath.Join(*out, "pub-"+*id+".json"), b, 0o644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("init %s role=%s pub=%x\n", *id, *role, p.Pub())
+}
+
+func publish(args []string) {
+	fs := flag.NewFlagSet("publish", flag.ExitOnError)
+	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
+	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
+	fs.Parse(args)
+	files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
+	sort.Strings(files)
+	var pubs []setup.Public
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var p setup.Public
+		if err := json.Unmarshal(b, &p); err != nil {
+			log.Fatal(err)
+		}
+		pubs = append(pubs, p)
+	}
+	as, err := torpath.NewASNodes(3, 2)
+	if err != nil {
+		log.Fatal(err)
+	}
+	m, err := setup.BuildMatrixPublic(pubs, as[:2])
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(*out, b, 0o644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("publish: %d pubs -> %d rows\n", len(pubs), len(m.Rows))
+}
+
+func makeTuple(args []string) {
+	fs := flag.NewFlagSet("tuple", flag.ExitOnError)
+	priv := fs.String("priv", "", "private participant json")
+	matrixPath := fs.String("matrix", "", "matrix json")
+	out := fs.String("out", "", "tuple json output")
+	fs.Parse(args)
+	p, err := setup.Load(*priv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var m setup.Matrix
+	b, err := os.ReadFile(*matrixPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		log.Fatal(err)
+	}
+	tuples, err := p.BuildTuples(&m)
+	if err != nil {
+		log.Fatal(err)
+	}
+	o, _ := json.MarshalIndent(tuples, "", "  ")
+	if err := os.WriteFile(*out, o, 0o644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("tuple %s: %d\n", p.ID, len(tuples))
+}
+
+func resolve(args []string) {
+	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
+	priv := fs.String("priv", "", "private participant json")
+	matrixPath := fs.String("matrix", "", "matrix json")
+	tupleDir := fs.String("tuples", "", "directory with tuple-*.json")
+	out := fs.String("out", "", "runtime json")
+	fs.Parse(args)
+	p, err := setup.Load(*priv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var m setup.Matrix
+	b, err := os.ReadFile(*matrixPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		log.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(*tupleDir, "tuple-*.json"))
+	var tuples []setup.Tuple
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var t []setup.Tuple
+		if json.Unmarshal(b, &t) == nil {
+			tuples = append(tuples, t...)
+		}
+	}
+	v, err := setup.Resolve(p, &m, tuples)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, _ = json.MarshalIndent(v, "", "  ")
+	if err := os.WriteFile(*out, b, 0o600); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("resolve %s -> %s\n", p.ID, *out)
 }

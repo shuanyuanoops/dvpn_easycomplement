@@ -11,6 +11,24 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.48.0] - 2026-12-08
+
+### Added
+- `matrixlab init/publish/tuple/resolve`: decentralized setup CLI.
+  - Each participant keeps its own temporary private key file.
+  - Publish reads only public keys; AS 2-of-3 publishes the matrix.
+  - Each participant writes only its own encrypted-IP tuples.
+  - Resolve returns only the participant's view (entry IP + keys, or neighbor IPs).
+- `scripts/run_matrix_dist.sh`: distributed setup + matrix TUN; no central `gen`.
+
+### Measured
+- curl through distributed setup TUN returns the HTTP directory listing.
+
+### Limits
+- AS still uses 2-of-3 seed shares, not Neff permutation/threshold decryption.
+- DHT is not yet used by this setup script.
+- Old transport still has fixed `-path`.
+
 ## [0.47.0] - 2026-12-08
 
 ### Added

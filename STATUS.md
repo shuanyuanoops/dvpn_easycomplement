@@ -53,6 +53,7 @@
 | v0.45 | 主 client 删除 controller；registry 移入 legacy | `cmd/client`、`legacy/` |
 | v0.46 | 真实 UDP 矩阵 TUN，无 controller | `cmd/matrixlab -tun`、`run_matrix_tun.sh` |
 | v0.47 | 分散 setup：各自密钥 + AS 矩阵 + tuple path lookup | `internal/setup` |
+| v0.48 | 分散 setup CLI + 矩阵 TUN，无中央 gen | `run_matrix_dist.sh` |
 
 全量：`go test ./...` 通过。
 
