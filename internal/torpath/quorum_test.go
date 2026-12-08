@@ -58,3 +58,35 @@ func TestBuildBlindSeeded(t *testing.T) {
 		t.Fatalf("rows=%d", len(n.Rows))
 	}
 }
+
+func TestASPublishMatrix(t *testing.T) {
+	nodes, err := NewASNodes(3, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, _ := NewClient("c0", "10.99.0.2")
+	relays := mkRelays(t)
+	var e, m, x [][]byte
+	for _, r := range relays {
+		switch {
+		case strings.HasPrefix(r.ID, "entry"):
+			e = append(e, r.Pub())
+		case strings.HasPrefix(r.ID, "middle"):
+			m = append(m, r.Pub())
+		case strings.HasPrefix(r.ID, "exit"):
+			x = append(x, r.Pub())
+		}
+	}
+	n, err := PublishMatrix(nodes[:2], [][]byte{cp.Pub()}, e, m, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n.Rows) != 1 {
+		t.Fatalf("rows=%d", len(n.Rows))
+	}
+	for _, node := range nodes {
+		if node.Share.Commit == [32]byte{} {
+			t.Fatal("empty share commit")
+		}
+	}
+}

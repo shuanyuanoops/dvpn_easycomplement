@@ -164,3 +164,44 @@ func BuildBlindSeeded(clientPubs, entryPubs, middlePubs, exitPubs [][]byte, seed
 	}
 	return n, nil
 }
+
+// ASNode is one assignment server. It holds one seed share; it never holds the
+// full seed or the identity behind a temporary public key.
+type ASNode struct {
+	ID    int
+	Share SeedShare
+}
+
+func NewASNodes(n, t int) ([]ASNode, error) {
+	shares, err := NewSeedShares(n, t)
+	if err != nil {
+		return nil, err
+	}
+	nodes := make([]ASNode, n)
+	for i := range nodes {
+		nodes[i] = ASNode{ID: i, Share: shares[i]}
+	}
+	return nodes, nil
+}
+
+// PublishMatrix is executed by the AS quorum, not by a central board. It
+// combines T shares to derive the seed, then pairs temporary public keys and
+// publishes only the resulting rows.
+func PublishMatrix(nodes []ASNode, clientPubs, entryPubs, middlePubs, exitPubs [][]byte) (*BlindNetwork, error) {
+	if len(nodes) == 0 {
+		return nil, errors.New("torpath: no AS nodes")
+	}
+	t := nodes[0].Share.T
+	if len(nodes) < t {
+		return nil, errors.New("torpath: not enough AS nodes")
+	}
+	shares := make([]SeedShare, 0, t)
+	for _, n := range nodes[:t] {
+		shares = append(shares, n.Share)
+	}
+	seed, err := CombineSeed(shares)
+	if err != nil {
+		return nil, err
+	}
+	return BuildBlindSeeded(clientPubs, entryPubs, middlePubs, exitPubs, seed)
+}

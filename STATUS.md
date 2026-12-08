@@ -42,6 +42,7 @@
 | v0.34 | 删除重复原型；torpath 只走盲矩阵 | `internal/torpath`、`cmd/torpathsim` |
 | v0.35 | 3 个 AS 的 seed share 配额，盲配对 | `torpath.SeedShare`、`BuildBlindSeeded` |
 | v0.36 | 2-of-3 Shamir seed share | `NewSeedShares`、`CombineSeed` |
+| v0.37 | AS quorum 发布矩阵，board 不再组合 seed | `ASNode`、`PublishMatrix` |
 
 全量：`go test ./...` 通过。
 

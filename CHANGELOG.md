@@ -11,6 +11,17 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.37.0] - 2026-12-08
+
+### Added
+- `ASNode` + `PublishMatrix`: the AS quorum derives the 2-of-3 seed and
+  publishes the matrix; a central board no longer combines shares.
+- `cmd/torpathsim` uses the AS quorum path.
+
+### Limits
+- This is threshold randomness, not Neff shuffle/threshold decryption.
+- Matrix still contains temporary public keys; real UDP still uses controller.
+
 ## [0.36.0] - 2026-12-08
 
 ### Added
