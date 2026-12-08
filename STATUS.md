@@ -40,6 +40,7 @@
 | v0.32 | TorPath 矩阵/path lookup 模拟，client 只知道 entry | `internal/torpath`、`cmd/torpathsim` |
 | v0.33 | 身份盲矩阵入口（只收临时公钥） | `torpath.BuildBlind`、`blind_test.go` |
 | v0.34 | 删除重复原型；torpath 只走盲矩阵 | `internal/torpath`、`cmd/torpathsim` |
+| v0.35 | 3 个 AS 的 seed share 配额，盲配对 | `torpath.SeedShare`、`BuildBlindSeeded` |
 
 全量：`go test ./...` 通过。
 

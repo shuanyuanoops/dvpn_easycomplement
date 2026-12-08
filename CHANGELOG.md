@@ -11,6 +11,19 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.35.0] - 2026-12-08
+
+### Added
+- `torpath.SeedShare` / `CombineSeed`: three AS seed shares; all three are
+  required to derive the pairing seed, no single share equals it.
+- `BuildBlindSeeded`: deterministic blind pairing from the combined seed.
+- `cmd/torpathsim` uses the 3-AS quorum instead of a single random builder.
+
+### Limits
+- This is seed-share quorum, not Neff shuffle/threshold decryption.
+- Board still combines shares and sees temporary public keys.
+- Real UDP not wired.
+
 ## [0.34.0] - 2026-12-08
 
 ### Changed

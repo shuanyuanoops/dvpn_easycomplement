@@ -45,7 +45,19 @@ func main() {
 			exitPubs = append(exitPubs, r.Pub())
 		}
 	}
-	n, err := torpath.BuildBlind(clientPubs, entryPubs, middlePubs, exitPubs)
+	var shares []torpath.SeedShare
+	for i := 0; i < 3; i++ {
+		s, err := torpath.NewSeedShare(i)
+		if err != nil {
+			log.Fatal(err)
+		}
+		shares = append(shares, s)
+	}
+	seed, err := torpath.CombineSeed(shares)
+	if err != nil {
+		log.Fatal(err)
+	}
+	n, err := torpath.BuildBlindSeeded(clientPubs, entryPubs, middlePubs, exitPubs, seed)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -62,6 +74,7 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Printf("clients=%d relays=%d rows=%d\n", len(clients), len(relays), len(n.Rows))
+	fmt.Printf("pairing seed: 3 AS shares combined (no single share equals the seed)\n")
 	fmt.Printf("matrix fields per row: client/entry/middle/exit temporary public keys only\n")
 	fmt.Printf("client view: entry_ip=%s (no middle/exit)\n", clients[0].EntryIP)
 	if v, ok := neigh[relays[0].ID]; ok {

@@ -199,7 +199,7 @@ client -> 自己套洋葱
 - client 只得到 entry IP；relay 只得到相邻 IP；
 - client 用矩阵里的临时公钥 + 自己的私钥算每跳 sessionKey，套三层 onion。
 
-`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
+`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。配对使用 **3 个 AS 的 seed share**：每个 AS 只有一部分，`CombineSeed` 需要三份；board 拿到的只是组合后的 seed 和临时公钥，不是“谁对应谁”。
 
 **注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密。单进程的 `buildTest` 只是测试 harness，已不导出；`cmd/torpathsim` 走 `BuildBlind`，只接受临时公钥，测试确认矩阵里没有 ID/地址/AS。真实 UDP 还没接。
 
