@@ -14,10 +14,14 @@ cd "$ROOT"
 TMP=/tmp/dvpn-mdist
 rm -rf "$TMP"; mkdir -p "$TMP" bin
 NS=""; CPID=""; PIDS=()
+USAGE_SESSION=matrix
+USAGE_EPOCH=1
+USAGE_INTERVAL=100ms
 cleanup(){ for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; [[ -n "$CPID" ]] && kill -KILL "$CPID" 2>/dev/null || true; [[ -n "$NS" ]] && kill -TERM "$NS" 2>/dev/null || true; ip link del veth-h 2>/dev/null || true; }
 trap cleanup EXIT
 echo '== build =='
 go build -o bin/matrixlab ./cmd/matrixlab
+go build -o bin/matrixgate ./cmd/matrixgate
 go build -o bin/dhtnode ./cmd/dhtnode
 echo '== client netns =='
 ip link set lo up
@@ -45,6 +49,34 @@ bin/matrixlab init -label relay-b -kind relay  -ip 10.200.0.1:18102 -tun-ip 10.9
 bin/matrixlab init -label relay-c -kind relay  -ip 10.200.0.1:18103 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 echo '== Scheme C publish: shuffle + verify + 2-of-3 decrypt =='
 bin/matrixlab publish -dkg "$TMP/dkg.json" -dir "$TMP" -dht 127.0.0.1:19301 -out "$TMP/matrix.json"
+echo '== assign addresses by position (entry 18101, middle 18102, exit 18103) =='
+POSITIONS=$(python3 - "$TMP" <<'PY'
+import glob, json, os, sys
+tmp = sys.argv[1]
+m = json.load(open(tmp + "/matrix.json"))
+assert len(m["Rows"]) == 1, m
+row = m["Rows"][0]
+pos_pub = {0: row["EntryPub"], 1: row["MiddlePub"], 2: row["ExitPub"]}
+addrs = {0: "10.200.0.1:18101", 1: "10.200.0.1:18102", 2: "10.200.0.1:18103"}
+pub2label = {}
+for f in glob.glob(tmp + "/pub-relay-*.json"):
+    label = os.path.basename(f)[len("pub-"):-len(".json")]
+    pub2label[json.load(open(f))["pub"]] = label
+assigned = {}
+for p, pub in pos_pub.items():
+    label = pub2label[pub]
+    assigned[p] = label
+    path = tmp + "/priv-" + label + ".json"
+    d = json.load(open(path))
+    d["ip"] = addrs[p]
+    with open(path, "w") as fh:
+        json.dump(d, fh, indent=2)
+print("positions: " + ", ".join("pos%d=%s@%s" % (p, assigned[p], addrs[p]) for p in sorted(assigned)))
+PY
+)
+echo "$POSITIONS"
+EXIT_LABEL="$(sed -n 's/.*pos2=\([^@]*\)@.*/\1/p' <<<"$POSITIONS")"
+[[ -n "$EXIT_LABEL" ]] || { echo "could not determine which relay is position 2"; exit 1; }
 echo '== each participant publishes its encrypted-IP tuples =='
 for lbl in client relay-a relay-b relay-c; do
   bin/matrixlab tuple -priv "$TMP/priv-$lbl.json" -dht 127.0.0.1:19301 -out "$TMP/tuple-$lbl.json" >/dev/null
@@ -63,6 +95,7 @@ def raw(v):
     return base64.b64decode(v) if isinstance(v, str) else b""
 cf = json.load(open(tmp + "/client.json"))
 assert cf.get("entry"), cf
+assert cf["entry"] == "10.200.0.1:18101", cf
 assert len(raw(cf.get("exit_pub", ""))) == 32, cf
 assert len(raw(cf.get("client_priv", ""))) == 32, cf
 assert "keys" not in cf and "role" not in cf and "id" not in cf, cf
@@ -81,9 +114,18 @@ for f in sorted(glob.glob(tmp + "/runtime-relay-*.json")):
 assert sorted(positions) == [0, 1, 2], positions
 print("views OK: positions=%s; only exit has a payload key" % positions)
 PY
-echo '== relays (all start with -tun; only position 2 creates the exit TUN) =='
+echo '== relays (all start with -tun; only position 2 creates the exit TUN and claims usage) =='
+declare -A RELAY_PID=()
 for lbl in relay-a relay-b relay-c; do
-  bin/matrixlab relay -file "$TMP/$lbl.json" -tun > "$TMP/$lbl.log" 2>&1 &
+  if [[ "$lbl" == "$EXIT_LABEL" ]]; then
+    bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
+      -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
+      -usage-epoch "$USAGE_EPOCH" -usage-interval "$USAGE_INTERVAL" \
+      > "$TMP/$lbl.log" 2>&1 &
+  else
+    bin/matrixlab relay -file "$TMP/$lbl.json" -tun > "$TMP/$lbl.log" 2>&1 &
+  fi
+  RELAY_PID[$lbl]=$!
   PIDS+=($!)
 done
 for _ in $(seq 1 60); do
@@ -94,8 +136,27 @@ ip -4 addr show dvpn1 2>/dev/null | grep -q '10.99.0.1/24' || { echo 'exit TUN m
 echo '== http on exit TUN =='
 python3 -u -m http.server 8080 --bind 10.99.0.1 --directory "$ROOT" > "$TMP/http.log" 2>&1 & PIDS+=($!)
 sleep .3
-echo '== client (single-layer encrypt to exit; relays forward opaque) =='
-nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun > "$TMP/client.log" 2>&1 & CPID=$!
+echo '== TLS 1.3 + ECH gateway in front of position 0 =='
+ECH="$TMP/ech.bin"
+bin/matrixgate -listen 10.200.0.1:17443 -entry 10.200.0.1:18101 -frame 1200 \
+  -tls-name dvpn.local -ech -ech-out "$ECH" > "$TMP/matrixgate.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 1 60); do
+  [[ -s "$ECH" ]] && break
+  sleep .1
+done
+[[ -s "$ECH" ]] || { echo 'gateway ECH config missing'; cat "$TMP/matrixgate.log"; exit 1; }
+for _ in $(seq 1 60); do
+  grep -q 'matrixgate listening on' "$TMP/matrixgate.log" && break
+  sleep .1
+done
+grep -q 'matrixgate listening on' "$TMP/matrixgate.log" || { echo 'gateway did not listen'; cat "$TMP/matrixgate.log"; exit 1; }
+echo '== client (single-layer encrypt to exit; relays forward opaque; TLS/ECH to gateway) =='
+nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun \
+  -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-insecure \
+  -ech-config "$ECH" \
+  -usage-out "$TMP/grant.json" -usage-session "$USAGE_SESSION" \
+  -usage-epoch "$USAGE_EPOCH" -usage-client client -usage-interval "$USAGE_INTERVAL" \
+  > "$TMP/client.log" 2>&1 & CPID=$!
 for _ in $(seq 1 60); do
   nsenter -t "$NS" -n ip link show dvpn0 >/dev/null 2>&1 && break
   sleep .1
@@ -104,6 +165,57 @@ sleep .3
 OUT=$(nsenter -t "$NS" -n curl -sS --max-time 5 http://10.99.0.1:8080/ 2>&1) || { echo "curl failed: $OUT"; cat "$TMP"/*.log; exit 1; }
 echo "$OUT" | head -3
 grep -q 'README.md' <<<"$OUT" || { echo 'bad body'; exit 1; }
+echo '== gateway TLS/ECH (actual handshake state) =='
+grep -H 'matrixgate' "$TMP/matrixgate.log" || cat "$TMP/matrixgate.log"
+grep -q 'version=0x0304' "$TMP/matrixgate.log" || { echo 'gateway did not negotiate TLS 1.3'; cat "$TMP/matrixgate.log"; exit 1; }
+grep -q 'ech_accepted=true' "$TMP/matrixgate.log" || { echo 'ECH was not accepted by the gateway'; cat "$TMP/matrixgate.log"; exit 1; }
 echo '== relay positions =='
 grep -H 'relay pos=' "$TMP"/relay-*.log || true
-echo 'OK: single-layer payload to exit works: client TUN -> first/second relay -> exit TUN -> HTTP'
+echo '== usage: client-signed grant + exit-signed claim =='
+for _ in $(seq 1 60); do
+  [[ -s "$TMP/grant.json" && -s "$TMP/claim.json" ]] && break
+  sleep .1
+done
+[[ -s "$TMP/grant.json" ]] || { echo 'client grant missing'; cat "$TMP/client.log"; exit 1; }
+[[ -s "$TMP/claim.json" ]] || { echo 'exit claim missing'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
+# Let the last TCP ACKs drain, then stop the client with SIGTERM (not SIGKILL)
+# so its TUN loop exits normally and writes the final grant. SIGKILL would
+# leave only the most recent periodic grant on disk.
+sleep .3
+kill -TERM "$CPID" 2>/dev/null || true
+for _ in $(seq 1 50); do kill -0 "$CPID" 2>/dev/null || break; sleep .1; done
+if kill -0 "$CPID" 2>/dev/null; then
+  echo 'client did not exit after SIGTERM'
+  kill -KILL "$CPID" 2>/dev/null || true
+  CPID=""
+  exit 1
+fi
+wait "$CPID" 2>/dev/null || true
+CPID=""
+grep -q 'usage final grant' "$TMP/client.log" || { echo 'client did not write a final grant on SIGTERM'; cat "$TMP/client.log"; exit 1; }
+# The exit position also flushes a final claim on SIGTERM.
+EXIT_PID="${RELAY_PID[$EXIT_LABEL]}"
+kill -TERM "$EXIT_PID" 2>/dev/null || true
+wait "$EXIT_PID" 2>/dev/null || true
+grep -q 'usage final claim' "$TMP/$EXIT_LABEL.log" || { echo 'exit did not write a final claim on SIGTERM'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
+python3 - "$TMP" <<'PY'
+import json, sys
+tmp = sys.argv[1]
+g = json.load(open(tmp + "/grant.json"))
+c = json.load(open(tmp + "/claim.json"))
+print("grant: session=%s client=%s node=%s epoch=%d bytes=%d packets=%d" % (
+    g["session"], g["client"], g["node"], g["epoch"], g["bytes"], g["packets"]))
+print("claim: session=%s node=%s epoch=%d bytes=%d packets=%d" % (
+    c["session"], c["node"], c["epoch"], c["bytes"], c["packets"]))
+assert g["session"] == c["session"] and g["epoch"] == c["epoch"], (g, c)
+assert g["node"] == c["node"], (g["node"], c["node"])
+PY
+SETTLE_OUT="$(go run ./cmd/settle -grant "$TMP/grant.json" -claim "$TMP/claim.json" 2>&1)" || { echo "settle failed: $SETTLE_OUT"; exit 1; }
+echo "$SETTLE_OUT"
+grep -q 'paid_bytes=[1-9][0-9]*' <<<"$SETTLE_OUT" || { echo 'settle paid nothing'; exit 1; }
+if grep -qiE 'signature|mismatch|no claim' <<<"$SETTLE_OUT"; then
+  echo 'settle reported a signature/mismatch problem'
+  exit 1
+fi
+echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
+echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"

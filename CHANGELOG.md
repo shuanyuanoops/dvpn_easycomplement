@@ -1,3 +1,21 @@
+## [0.58.0] - 2026-12-08
+
+### Added
+- `cmd/matrixgate`: TLS 1.3 + ECH gateway; fixed 1200 B frame bridge to UDP
+  position 0.
+- matrixlab client `-tls/-tls-gate/-tls-name/-tls-insecure/-ech-config`.
+- Client-signed usage grants and exit-signed claims on the matrix TUN path.
+- `run_matrix_dist.sh` verifies `ech_accepted=true` and settles usage.
+
+### Measured
+- TLS 1.3, ECH accepted, HTTP through TUN.
+- grant=398 B / 6 packets, claim=398 B / 6 packets, paid=398.
+
+### Limits
+- TLS only client↔gateway; gateway→relay and relay↔relay are UDP.
+- Self-signed cert + `-tls-insecure`; no PKI/pinning.
+- Usage counts exit-bound payload only; SIGKILL may leave last grant one interval stale.
+
 ## [0.57.0] - 2026-12-08
 
 ### Added

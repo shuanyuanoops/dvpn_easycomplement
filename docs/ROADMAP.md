@@ -119,8 +119,8 @@ bash scripts/run_dht.sh
 - [x] 可验证 seed（DKG 公钥 + shuffle proof 派生；不是单独 commit-reveal）
 - [x] 2-of-3 DKG（kyber；dkg.json 仍是进程内模拟）
 - [x] 单层 exit payload 加密（取消三层 onion/telescoping）
-- [ ] matrix TUN 接 TLS/ECH
-- [ ] matrix TUN 接 usage grant/claim
+- [x] matrix TUN 接 TLS/ECH（client↔gateway，gateway→relay 仍 UDP）
+- [x] matrix TUN 接 usage grant/claim（exit 方向 payload）
 - [ ] 真链/模拟链边界确定
 - [ ] 清理旧文档 `docs/OVERVIEW.md` 的重复/过期段落（README/TORPATH/SCHEME_C 已更新）
 

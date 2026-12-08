@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,7 +30,9 @@ import (
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
 	"dvpn-sim/internal/torpath"
+	"dvpn-sim/internal/transport"
 	"dvpn-sim/internal/tun"
+	"dvpn-sim/internal/usage"
 )
 
 func main() {
@@ -64,6 +68,10 @@ func relay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	file := fs.String("file", "", "relay json")
 	tunMode := fs.Bool("tun", false, "exit TUN data plane")
+	claimOut := fs.String("claim-out", "", "node-signed usage claim JSON output (exit position only)")
+	usageSession := fs.String("usage-session", "matrix", "usage session id")
+	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
+	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "claim refresh interval")
 	fs.Parse(args)
 	r, err := matrix.ReadRelay(*file)
 	if err != nil {
@@ -79,6 +87,51 @@ func relay(args []string) {
 	}
 	defer conn.Close()
 	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q\n", r.Position, r.Listen, r.Next, r.Prev)
+
+	// Only the exit position decrypts payload and can claim usage. Its claim
+	// key is fresh Ed25519; the Node field is the X25519 public key derived
+	// from ExitPriv, i.e. exactly the hex(ExitPub) the client signs against.
+	var exitBytes, exitPackets atomic.Int64
+	var claimWriter *usageWriter
+	if r.IsExit() && *claimOut != "" {
+		claimPub, claimPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			log.Fatal(err)
+		}
+		exitKey, err := ecdh.X25519().NewPrivateKey(r.ExitPriv)
+		if err != nil {
+			log.Fatal(err)
+		}
+		node := hex.EncodeToString(exitKey.PublicKey().Bytes())
+		writeClaim := func() error {
+			claim := usage.Claim{
+				Session: *usageSession,
+				Node:    node,
+				Epoch:   *usageEpoch,
+				Bytes:   exitBytes.Load(),
+				Packets: exitPackets.Load(),
+				Pub:     claimPub,
+			}
+			usage.SignClaim(&claim, claimPriv)
+			return writeUsageJSON(*claimOut, claim)
+		}
+		if err := writeClaim(); err != nil {
+			log.Fatalf("usage claim: %v", err)
+		}
+		claimWriter = startUsageWriter(*usageInterval, writeClaim)
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sig
+			claimWriter.stop()
+			if err := writeClaim(); err != nil {
+				log.Printf("usage final claim: %v", err)
+			}
+			fmt.Printf("relay pos=%d usage final claim bytes=%d packets=%d node=%s\n",
+				r.Position, exitBytes.Load(), exitPackets.Load(), node)
+			os.Exit(0)
+		}()
+	}
 
 	var lastClientPub atomic.Pointer[[]byte]
 	var tunDev *tun.Native
@@ -148,6 +201,10 @@ func relay(args []string) {
 					log.Printf("open: %v", err)
 					continue
 				}
+				// Claim the decrypted plaintext, i.e. the bytes the client
+				// put into the exit-bound payload (same count as the grant).
+				exitBytes.Add(int64(len(payload)))
+				exitPackets.Add(1)
 				lastClientPub.Store(&cp)
 				if tunDev != nil {
 					pkt := payload
@@ -204,21 +261,127 @@ func send(conn *net.UDPConn, b []byte, addr string) {
 	conn.WriteToUDP(b, a)
 }
 
+// writeUsageJSON replaces path atomically (temp file + rename) so a reader can
+// never observe a half-written signed grant/claim while a periodic writer runs.
+func writeUsageJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// usageWriter refreshes a signed usage record every interval until stop. A
+// SIGKILL therefore leaves the most recently written record on disk.
+type usageWriter struct {
+	interval time.Duration
+	write    func() error
+	done     chan struct{}
+	stopped  chan struct{}
+	once     sync.Once
+}
+
+func startUsageWriter(interval time.Duration, write func() error) *usageWriter {
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	w := &usageWriter{
+		interval: interval,
+		write:    write,
+		done:     make(chan struct{}),
+		stopped:  make(chan struct{}),
+	}
+	go func() {
+		defer close(w.stopped)
+		t := time.NewTicker(w.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-t.C:
+				if err := w.write(); err != nil {
+					log.Printf("usage periodic write: %v", err)
+				}
+			}
+		}
+	}()
+	return w
+}
+
+// stop halts the periodic writer and waits for it, so the caller can write one
+// final record without racing the ticker.
+func (w *usageWriter) stop() {
+	w.once.Do(func() { close(w.done) })
+	<-w.stopped
+}
+
+// usageEd25519 derives the client's usage signing key. An explicit key is
+// optional; otherwise a fresh key is generated at startup.
+func usageEd25519(hexKey string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	hexKey = strings.TrimSpace(hexKey)
+	if hexKey == "" {
+		return ed25519.GenerateKey(rand.Reader)
+	}
+	raw, err := hex.DecodeString(strings.TrimPrefix(hexKey, "0x"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("usage key: %w", err)
+	}
+	var priv ed25519.PrivateKey
+	switch len(raw) {
+	case ed25519.SeedSize:
+		priv = ed25519.NewKeyFromSeed(raw)
+	case ed25519.PrivateKeySize:
+		priv = ed25519.PrivateKey(raw)
+	default:
+		return nil, nil, fmt.Errorf("usage key: want %d-byte seed or %d-byte private key, got %d bytes",
+			ed25519.SeedSize, ed25519.PrivateKeySize, len(raw))
+	}
+	return priv.Public().(ed25519.PublicKey), priv, nil
+}
+
 func client(args []string) {
 	fs := flag.NewFlagSet("client", flag.ExitOnError)
 	file := fs.String("file", "", "client json")
 	n := fs.Int("n", 100, "packets")
 	tunMode := fs.Bool("tun", false, "TUN data plane")
+	tlsMode := fs.Bool("tls", false, "connect to the entry through a TLS 1.3 gateway")
+	tlsGate := fs.String("tls-gate", "127.0.0.1:17443", "TLS gateway address")
+	tlsName := fs.String("tls-name", "dvpn.local", "TLS server name")
+	tlsInsecure := fs.Bool("tls-insecure", true, "skip TLS certificate verification (demo)")
+	echConfigPath := fs.String("ech-config", "", "ECHConfigList file for TLS ECH")
+	usageOut := fs.String("usage-out", "", "client-signed usage grant JSON output (TUN mode)")
+	usageSession := fs.String("usage-session", "matrix", "usage session id")
+	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
+	usageClient := fs.String("usage-client", "client", "client label in grants")
+	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "grant refresh interval")
+	usageKeyHex := fs.String("usage-key", "", "optional Ed25519 usage private key (hex seed or private key)")
 	fs.Parse(args)
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
 		log.Fatal(err)
 	}
-	addr, err := net.ResolveUDPAddr("udp", c.Entry)
-	if err != nil {
-		log.Fatal(err)
+
+	// One fixed frame size on both transports. UDP keeps datagram
+	// boundaries; TLS uses io.ReadFull over the stream.
+	const frameSize = 1200
+	var conn transport.FrameConn
+	if *tlsMode {
+		var echConfig []byte
+		if *echConfigPath != "" {
+			echConfig, err = os.ReadFile(*echConfigPath)
+			if err != nil {
+				log.Fatalf("ech config: %v", err)
+			}
+		}
+		conn, err = transport.DialTLSECH(*tlsGate, *tlsName, *tlsInsecure, frameSize, echConfig)
+	} else {
+		conn, err = transport.DialUDP(c.Entry, frameSize)
 	}
-	conn, err := net.DialUDP("udp", nil, addr)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -244,6 +407,8 @@ func client(args []string) {
 
 	var replies atomic.Int64
 	var tunDev *tun.Native
+	var usageBytes, usagePackets atomic.Int64
+	var finalGrant func()
 	if *tunMode {
 		tunDev, err = tun.Open(c.TUNName)
 		if err != nil {
@@ -254,15 +419,54 @@ func client(args []string) {
 			log.Fatal(err)
 		}
 		fmt.Printf("matrix client TUN %s ip=%s (single layer to exit)\n", tunDev.Name(), c.TUNIP)
+		if *usageOut != "" {
+			grantPub, grantPriv, err := usageEd25519(*usageKeyHex)
+			if err != nil {
+				log.Fatal(err)
+			}
+			// The grant names the exit by the same hex string the exit
+			// derives from its X25519 private key.
+			node := hex.EncodeToString(c.ExitPub)
+			writeGrant := func() error {
+				grant := usage.Grant{
+					Session: *usageSession,
+					Client:  *usageClient,
+					Node:    node,
+					Epoch:   *usageEpoch,
+					Bytes:   usageBytes.Load(),
+					Packets: usagePackets.Load(),
+					Pub:     grantPub,
+				}
+				usage.SignGrant(&grant, grantPriv)
+				return writeUsageJSON(*usageOut, grant)
+			}
+			// Write immediately: even an early SIGKILL leaves a grant file.
+			if err := writeGrant(); err != nil {
+				log.Fatalf("usage grant: %v", err)
+			}
+			w := startUsageWriter(*usageInterval, writeGrant)
+			var once sync.Once
+			finalGrant = func() {
+				once.Do(func() {
+					w.stop()
+					if err := writeGrant(); err != nil {
+						log.Printf("usage final grant: %v", err)
+					}
+					fmt.Printf("matrix client usage final grant bytes=%d packets=%d node=%s\n",
+						usageBytes.Load(), usagePackets.Load(), node)
+				})
+			}
+			// Normal TUN-loop exit (transport error or signal) flushes it.
+			defer finalGrant()
+		}
 	}
 	go func() {
-		buf := make([]byte, 4096)
 		for {
-			nn, err := conn.Read(buf)
+			frameBytes, err := conn.ReadFrame()
 			if err != nil {
 				return
 			}
-			inner, typ, _, _, err := frame.Decode(buf[:nn])
+			inner, typ, _, _, err := frame.Decode(frameBytes)
 			if err != nil || typ != frame.TypeReply {
 				continue
 			}
@@ -282,7 +486,17 @@ func client(args []string) {
 	if *tunMode {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		go func() { <-sig; tunDev.Close() }()
+		go func() {
+			<-sig
+			// A raw syscall.Read blocked on the TUN fd is not guaranteed to
+			// return just because another goroutine closes the fd, so flush
+			// the final grant here and exit.
+			tunDev.Close()
+			if finalGrant != nil {
+				finalGrant()
+			}
+			os.Exit(0)
+		}()
 		buf := make([]byte, c.MTU)
 		var seq uint64
 		for {
@@ -298,13 +512,17 @@ func client(args []string) {
 				continue
 			}
 			seq++
-			out, err := frame.Encode(inner, 1200, frame.TypeSingle, tag, seq)
+			out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
 			if err != nil {
 				continue
 			}
-			if _, err := conn.Write(out); err != nil {
+			if err := conn.WriteFrame(out); err != nil {
 				break
 			}
+			// Count payload read from the client TUN only after the frame
+			// carrying it was fully handed to the transport.
+			usageBytes.Add(int64(nn))
+			usagePackets.Add(1)
 		}
 		fmt.Printf("matrix client TUN done\n")
 		return
@@ -316,14 +534,18 @@ func client(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.Encode(inner, 1200, frame.TypeSingle, tag, uint64(i+1))
+		out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, uint64(i+1))
 		if err != nil {
 			log.Fatal(err)
 		}
-		conn.Write(out)
+		conn.WriteFrame(out)
 	}
 	time.Sleep(300 * time.Millisecond)
-	fmt.Printf("matrix client: sent=%d replies=%d entry=%s (single layer to exit; no hop IDs)\n", *n, replies.Load(), c.Entry)
+	transportName := "udp"
+	if *tlsMode {
+		transportName = "tls"
+	}
+	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; no hop IDs)\n", *n, replies.Load(), c.Entry, transportName)
 }
 
 func initParticipant(args []string) {

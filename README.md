@@ -40,6 +40,10 @@ go test ./...
 - **DHT**：`subc:<token>`/`subr:<token>` 存密文，`matrix` 存矩阵。
 - **数据面**：client 用 exit 临时公钥加密一次；第一/第二跳转发 opaque 密文；
   exit 解密并写 exit TUN；回复用 client 临时公钥加密。
+- **TLS/ECH**：client 到 `cmd/matrixgate` 是 TLS 1.3 + ECH；网关把固定 1200 B
+  帧转成 UDP 给位置 0。
+- **usage**：client 签 grant，exit 签 claim；脚本用 `cmd/settle` 结算，
+  `paid_bytes = min(grant, claim)`。
 
 ## 目录
 
@@ -59,7 +63,9 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 
 - DKG 是**进程内模拟**：`dkg.json` 里包含全部 share；生产必须每个 AS 只拿自己的一份。
 - `publish` 仍在单进程里做 shuffle/解密/矩阵组装；证明已校验，但没有独立的公开 verifier 服务。
-- TLS/ECH/usage 还没接到 matrix TUN；只在 `legacy/`。
+- TLS 只保护 client↔gateway；gateway→位置0、relay 之间仍是 UDP，payload 只有到 exit 的单层加密。
+- TLS 是自签 + `-tls-insecure`，没有 PKI/证书固定。
+- usage 已接 matrix TUN，但只计 exit 方向的 payload；SIGKILL 时最后一个 grant 可能晚一个周期。
 - 没有真链；`internal/chain` 是模拟。
 - DHT 不是完整 Kademlia；提交 token 仍可能按网络层关联。
 - `cmd/torpathsim` 是早期矩阵模拟，不是当前主路径。

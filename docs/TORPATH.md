@@ -79,7 +79,9 @@ participant：
 - shuffle：Neff proof 验证；
 - 解密：至少 2 share；1 share 失败；
 - 矩阵：无 id/地址/固定 role；
-- 端到端：`scripts/run_matrix_dist.sh` 的 HTTP 通过。
+- 端到端：`scripts/run_matrix_dist.sh` 的 HTTP 通过；
+- TLS 1.3 + ECH：client ↔ matrixgate，网关日志 `ech_accepted=true`；
+- usage：client grant + exit claim，`cmd/settle` 得到 `paid_bytes>0`。
 
 ## 8. 限制
 
@@ -87,4 +89,7 @@ participant：
 - publish 是单进程组合者，不是独立 AS 服务；
 - 矩阵配对 seed 是公开派生的，不是额外 VSS；
 - token 提交没有匿名网络层；
-- TLS/ECH/usage/真链未接。
+- TLS 只到网关，网关→relay/relay 之间仍是 UDP；
+- 自签证书 + `-tls-insecure`，无 PKI；
+- usage 只计 exit 方向 payload，SIGKILL 可能晚一个 grant 周期；
+- 真链未接。
