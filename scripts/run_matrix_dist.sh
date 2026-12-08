@@ -14,6 +14,7 @@ cleanup(){ for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; [[ -
 trap cleanup EXIT
 echo '== build =='
 go build -o bin/matrixlab ./cmd/matrixlab
+go build -o bin/dhtnode ./cmd/dhtnode
 echo '== client netns =='
 ip link set lo up
 unshare -n sleep 300 & NS=$!
@@ -30,17 +31,23 @@ bin/matrixlab init -id client  -role client -ip 10.99.0.2       -tun-ip 10.99.0.
 bin/matrixlab init -id entry-0 -role entry  -ip 10.200.0.1:18101 -out "$TMP" >/dev/null
 bin/matrixlab init -id middle-0 -role middle -ip 127.0.0.1:18102 -out "$TMP" >/dev/null
 bin/matrixlab init -id exit-0  -role exit   -ip 127.0.0.1:18103 -tun-ip 10.99.0.1/24 -out "$TMP" >/dev/null
+echo '== DHT nodes =='
+bin/dhtnode -addr 127.0.0.1:19301 > "$TMP/dht-1.log" 2>&1 & PIDS+=($!)
+sleep .3
+bin/dhtnode -addr 127.0.0.1:19302 -join 127.0.0.1:19301 > "$TMP/dht-2.log" 2>&1 & PIDS+=($!)
+bin/dhtnode -addr 127.0.0.1:19303 -join 127.0.0.1:19301 > "$TMP/dht-3.log" 2>&1 & PIDS+=($!)
+sleep .5
 echo '== 3 independent AS shares =='
 for i in 0 1 2; do bin/matrixlab as-share -id "$i" -out "$TMP/share-$i.json" >/dev/null; done
 echo '== AS publish (public keys + 3-of-3 shares) =='
-bin/matrixlab publish -dir "$TMP" -shares "$TMP/share-0.json,$TMP/share-1.json,$TMP/share-2.json" -out "$TMP/matrix.json"
+bin/matrixlab publish -dir "$TMP" -shares "$TMP/share-0.json,$TMP/share-1.json,$TMP/share-2.json" -dht 127.0.0.1:19301 -out "$TMP/matrix.json"
 echo '== each participant publishes its encrypted-IP tuples =='
 for id in client entry-0 middle-0 exit-0; do
-  bin/matrixlab tuple -priv "$TMP/priv-$id.json" -matrix "$TMP/matrix.json" -out "$TMP/tuple-$id.json" >/dev/null
+  bin/matrixlab tuple -priv "$TMP/priv-$id.json" -dht 127.0.0.1:19301 -out "$TMP/tuple-$id.json" >/dev/null
 done
 echo '== each participant resolves only its own view =='
 for id in client entry-0 middle-0 exit-0; do
-  bin/matrixlab resolve -priv "$TMP/priv-$id.json" -matrix "$TMP/matrix.json" -tuples "$TMP" -out "$TMP/runtime-$id.json" >/dev/null
+  bin/matrixlab resolve -priv "$TMP/priv-$id.json" -dht 127.0.0.1:19301 -tuples "$TMP" -out "$TMP/runtime-$id.json" >/dev/null
 done
 cp "$TMP/runtime-client.json" "$TMP/client.json"
 for id in entry-0 middle-0 exit-0; do cp "$TMP/runtime-$id.json" "$TMP/$id.json"; done

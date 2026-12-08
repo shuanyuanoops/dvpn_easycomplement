@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"dvpn-sim/internal/dhtnet"
 	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/matrix"
@@ -358,6 +359,7 @@ func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
 	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
 	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
+	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address; publish matrix there")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
 	files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
@@ -410,6 +412,12 @@ func publish(args []string) {
 	if err := os.WriteFile(*out, b, 0o644); err != nil {
 		log.Fatal(err)
 	}
+	if *dhtBootstrap != "" {
+		if err := dhtPut("matrix", b, *dhtBootstrap); err != nil {
+			log.Fatalf("dht publish: %v", err)
+		}
+		fmt.Printf("publish: matrix also in DHT via %s\n", *dhtBootstrap)
+	}
 	fmt.Printf("publish: %d pubs -> %d rows\n", len(pubs), len(m.Rows))
 }
 
@@ -417,18 +425,19 @@ func makeTuple(args []string) {
 	fs := flag.NewFlagSet("tuple", flag.ExitOnError)
 	priv := fs.String("priv", "", "private participant json")
 	matrixPath := fs.String("matrix", "", "matrix json")
+	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address for matrix")
 	out := fs.String("out", "", "tuple json output")
 	fs.Parse(args)
 	p, err := setup.Load(*priv)
 	if err != nil {
 		log.Fatal(err)
 	}
-	var m setup.Matrix
-	b, err := os.ReadFile(*matrixPath)
+	mb, err := loadMatrix(*matrixPath, *dhtBootstrap)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
+	var m setup.Matrix
+	if err := json.Unmarshal(mb, &m); err != nil {
 		log.Fatal(err)
 	}
 	tuples, err := p.BuildTuples(&m)
@@ -446,6 +455,7 @@ func resolve(args []string) {
 	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
 	priv := fs.String("priv", "", "private participant json")
 	matrixPath := fs.String("matrix", "", "matrix json")
+	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address for matrix")
 	tupleDir := fs.String("tuples", "", "directory with tuple-*.json")
 	out := fs.String("out", "", "runtime json")
 	fs.Parse(args)
@@ -453,12 +463,12 @@ func resolve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var m setup.Matrix
-	b, err := os.ReadFile(*matrixPath)
+	mb, err := loadMatrix(*matrixPath, *dhtBootstrap)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
+	var m setup.Matrix
+	if err := json.Unmarshal(mb, &m); err != nil {
 		log.Fatal(err)
 	}
 	files, _ := filepath.Glob(filepath.Join(*tupleDir, "tuple-*.json"))
@@ -477,9 +487,42 @@ func resolve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	b, _ = json.MarshalIndent(v, "", "  ")
-	if err := os.WriteFile(*out, b, 0o600); err != nil {
+	outBytes, _ := json.MarshalIndent(v, "", "  ")
+	if err := os.WriteFile(*out, outBytes, 0o600); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("resolve %s -> %s\n", p.ID, *out)
+}
+
+func dhtPut(key string, val []byte, bootstrap string) error {
+	n, err := dhtnet.New("127.0.0.1:0", nil)
+	if err != nil {
+		return err
+	}
+	defer n.Close()
+	if err := n.Join(bootstrap); err != nil {
+		return err
+	}
+	n.Put(key, val, 3)
+	time.Sleep(300 * time.Millisecond)
+	return nil
+}
+
+func dhtGet(key, bootstrap string) ([]byte, error) {
+	n, err := dhtnet.New("127.0.0.1:0", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer n.Close()
+	if err := n.Join(bootstrap); err != nil {
+		return nil, err
+	}
+	return n.Get(key, 3)
+}
+
+func loadMatrix(path, bootstrap string) ([]byte, error) {
+	if bootstrap != "" {
+		return dhtGet("matrix", bootstrap)
+	}
+	return os.ReadFile(path)
 }

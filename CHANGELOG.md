@@ -11,6 +11,22 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.50.0] - 2026-12-08
+
+### Added
+- `matrixlab publish -dht`: publishes the public matrix into the UDP DHT.
+- `matrixlab tuple/resolve -dht`: fetch the matrix from DHT instead of a local
+  matrix file.
+- `run_matrix_dist.sh` starts 3 DHT nodes and uses DHT for matrix distribution.
+
+### Measured
+- Distributed setup + matrix TUN still works; matrix is fetched via DHT.
+
+### Limits
+- DHT carries the public matrix, not the private keys or pub-* submissions yet.
+- 3-of-3 XOR shares, not 2-of-3 DKG.
+- TLS/usage not wired.
+
 ## [0.49.0] - 2026-12-08
 
 ### Added
