@@ -11,6 +11,22 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.47.0] - 2026-12-08
+
+### Added
+- `internal/setup`: decentralized participant setup.
+  - Each participant generates its own temporary X25519 key; only the public
+    key leaves the participant.
+  - AS nodes publish the matrix.
+  - Neighbor IPs are sealed to the neighbor's temporary public key as tuples.
+  - `Resolve` returns only the participant's own view: client entry IP + keys,
+    or relay key + adjacent IPs.
+- Test: client/entry/middle/exit views are restricted; no full path returned.
+
+### Limits
+- Not yet wired to a CLI/script; `matrixlab gen` remains offline central.
+- Real TUN matrix still uses `gen` files.
+
 ## [0.46.0] - 2026-12-08
 
 ### Added
