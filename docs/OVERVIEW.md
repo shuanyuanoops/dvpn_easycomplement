@@ -215,6 +215,9 @@ client -> 自己套洋葱
 
 `cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
 
+`bash scripts/run_matrix_dist.sh` 是**分散 setup + DHT 矩阵 + 矩阵 TUN**：每个 participant 自己 `init` 私钥，只把 `pub:<id>` 放进 DHT；3 个独立 AS share；publish 从 DHT 取 pub、合并 share、发布矩阵到 DHT；各自 `tuple`/`resolve` 只得到 entry 或邻居；没有中央 `gen`。`bash scripts/run_dht.sh` 是 DHT bootstrap/join put/get 的独立 demo。
+`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
+
 `bash scripts/run_matrix_dist.sh` 是**分散 setup + DHT 矩阵 + 矩阵 TUN**：每个 participant 自己 `init` 私钥，只发布公钥；AS 2-of-3 发布矩阵；各自 `tuple`/`resolve` 只得到 entry 或邻居；没有中央 `gen`。`bash scripts/run_matrix_tun.sh` 是旧离线包的 TUN：client TUN → entry/middle/exit → exit TUN → HTTP，运行时没有 controller/registry；离线 `gen` 仍知道全局。`bash scripts/run_matrix.sh` 是 echo 版：离线 `matrixlab gen` 生成每个参与者的文件；运行时 client 只读 entry 地址 + 3 把 key，不经过 controller/registry；relay 只读自己的下一跳。实测 100/100 回包。gen 是离线 setup，知道全局；运行时没有中央。配对使用 **3 个 AS 的 2-of-3 seed share**：任意 2 个 AS 可以恢复 seed 并发布矩阵；单个 AS 不知道；board 只拿到矩阵的临时公钥，不拿 seed，也不拿真实 ID。临时公钥用 `Submission{Role,Pub}` 匿名提交，提交里没有 ID/地址/AS/client 身份；`CombineSeed` 会先校验每个 share 的 commit。
 
 **注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密。单进程的 `buildTest` 只是测试 harness，已不导出；`cmd/torpathsim` 走 `BuildBlind`，只接受临时公钥，测试确认矩阵里没有 ID/地址/AS。真实 UDP 还没接。

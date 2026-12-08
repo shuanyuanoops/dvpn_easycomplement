@@ -59,6 +59,7 @@
 | v0.51 | setup 的 tuple/resolve 也走 DHT | `run_matrix_dist.sh` |
 | v0.52 | DHT put 校验/重试；pub 提交仍本地 | `matrixlab` |
 | v0.53 | pub/matrix 全部走 DHT | `init/publish/tuple/resolve -dht` |
+| v0.54 | 删除中央 gen 和旧矩阵 demo | `run_matrix_dist.sh` 唯一路径 |
 
 全量：`go test ./...` 通过。
 

@@ -29,11 +29,9 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matrixlab gen|relay|client ...")
+		log.Fatal("usage: matrixlab init|publish|tuple|resolve|as-share|relay|client ...")
 	}
 	switch os.Args[1] {
-	case "gen":
-		gen(os.Args[2:])
 	case "relay":
 		relay(os.Args[2:])
 	case "client":
@@ -51,33 +49,6 @@ func main() {
 	default:
 		log.Fatalf("unknown mode %q", os.Args[1])
 	}
-}
-
-func gen(args []string) {
-	fs := flag.NewFlagSet("gen", flag.ExitOnError)
-	entry := fs.String("entry", "127.0.0.1:18101", "entry listen")
-	middle := fs.String("middle", "127.0.0.1:18102", "middle listen")
-	exit := fs.String("exit", "127.0.0.1:18103", "exit listen")
-	out := fs.String("out", "/tmp/dvpn-matrix", "output directory")
-	clientTUN := fs.String("client-tun", "10.99.0.2/24", "client TUN CIDR")
-	exitTUN := fs.String("exit-tun", "10.99.0.1/24", "exit TUN CIDR")
-	fs.Parse(args)
-	c, rs, err := matrix.Generate(*entry, *middle, *exit, *clientTUN, *exitTUN)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := os.MkdirAll(*out, 0o755); err != nil {
-		log.Fatal(err)
-	}
-	if err := matrix.WriteJSON(filepath.Join(*out, "client.json"), c); err != nil {
-		log.Fatal(err)
-	}
-	for _, r := range rs {
-		if err := matrix.WriteJSON(filepath.Join(*out, r.ID+".json"), r); err != nil {
-			log.Fatal(err)
-		}
-	}
-	fmt.Printf("wrote %s (client + 3 relays)\n", *out)
 }
 
 func relay(args []string) {

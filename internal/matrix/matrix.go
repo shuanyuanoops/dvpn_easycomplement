@@ -1,7 +1,6 @@
 package matrix
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -30,27 +29,6 @@ type RelayFile struct {
 	TUNIP   string `json:"tun_ip,omitempty"`
 	TUNName string `json:"tun_name,omitempty"`
 	MTU     int    `json:"mtu,omitempty"`
-}
-
-// Generate creates the offline matrix package. This is a setup step; at runtime
-// no controller/registry is involved.
-func Generate(entry, middle, exit, clientTUN, exitTUN string) (ClientFile, []RelayFile, error) {
-	var c ClientFile
-	c.Entry = entry
-	c.TUNIP = clientTUN
-	c.TUNName = "dvpn0"
-	c.MTU = 800
-	for i := range c.Keys {
-		c.Keys[i] = make([]byte, 32)
-		if _, err := rand.Read(c.Keys[i]); err != nil {
-			return c, nil, err
-		}
-	}
-	return c, []RelayFile{
-		{ID: "entry-0", Role: "entry", Listen: entry, Next: middle, Key: c.Keys[0]},
-		{ID: "middle-0", Role: "middle", Listen: middle, Next: exit, Prev: entry, Key: c.Keys[1]},
-		{ID: "exit-0", Role: "exit", Listen: exit, Prev: middle, Key: c.Keys[2], Exit: true, TUNIP: exitTUN, TUNName: "dvpn1", MTU: 800},
-	}, nil
 }
 
 func WriteJSON(path string, v any) error {

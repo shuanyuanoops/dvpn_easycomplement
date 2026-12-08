@@ -11,6 +11,22 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.54.0] - 2026-12-08
+
+### Removed
+- `matrixlab gen`: the offline central generator that created all participant
+  files and knew the full mapping.
+- `scripts/run_matrix.sh` and `scripts/run_matrix_tun.sh`: old gen-based demos.
+- `matrix.Generate`.
+
+### Changed
+- The only matrix/TUN path is now `scripts/run_matrix_dist.sh`:
+  participants init their own keys, publish `pub:<id>` to DHT, AS shares,
+  publish matrix to DHT, tuple/resolve, TUN.
+
+### Measured
+- Distributed setup + matrix TUN still passes after removing gen.
+
 ## [0.53.0] - 2026-12-08
 
 ### Added

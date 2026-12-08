@@ -19,13 +19,9 @@ bash scripts/run_multi.sh       # 两个客户端、两个内层 IP，exit 按�
 bash scripts/run_nat.sh         # exit 转发 + MASQUERADE 到假公网
 bash scripts/run_usage.sh       # TUN + TLS/ECH + 双签 + 客户端签用量结算
 go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
-bash scripts/run_matrix.sh     # 真实 UDP 矩阵 echo：client 只知道 entry
-bash scripts/run_matrix_tun.sh # 真实 UDP 矩阵 TUN：client TUN -> exit TUN -> HTTP
 bash scripts/run_matrix_dist.sh # 分散 setup：各自 init -> DHT pub -> 3 AS shares -> DHT 矩阵 -> tuple/resolve -> TUN
 bash scripts/run_dht.sh        # 真实 UDP DHT：3 节点 put/get，无中心注册表
 go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
-bash scripts/run_matrix.sh     # 真实 UDP 矩阵 echo：client 只知道 entry
-bash scripts/run_matrix_tun.sh # 真实 UDP 矩阵 TUN：client TUN -> exit TUN -> HTTP
 bash scripts/run_matrix_dist.sh # 分散 setup：各自 init -> DHT pub -> 3 AS shares -> DHT 矩阵 -> tuple/resolve -> TUN
 bash scripts/run_dht.sh        # 真实 UDP DHT：3 节点 put/get，无中心注册表
 go run ./cmd/settle             # 客户端签 grant -> 节点 claim 封顶 demo
