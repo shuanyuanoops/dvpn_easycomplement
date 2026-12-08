@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -309,10 +311,18 @@ func initParticipant(args []string) {
 		log.Fatal(err)
 	}
 	if *dhtBootstrap != "" {
-		if err := dhtPut("pub:"+*id, b, *dhtBootstrap); err != nil {
-			log.Fatalf("dht pub: %v", err)
+		token := make([]byte, 32)
+		if _, err := rand.Read(token); err != nil {
+			log.Fatal(err)
 		}
-		fmt.Printf("init %s: pub also in DHT\n", *id)
+		tok := hex.EncodeToString(token)
+		if err := os.WriteFile(filepath.Join(*out, "token-"+*id+".hex"), []byte(tok), 0o644); err != nil {
+			log.Fatal(err)
+		}
+		if err := dhtPut("sub:"+tok, b, *dhtBootstrap); err != nil {
+			log.Fatalf("dht sub: %v", err)
+		}
+		fmt.Printf("init %s: pub in DHT under random token\n", *id)
 	}
 	fmt.Printf("init %s role=%s pub=%x\n", *id, *role, p.Pub())
 }
@@ -336,13 +346,26 @@ func asShare(args []string) {
 func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
 	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
-	ids := fs.String("ids", "", "comma-separated participant ids; fetch pub:<id> from DHT")
+	ids := fs.String("ids", "", "legacy: comma-separated participant ids")
+	tokensArg := fs.String("tokens", "", "comma-separated anonymous submission tokens")
 	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address; publish matrix there")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
 	var pubs []setup.Public
-	if *ids != "" && *dhtBootstrap != "" {
+	if *tokensArg != "" && *dhtBootstrap != "" {
+		for _, tok := range strings.Split(*tokensArg, ",") {
+			b, err := dhtGet("sub:"+tok, *dhtBootstrap)
+			if err != nil {
+				log.Fatalf("dht sub: %v", err)
+			}
+			var p setup.Public
+			if err := json.Unmarshal(b, &p); err != nil {
+				log.Fatal(err)
+			}
+			pubs = append(pubs, p)
+		}
+	} else if *ids != "" && *dhtBootstrap != "" {
 		for _, id := range strings.Split(*ids, ",") {
 			b, err := dhtGet("pub:"+id, *dhtBootstrap)
 			if err != nil {

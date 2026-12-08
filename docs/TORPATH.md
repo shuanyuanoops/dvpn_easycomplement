@@ -121,10 +121,9 @@ bash scripts/run_dht.sh
 
 ## 7. 当前设计的硬错误（未修）
 
-1. **固定职责**
-   `setup.New` 把 participant 固定成 `client/entry/middle/exit`，矩阵也按三个池配对。
-   正确做法：relay 是通用节点，只有一把临时公钥；矩阵位置决定它这次是
-   entry/middle/exit，而不是身份决定职责。
+1. **固定职责（已修）**
+   relay 现在是通用 `relay` 池；矩阵位置决定它这次是 entry/middle/exit。
+   同一把临时公钥在另一行可以是别的角色。
 
 2. **pub 和 id 绑定**
    DHT key 是 `pub:<id>`，`publish -ids` 按 id 取 pub。
@@ -147,3 +146,22 @@ bash scripts/run_dht.sh
 6. **Matrix TUN 与 TLS/ECH 无关**
    Matrix TUN 只是 TUN 数据面；TLS/ECH 是入口网关的 TLS 层，当前没有接到
    矩阵路径。ECH 隐藏的是 TLS SNI，不是 TorPath 的临时公钥映射。
+
+
+## 8. DKG 是什么，当前为什么没有
+
+DKG（Distributed Key Generation）是多个参与方一起生成一个共享秘密/公钥：
+每方贡献一个随机多项式，最后每人得到一份 share，公钥/承诺公开；没有
+任何单方知道完整秘密。2-of-3 门限意味着任意两份能恢复/解密，单份不能。
+
+“可信 dealer”是指由一个中心选秘密、切 share 再分发；dealer 知道秘密。
+DKG 就是为了去掉这个 dealer。
+
+当前实现：
+
+- `as-share` 是 3 份独立 XOR share，三份必须全部合并；这是 3-of-3，
+  不是 2-of-3 DKG；
+- `publish` 是中心合并者，能看到三份 share；
+- 没有 VSS 承诺，也没有门限解密/可验证 shuffle。
+
+所以“2-of-3 DKG”还没有做，不能把 XOR 说成 DKG。

@@ -30,7 +30,7 @@ type Participant struct {
 
 func New(id, role, ip, tunIP string) (*Participant, error) {
 	switch role {
-	case "client", "entry", "middle", "exit":
+	case "client", "relay", "entry", "middle", "exit":
 	default:
 		return nil, fmt.Errorf("setup: bad role %q", role)
 	}
@@ -99,20 +99,16 @@ func BuildMatrix(parts []*Participant, as []torpath.ASNode) (*Matrix, error) {
 }
 
 func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
-	var clients, entries, middles, exits [][]byte
+	var clients, relays [][]byte
 	for _, p := range pubs {
 		switch p.Role {
 		case "client":
 			clients = append(clients, p.Pub)
-		case "entry":
-			entries = append(entries, p.Pub)
-		case "middle":
-			middles = append(middles, p.Pub)
-		case "exit":
-			exits = append(exits, p.Pub)
+		case "relay", "entry", "middle", "exit":
+			relays = append(relays, p.Pub)
 		}
 	}
-	n, err := torpath.BuildBlindSeeded(clients, entries, middles, exits, seed)
+	n, err := torpath.BuildBlindSeeded(clients, relays, relays, relays, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -120,20 +116,16 @@ func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
 }
 
 func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
-	var clients, entries, middles, exits [][]byte
+	var clients, relays [][]byte
 	for _, p := range pubs {
 		switch p.Role {
 		case "client":
 			clients = append(clients, p.Pub)
-		case "entry":
-			entries = append(entries, p.Pub)
-		case "middle":
-			middles = append(middles, p.Pub)
-		case "exit":
-			exits = append(exits, p.Pub)
+		case "relay", "entry", "middle", "exit":
+			relays = append(relays, p.Pub)
 		}
 	}
-	n, err := torpath.PublishMatrix(as, clients, entries, middles, exits)
+	n, err := torpath.PublishMatrix(as, clients, relays, relays, relays)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +145,7 @@ func (p *Participant) BuildTuples(m *Matrix) ([]Tuple, error) {
 	if !ok {
 		return nil, fmt.Errorf("setup: no row for %s", p.ID)
 	}
-	neighbors, err := neighborPubs(row, p.Role)
+	neighbors, err := neighborPubsFor(row, p.pub)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +166,7 @@ func BuildTuples(parts []*Participant, m *Matrix) ([]Tuple, error) {
 		if !ok {
 			return nil, fmt.Errorf("setup: no row for %s", p.ID)
 		}
-		neighbors, err := neighborPubs(row, p.Role)
+		neighbors, err := neighborPubsFor(row, p.pub)
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +188,7 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("setup: no row for %s", p.ID)
 	}
-	neighbors, err := neighborPubs(row, p.Role)
+	neighbors, err := neighborPubsFor(row, p.pub)
 	if err != nil {
 		return nil, err
 	}
@@ -215,8 +207,7 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 			}
 		}
 	}
-	switch p.Role {
-	case "client":
+	if p.Role == "client" {
 		var keys [3][]byte
 		for i, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
 			peer, err := ecdh.X25519().NewPublicKey(pub)
@@ -233,25 +224,31 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 			}
 		}
 		return matrix.ClientFile{Entry: ips[string(row.EntryPub)], Keys: keys, TUNIP: p.TUNIP, TUNName: p.TUN, MTU: p.MTU}, nil
-	case "entry":
-		key, err := relayKey(p, row.ClientPub, 0)
-		if err != nil {
-			return nil, err
-		}
-		return matrix.RelayFile{ID: p.ID, Role: "entry", Listen: p.IP, Next: ips[string(row.MiddlePub)], Prev: ips[string(row.ClientPub)], Key: key}, nil
-	case "middle":
-		key, err := relayKey(p, row.ClientPub, 1)
-		if err != nil {
-			return nil, err
-		}
-		return matrix.RelayFile{ID: p.ID, Role: "middle", Listen: p.IP, Next: ips[string(row.ExitPub)], Prev: ips[string(row.EntryPub)], Key: key}, nil
-	case "exit":
-		key, err := relayKey(p, row.ClientPub, 2)
-		if err != nil {
-			return nil, err
-		}
-		return matrix.RelayFile{ID: p.ID, Role: "exit", Listen: p.IP, Prev: ips[string(row.MiddlePub)], Key: key, Exit: true, TUNIP: p.TUNIP, TUNName: "dvpn1", MTU: p.MTU}, nil
 	}
+	pos := positionOf(row, p.pub)
+	if pos < 0 {
+		return nil, errors.New("setup: relay not in row")
+	}
+	key, err := relayKey(p, row.ClientPub, pos)
+	if err != nil {
+		return nil, err
+	}
+	rf := matrix.RelayFile{ID: p.ID, Role: []string{"entry", "middle", "exit"}[pos], Listen: p.IP, Key: key}
+	switch pos {
+	case 0:
+		rf.Prev = ips[string(row.ClientPub)]
+		rf.Next = ips[string(row.MiddlePub)]
+	case 1:
+		rf.Prev = ips[string(row.EntryPub)]
+		rf.Next = ips[string(row.ExitPub)]
+	case 2:
+		rf.Prev = ips[string(row.MiddlePub)]
+		rf.Exit = true
+		rf.TUNIP = p.TUNIP
+		rf.TUNName = "dvpn1"
+		rf.MTU = p.MTU
+	}
+	return rf, nil
 	return nil, errors.New("setup: bad role")
 }
 
@@ -276,18 +273,31 @@ func rowFor(m *Matrix, pub []byte) (torpath.Row, bool) {
 	return torpath.Row{}, false
 }
 
-func neighborPubs(r torpath.Row, role string) ([][]byte, error) {
-	switch role {
-	case "client":
+func positionOf(r torpath.Row, pub []byte) int {
+	switch {
+	case eq(r.EntryPub, pub):
+		return 0
+	case eq(r.MiddlePub, pub):
+		return 1
+	case eq(r.ExitPub, pub):
+		return 2
+	}
+	return -1
+}
+
+func neighborPubsFor(r torpath.Row, pub []byte) ([][]byte, error) {
+	if eq(r.ClientPub, pub) {
 		return [][]byte{r.EntryPub}, nil
-	case "entry":
+	}
+	switch positionOf(r, pub) {
+	case 0:
 		return [][]byte{r.ClientPub, r.MiddlePub}, nil
-	case "middle":
+	case 1:
 		return [][]byte{r.EntryPub, r.ExitPub}, nil
-	case "exit":
+	case 2:
 		return [][]byte{r.MiddlePub}, nil
 	}
-	return nil, errors.New("setup: bad role")
+	return nil, errors.New("setup: participant not in row")
 }
 
 func eq(a, b []byte) bool {
