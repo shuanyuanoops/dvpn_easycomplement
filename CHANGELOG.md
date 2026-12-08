@@ -11,6 +11,20 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.42.0] - 2026-12-08
+
+### Added
+- `internal/dhtnet` + `cmd/dhtnode`: real UDP DHT nodes; PUT replicates to K
+  closest peers, GET queries peers, no central registry.
+- `scripts/run_dht.sh`: 3-node put/get demo.
+
+### Measured
+- put from node 19004, get from node 19005: `10.0.0.1:9000`.
+
+### Limits
+- Not Kademlia yet (no k-buckets/iterative lookup); peers are configured.
+- Real transport still not using DHT.
+
 ## [0.41.0] - 2026-12-08
 
 ### Added

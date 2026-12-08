@@ -185,7 +185,9 @@ exit TUN (dvpn1)
 - `Put` 复制到 K 个最近节点；
 - `Get` 从最近节点查，不经过中心服务器；
 - 测试 20 节点、K=3，确认只有 3 个副本；
-- `RelayRecord`/`PutRelay`/`GetRelay` 提供 relay 公共目录，不含 client 分配。
+- `RelayRecord`/`PutRelay`/`GetRelay` 提供 relay 公共目录，不含 client 分配；
+- `internal/dhtnet` + `cmd/dhtnode` 是**真实 UDP DHT**：3 个节点，PUT 复制到 K 个最近节点，GET 跨节点查询，无中心注册表；
+- `bash scripts/run_dht.sh` 实测 put/get。
 
 真实 transport 还没用 DHT；旧 `internal/registry` 只给 legacy controller/client 用。
 

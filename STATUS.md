@@ -47,6 +47,7 @@
 | v0.39 | 真实 UDP 矩阵 echo，client 只知道 entry | `cmd/matrixlab`、`run_matrix.sh` |
 | v0.40 | DHT 注册表模拟；controller 移入 legacy | `internal/dht`、`legacy/` |
 | v0.41 | DHT relay 目录记录 | `PutRelay`、`GetRelay` |
+| v0.42 | 真实 UDP DHT 节点 put/get | `internal/dhtnet`、`run_dht.sh` |
 
 全量：`go test ./...` 通过。
 
