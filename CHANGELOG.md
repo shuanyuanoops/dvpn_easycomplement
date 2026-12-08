@@ -11,6 +11,16 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.44.0] - 2026-12-08
+
+### Changed
+- `run_dht.sh` now uses one bootstrap + `Join`; no static full peer list.
+- DHT put/get uses K=4 across the discovered peers.
+
+### Measured
+- bootstrap 19001, join 19002/19003, put from 19004, get from 19005:
+  `10.0.0.1:9000`.
+
 ## [0.43.0] - 2026-12-08
 
 ### Added
