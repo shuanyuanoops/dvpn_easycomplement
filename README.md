@@ -2,7 +2,7 @@
 
 3-hop dVPN 原型（仿真 + 本机真实 UDP/TUN demo）。Go 标准库为主。
 
-完整说明（所有模块、状态、边界）：[docs/OVERVIEW.md](docs/OVERVIEW.md)。
+当前主路径设计（临时公钥、完整建路、映射泄漏）：[docs/TORPATH.md](docs/TORPATH.md)。
 
 ## 运行
 
