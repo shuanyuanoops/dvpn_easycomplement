@@ -199,7 +199,9 @@ client -> 自己套洋葱
 - client 只得到 entry IP；relay 只得到相邻 IP；
 - client 用矩阵里的临时公钥 + 自己的私钥算每跳 sessionKey，套三层 onion。
 
-`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。配对使用 **3 个 AS 的 2-of-3 seed share**：任意 2 个 AS 可以恢复 seed 并发布矩阵；单个 AS 不知道；board 只拿到矩阵的临时公钥，不拿 seed，也不拿真实 ID。临时公钥用 `Submission{Role,Pub}` 匿名提交，提交里没有 ID/地址/AS/client 身份；`CombineSeed` 会先校验每个 share 的 commit。
+`cmd/torpathsim -clients 1000 -relays 30` 跑 1000 行矩阵。
+
+`bash scripts/run_matrix.sh` 是**真实 UDP 矩阵 echo**：离线 `matrixlab gen` 生成每个参与者的文件；运行时 client 只读 entry 地址 + 3 把 key，不经过 controller/registry；relay 只读自己的下一跳。实测 100/100 回包。gen 是离线 setup，知道全局；运行时没有中央。配对使用 **3 个 AS 的 2-of-3 seed share**：任意 2 个 AS 可以恢复 seed 并发布矩阵；单个 AS 不知道；board 只拿到矩阵的临时公钥，不拿 seed，也不拿真实 ID。临时公钥用 `Submission{Role,Pub}` 匿名提交，提交里没有 ID/地址/AS/client 身份；`CombineSeed` 会先校验每个 share 的 commit。
 
 **注意**：当前 shuffle 是模拟的 3 次随机置换，不是 Neff 证明；没有真实门限解密。单进程的 `buildTest` 只是测试 harness，已不导出；`cmd/torpathsim` 走 `BuildBlind`，只接受临时公钥，测试确认矩阵里没有 ID/地址/AS。真实 UDP 还没接。
 

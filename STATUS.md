@@ -44,6 +44,7 @@
 | v0.36 | 2-of-3 Shamir seed share | `NewSeedShares`、`CombineSeed` |
 | v0.37 | AS quorum 发布矩阵，board 不再组合 seed | `ASNode`、`PublishMatrix` |
 | v0.38 | 匿名临时公钥提交 + share commit 校验 | `Submission`、`PublishSubmissions` |
+| v0.39 | 真实 UDP 矩阵 echo，client 只知道 entry | `cmd/matrixlab`、`run_matrix.sh` |
 
 全量：`go test ./...` 通过。
 

@@ -11,6 +11,19 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.39.0] - 2026-12-08
+
+### Added
+- `internal/matrix` + `cmd/matrixlab`: offline matrix package, real UDP echo
+  client/relay. Client file has only entry address + three keys; relay file has
+  only its own key and adjacent addresses; no controller/registry at runtime.
+- `scripts/run_matrix.sh`: 100/100 echo replies.
+
+### Limits
+- `matrixlab gen` is an offline setup step that knows all; runtime is
+  distributed.
+- Echo only; TUN/TLS/usage not wired to matrix mode.
+
 ## [0.38.0] - 2026-12-08
 
 ### Added
