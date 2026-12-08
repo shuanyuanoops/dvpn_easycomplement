@@ -22,7 +22,7 @@ go build -o bin/linkaudit ./cmd/linkaudit
 go build -o bin/client ./cmd/client
 go build -o bin/sink ./cmd/sink
 go build -o bin/audit ./cmd/audit
-go build -o bin/controller ./cmd/controller
+go build -o bin/controller ./legacy/controller
 
 pids=()
 relay_pids=()

@@ -177,6 +177,17 @@ exit TUN (dvpn1)
 
 ## 4. 选路：现在到底谁选
 
+### 4.0 注册表：DHT 模拟
+
+`internal/dht` 是分散存储模拟：
+
+- 每个节点只存 K（默认 3）个最接近 key 的记录；
+- `Put` 复制到 K 个最近节点；
+- `Get` 从最近节点查，不经过中心服务器；
+- 测试 20 节点、K=3，确认只有 3 个副本。
+
+真实 transport 还没用 DHT；旧 `internal/registry` 只给 legacy controller/client 用。
+
 ### 4.1 真实传输（已接）
 
 ```
@@ -306,7 +317,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 | 脚本 | 证明什么 | 用到的组件 |
 |---|---|---|
 | `run_local.sh` | 固定 3 跳 UDP、收据/字节链 | client/relay/sink/audit |
-| `run_cluster.sh` | 2×2×2 relay + controller 随机 + 逐链路双签 | controller/relay/linkaudit |
+| `legacy/run_cluster.sh` | 旧 controller 中央分配 demo；不是最终方案 | legacy/controller |
 | `run_tun_lab.sh` | client TUN → exit TUN → HTTP | TUN |
 | `run_tls.sh` | TLS 1.3 入口 | tlsgate |
 | `run_tls_ech.sh` | TLS 1.3 + ECH | tlsgate/ech |

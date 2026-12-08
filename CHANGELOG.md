@@ -11,6 +11,18 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.40.0] - 2026-12-08
+
+### Added
+- `internal/dht`: decentralized registry simulation (K=3 replication, XOR
+  closest lookup); test proves only K replicas store a record.
+- Moved central `cmd/controller` and `scripts/run_cluster.sh` to `legacy/`;
+  `legacy/README.md` records obsolete designs.
+
+### Limits
+- DHT is not wired into the real transport yet.
+- TorPath matrix/path lookup still not wired into real UDP.
+
 ## [0.39.0] - 2026-12-08
 
 ### Added

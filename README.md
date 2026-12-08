@@ -10,7 +10,7 @@
 
 ```bash
 bash scripts/run_local.sh       # 固定 3 跳 demo
-bash scripts/run_cluster.sh     # 2x2x2 relay + controller 随机分配
+# legacy: legacy/run_cluster.sh (central controller, not final)
 bash scripts/run_tun_lab.sh     # TUN 端到端：client TUN -> 洋葱 -> exit TUN -> HTTP
 bash scripts/run_tls.sh         # TLS 1.3 入口网关
 bash scripts/run_tls_ech.sh     # TLS 1.3 + ECH 入口网关
@@ -72,6 +72,7 @@ go test ./...
 ## 已知限制（当前）
 
 - 真实传输的 client 仍知道完整三跳；`internal/torpath` 是矩阵/path lookup 模拟，未接真实 UDP。
+- 注册表 DHT 在 `internal/dht`（K=3 复制），还没有接真实 transport。
 - 链是独立模拟；controller 读本地 `relays.json`，收据不上链。
 - NAT demo 是假 WAN；TLS 证书自签 + `-tls-insecure`；没有 cover/PKI/REALITY。
 - `linkaudit` 在真实传输里精确比对，没有丢包容忍。
