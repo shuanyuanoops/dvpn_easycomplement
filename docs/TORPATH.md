@@ -118,3 +118,32 @@ bash scripts/run_dht.sh
 - 矩阵 TUN 没接 TLS/ECH/usage；
 - DHT 不是完整 Kademlia；
 - 没有真链。
+
+## 7. 当前设计的硬错误（未修）
+
+1. **固定职责**
+   `setup.New` 把 participant 固定成 `client/entry/middle/exit`，矩阵也按三个池配对。
+   正确做法：relay 是通用节点，只有一把临时公钥；矩阵位置决定它这次是
+   entry/middle/exit，而不是身份决定职责。
+
+2. **pub 和 id 绑定**
+   DHT key 是 `pub:<id>`，`publish -ids` 按 id 取 pub。
+   这使 `临时公钥 -> id` 可查；再叠加公开的 id->地址目录，就能还原映射。
+   正确做法：匿名随机提交 token，publisher 只拿 pub 列表，不知道 id。
+
+3. **3-of-3 不是 2-of-3**
+   当前 `as-share` 是 3 份 XOR，三份必须全部合并；任何一份缺失都不能发布。
+   2-of-3 需要 DKG/门限，不是把 Shamir 的 `CombineSeed` 换个名字。
+
+4. **publish 不可验证**
+   `publish` 合并三份 share 后调用 `BuildMatrixSeeded` 配对 pub。
+   它可以看到全部 share，也没有 VSS/Neff/commit-reveal 证明。
+   正确做法：AS 组做 DKG + 可验证 shuffle + 门限解密，或至少对配对/矩阵
+   做可验证承诺；否则 publisher 可以偏向、替换或隐瞒。
+
+5. **tuple 仍是本地文件**
+   `tuple-*.json` 由脚本收集，不是匿名通道；owner/to pub 仍可能和 id 关联。
+
+6. **Matrix TUN 与 TLS/ECH 无关**
+   Matrix TUN 只是 TUN 数据面；TLS/ECH 是入口网关的 TLS 层，当前没有接到
+   矩阵路径。ECH 隐藏的是 TLS SNI，不是 TorPath 的临时公钥映射。
