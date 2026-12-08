@@ -525,8 +525,8 @@ func dhtPut(key string, val []byte, bootstrap string) error {
 		}
 		err = n.Join(bootstrap)
 		if err == nil {
-			n.Put(key, val, 3)
-			time.Sleep(500 * time.Millisecond)
+			err = n.PutReliable(key, val, 3)
+			time.Sleep(300 * time.Millisecond)
 		}
 		n.Close()
 		if err != nil {

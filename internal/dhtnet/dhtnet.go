@@ -94,6 +94,7 @@ func (n *Node) serve() {
 			n.mu.Lock()
 			n.store[m.Key] = append([]byte(nil), m.Val...)
 			n.mu.Unlock()
+			writeResp(n.conn, remote, response{Found: true})
 			if m.TTL > 0 {
 				for _, p := range n.closest(m.Key, m.K) {
 					if p == n.Addr {
@@ -167,6 +168,35 @@ func (n *Node) Join(bootstrap string) error {
 	n.mu.Lock()
 	n.Peers = append(n.Peers, r.Peers...)
 	n.mu.Unlock()
+	return nil
+}
+
+// PutReliable writes locally and waits for at least one peer to acknowledge.
+func (n *Node) PutReliable(key string, val []byte, k int) error {
+	n.mu.Lock()
+	n.store[key] = append([]byte(nil), val...)
+	n.mu.Unlock()
+	n.mu.RLock()
+	peers := append([]string(nil), n.Peers...)
+	n.mu.RUnlock()
+	acks := 0
+	var last error
+	for _, p := range peers {
+		if p == n.Addr {
+			continue
+		}
+		if _, ok := rpc(p, message{Op: "put", Key: key, Val: val, TTL: 0, K: k}, 500*time.Millisecond); ok {
+			acks++
+		} else {
+			last = errors.New("dhtnet: peer ack failed")
+		}
+	}
+	if acks == 0 && len(peers) > 0 {
+		if last != nil {
+			return last
+		}
+		return errors.New("dhtnet: no peer acknowledged")
+	}
 	return nil
 }
 
