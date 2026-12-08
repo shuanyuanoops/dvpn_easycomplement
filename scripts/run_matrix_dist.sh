@@ -30,8 +30,10 @@ bin/matrixlab init -id client  -role client -ip 10.99.0.2       -tun-ip 10.99.0.
 bin/matrixlab init -id entry-0 -role entry  -ip 10.200.0.1:18101 -out "$TMP" >/dev/null
 bin/matrixlab init -id middle-0 -role middle -ip 127.0.0.1:18102 -out "$TMP" >/dev/null
 bin/matrixlab init -id exit-0  -role exit   -ip 127.0.0.1:18103 -tun-ip 10.99.0.1/24 -out "$TMP" >/dev/null
-echo '== AS publish (public keys only) =='
-bin/matrixlab publish -dir "$TMP" -out "$TMP/matrix.json"
+echo '== 3 independent AS shares =='
+for i in 0 1 2; do bin/matrixlab as-share -id "$i" -out "$TMP/share-$i.json" >/dev/null; done
+echo '== AS publish (public keys + 3-of-3 shares) =='
+bin/matrixlab publish -dir "$TMP" -shares "$TMP/share-0.json,$TMP/share-1.json,$TMP/share-2.json" -out "$TMP/matrix.json"
 echo '== each participant publishes its encrypted-IP tuples =='
 for id in client entry-0 middle-0 exit-0; do
   bin/matrixlab tuple -priv "$TMP/priv-$id.json" -matrix "$TMP/matrix.json" -out "$TMP/tuple-$id.json" >/dev/null

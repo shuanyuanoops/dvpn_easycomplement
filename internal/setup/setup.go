@@ -98,6 +98,27 @@ func BuildMatrix(parts []*Participant, as []torpath.ASNode) (*Matrix, error) {
 	return BuildMatrixPublic(pubs, as)
 }
 
+func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
+	var clients, entries, middles, exits [][]byte
+	for _, p := range pubs {
+		switch p.Role {
+		case "client":
+			clients = append(clients, p.Pub)
+		case "entry":
+			entries = append(entries, p.Pub)
+		case "middle":
+			middles = append(middles, p.Pub)
+		case "exit":
+			exits = append(exits, p.Pub)
+		}
+	}
+	n, err := torpath.BuildBlindSeeded(clients, entries, middles, exits, seed)
+	if err != nil {
+		return nil, err
+	}
+	return &Matrix{Rows: n.Rows}, nil
+}
+
 func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
 	var clients, entries, middles, exits [][]byte
 	for _, p := range pubs {

@@ -11,6 +11,21 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.49.0] - 2026-12-08
+
+### Added
+- `matrixlab as-share`: three independent AS XOR shares, each in its own file.
+- `matrixlab publish -shares`: combines the three shares; no single publish
+  process generates the seed on its own.
+- `run_matrix_dist.sh` now uses 3 independent AS share files.
+
+### Measured
+- Distributed setup + matrix TUN still returns the HTTP directory listing.
+
+### Limits
+- 3-of-3 XOR, not 2-of-3 threshold/DKG; publish still combines all shares.
+- DHT not used by setup yet.
+
 ## [0.48.0] - 2026-12-08
 
 ### Added

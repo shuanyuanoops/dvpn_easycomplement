@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -40,6 +41,8 @@ func main() {
 		initParticipant(os.Args[2:])
 	case "publish":
 		publish(os.Args[2:])
+	case "as-share":
+		asShare(os.Args[2:])
 	case "tuple":
 		makeTuple(os.Args[2:])
 	case "resolve":
@@ -335,9 +338,26 @@ func initParticipant(args []string) {
 	fmt.Printf("init %s role=%s pub=%x\n", *id, *role, p.Pub())
 }
 
+func asShare(args []string) {
+	fs := flag.NewFlagSet("as-share", flag.ExitOnError)
+	id := fs.Int("id", 0, "AS id 0..2")
+	out := fs.String("out", "", "share json output")
+	fs.Parse(args)
+	sh, err := torpath.NewXORShare(*id)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, _ := json.MarshalIndent(sh, "", "  ")
+	if err := os.WriteFile(*out, b, 0o600); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("as-share %d -> %s\n", *id, *out)
+}
+
 func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
 	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
+	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
 	files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
@@ -354,13 +374,37 @@ func publish(args []string) {
 		}
 		pubs = append(pubs, p)
 	}
-	as, err := torpath.NewASNodes(3, 2)
-	if err != nil {
-		log.Fatal(err)
-	}
-	m, err := setup.BuildMatrixPublic(pubs, as[:2])
-	if err != nil {
-		log.Fatal(err)
+	var m *setup.Matrix
+	if *sharesArg != "" {
+		var shares []torpath.XORShare
+		for _, f := range strings.Split(*sharesArg, ",") {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				log.Fatal(err)
+			}
+			var sh torpath.XORShare
+			if err := json.Unmarshal(b, &sh); err != nil {
+				log.Fatal(err)
+			}
+			shares = append(shares, sh)
+		}
+		seed, err := torpath.CombineXOR(shares)
+		if err != nil {
+			log.Fatal(err)
+		}
+		m, err = setup.BuildMatrixSeeded(pubs, seed)
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		as, err := torpath.NewASNodes(3, 2)
+		if err != nil {
+			log.Fatal(err)
+		}
+		m, err = setup.BuildMatrixPublic(pubs, as[:2])
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 	b, _ := json.MarshalIndent(m, "", "  ")
 	if err := os.WriteFile(*out, b, 0o644); err != nil {
