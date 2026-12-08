@@ -22,7 +22,7 @@
 ## 0. 一分钟版本
 
 - **真实数据面**：client TUN → TLS 网关 → entry → middle → exit → exit TUN / NAT。用 UDP 洋葱、X25519 会话密钥、AES-GCM、per-hop tag、seq。
-- **选路**：现在真实传输用**单个 controller 随机分配**，client 知道完整三跳（因为要自己套洋葱）。`internal/assign` 里另有一个“3 个 assignment server 各选一跳”的模拟，client 只拿 entry，但**还没接进真实传输**。
+- **选路**：现在真实传输用**单个 controller 随机分配**，client 知道完整三跳（因为要自己套洋葱）。`internal/torpath` 里另有一个矩阵/path lookup 模拟，client 只拿 entry，但**还没接进真实传输**。
 - **计量**：真实传输有逐链路双签（sender/receiver 各签一半）+ 包 hash 挑战；另有客户端签 grant、exit 签 claim、`cmd/settle` 按 `min(claim, grant)` 结算。
 - **链**：`internal/chain` 是模拟账本，有注册/质押/结算/争议/Merkle；**没有接进真实传输，也没有接进 controller/usage**。
 - **仿真**：`cmd/sim`/`cmd/bench` 是独立的事件仿真，用来算延迟、吞吐、丢包/重复包下的审计、E+X 指标；不经过真实 socket。
@@ -73,10 +73,9 @@
 └─────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────┐
-│ C. 分布式选路 / telescoping 原型（单进程模拟）               │
+│ C. TorPath 矩阵 / path lookup 原型（单进程模拟）             │
 │                                                             │
-│  cmd/assignsim -> internal/assign（3 servers + board）       │
-│  cmd/tunnelsim -> internal/assign/telescope（逐跳扩展）      │
+│  cmd/torpathsim -> internal/torpath（临时公钥矩阵）          │
 └─────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────┐
@@ -192,18 +191,7 @@ client -> 自己套洋葱
 - 客户端不“挑选”，只是接收分配结果；
 - `AS` 是注册表标签，controller 优先选 AS 不同的三跳，但不查 BGP。
 
-### 4.2 分布式选路原型（`internal/assign`，未接真实传输）
-
-- 3 个独立 assignment server，每个只选一跳；
-- bulletin board 拼 ticket，重试重复 ID/AS 冲突；
-- client view 只有 `entry + token`；
-- relay 用 hop token + 自己的 ID 只能查相邻节点；
-- **blind pickup**：client 拿一个 pickup secret，board 只存 `H(secret) -> ticket`，不存 client 身份；
-- 100 relay / 1000 client 模拟：987/1000 不同路径，0 重复 ID，100% AS 不同。
-
-blind pickup 的代码在 `internal/assign` 的 `AssignAnonymous`/`Pickup`；测试确认 board 只存 hash、不存 raw secret。注意：board 仍然知道 ticket 的完整路径，只是不知道“哪个 client 拿了它”。
-
-`internal/torpath` 是按论文结构做的矩阵/path lookup 模拟：
+### 4.2 TorPath 矩阵/path lookup 原型（未接真实传输）
 
 - 每个 client/relay 生成临时 X25519 公钥；
 - 矩阵一行只有 `client/entry/middle/exit` 的临时公钥，没有 ID/地址/AS；
@@ -221,17 +209,6 @@ blind pickup 的代码在 `internal/assign` 的 `AssignAnonymous`/`Pickup`；测
 - 不能让它知道 **临时公钥属于谁**，也不能让它知道 **哪个 client 用了哪条路径**；
 - 所以临时公钥必须和身份解耦、匿名提交；矩阵/公告板只存临时公钥；
 - 当前 `BuildBlind` 是这个方向的最小代码；`Build` 仍是测试 harness，不能当成最终信任模型。
-
-`internal/assign/routeblob.go` 另有 route blob + 2-of-3 Shamir 模拟：
-
-- `PackRoute` 把 entry/middle/exit 段逐层加密，client 只拿到外层 blob；
-- entry 解自己段得到 middle，middle 解出 exit，exit 解出 dest；
-- `SealThreshold`/`OpenThreshold` 用 2-of-3 分享包住 blob；
-- `cmd/tunnelsim -routeblob -threshold 2` 演示开关。
-
-这些仍没有接真实 UDP。
-
-**但 board 仍持有完整 ticket**；没有 Neff shuffle，没有门限解密。client 只拿 entry 后，真实数据面还没接。
 
 ### 4.3 和 TorPath 的区别
 
@@ -342,8 +319,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 |---|---|
 | `go run ./cmd/sim` | 事件仿真：hops/cell/cover/loss/dup/审计 |
 | `go run ./cmd/bench` | 多 seed 表格 + CI |
-| `go run ./cmd/assignsim` | 100 relay/1000 client 分布式选路 |
-| `go run ./cmd/tunnelsim` | client 只知道 entry 的 telescoping 模拟 |
+| `go run ./cmd/torpathsim` | 1000 client 临时公钥矩阵 + path lookup |
 | `go run ./cmd/chain` | 模拟链注册/结算/争议 |
 
 ---
@@ -362,8 +338,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 | 逐链路双签 + 挑战 | 已实现；无丢包容忍 |
 | 客户端签用量 | 已接入；200ms/SIGTERM 限制 |
 | controller 随机 + AS 偏好 | 已实现；client 知道全路径 |
-| 3 assignment server 分布式选路 | 模拟；未接真实传输 |
-| telescoping | 单进程模拟；未接真实 UDP |
+| TorPath 矩阵/path lookup | 模拟；client 只知道 entry；未接真实 UDP |
 | 模拟链 | 独立 demo；未接真实传输 |
 | 完整 TorPath（shuffle/门限） | 未实现 |
 | cover/抗流量分析 | 未实现 |
@@ -378,7 +353,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 - **AS**：注册表里的网络归属标签；不是论文里的 assignment server。
 - **assignment server**：分布式选路里独立选一跳的服务器。
 - **bulletin board**：把三个 server 的选择拼成 ticket 的公告板。
-- **telescoping**：逐跳扩展电路，client 只拿密钥、不拿远端身份。
+- **telescoping**：逐跳扩展电路，client 只拿密钥、不拿远端身份；已不是主线，原型已删除。
 - **TUN**：内核虚拟网卡，读写 IP 包。
 - **NAT/MASQUERADE**：exit 把内层私有源地址改成自己的公网地址，记住映射。
 - **grant/claim**：客户端签“最多用多少”，节点签“实际交付多少”。
@@ -395,7 +370,7 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 2. **“AS 就是多个组织”**：不是。AS 是标签；论文里的组织是 assignment server 组。
 3. **“多客户端只支持两个”**：不是硬限制；代码按内层 IP 分流，但只实测了两个。
 4. **“链已经接进真实传输”**：没有。`cmd/chain` 是独立 demo。
-5. **“telescoping 已经是真的”**：没有。它是单进程模拟。
+5. **“telescoping 已经是真的”**：没有；它不是主线，原型已删除。
 6. **“NAT 已经能上公网”**：没有。`run_nat.sh` 是假 WAN。
 7. **“TLS 有 ECH 就等于匿名”**：不是。证书自签/insecure，且只保护 client→gateway。
 8. **“洋葱是 t-of-n”**：不是。是分层加密 + 源路由；t-of-n 是论文里 assignment server 的门限解密。
@@ -427,14 +402,13 @@ receiver: link-half-v1|tag|from|to|receiver|packets|bytes
 
 ## 12. 下一步的选择
 
-1. **把 telescoping 接进真实 UDP transport**：
-   - 加 CREATE/EXTEND 控制帧；
-   - client 只连 entry；
-   - entry/middle 按 token 查 next；
-   - 这是“client 不知道三跳”的最小真实版本。
-2. **完整 TorPath**：
-   - 临时公钥矩阵、Neff shuffle、门限解密、path lookup；
-   - 比 1 大很多。
+1. **把 TorPath 矩阵/path lookup 接进真实 UDP**：
+   - 临时公钥匿名提交；
+   - 矩阵 + path lookup；
+   - client 只连 entry。
+2. **真实 AS shuffle/门限**：
+   - Neff shuffle / 门限解密；
+   - 去掉单进程 builder。
 3. **链接入**：
    - controller 读链上注册；
    - 结算/争议用真收据 Merkle root。

@@ -50,29 +50,14 @@ exit TUN -> 本地服务，或（将来）公网出口
 
 注意：AS 只表示注册时填的归属，不等于可验证的 BGP 归属；controller 也不会自己去查 BGP。
 
-### 分布式选路原型（`internal/assign`）
+### TorPath 矩阵/path lookup 原型
 
-- 3 个独立 assignment server，每个只选一跳（entry/middle/exit）；
-- bulletin board 拼 ticket、重试重复 ID/AS 冲突；
-- client view 只有 `entry + token`，没有 middle/exit；
-- relay 用 hop token + 自己的 ID 只能查相邻节点；
-- `cmd/assignsim` 跑 100 relay / 1000 client。
+- `internal/torpath` 生成临时 X25519 公钥矩阵，行内没有 relay ID/地址/AS；
+- path lookup 用 `(owner_pub, to_pub, sealed_ip)` tuple，shuffle 后每个参与者只解自己的 tuple；
+- client 只拿 entry IP，relay 只拿相邻 IP；
+- `cmd/torpathsim -clients 1000 -relays 30` 演示。
 
-**但 board 仍持有完整 ticket**：这是“分布式选择”的第一步，不是完整 TorPath
-（没有 Neff shuffle、没有门限解密）。
-
-已经加了 blind pickup：client 拿到一个 pickup secret，board 只存 `H(secret)`，
-不存 client 身份。它能隐藏“谁拿了哪条 ticket”，但 board 仍知道 ticket 的路径。
-
-`internal/assign/routeblob.go` 另有 route blob 模拟：每跳的 next-hop 段逐层加密，
-client 只拿外层 blob；2-of-3 Shamir 包住 blob。`cmd/tunnelsim -routeblob -threshold 2`
-可以开关。它仍是单进程模拟，没接真实 UDP。
-
-`internal/assign/telescope.go` 做了 telescoping 模拟：client 只拿 entry，逐跳扩展
-得到 3 个会话密钥，但拿不到 middle/exit 的身份；数据能经过 entry/middle/exit
-解到明文。`cmd/tunnelsim` 演示了这条路径。
-
-这仍是单进程模拟，真 UDP transport 还没有接 telescoping。
+`torpath.BuildBlind` 只接受临时公钥，矩阵里没有身份；但当前 shuffle 是模拟的 3 次随机置换，不是 Neff，也没有真实门限解密。真实 UDP 未接。
 
 ## 3. sessionKey 是什么
 
@@ -209,6 +194,6 @@ TLS 只保护 client→gateway，不保护 middle/exit 之间的 UDP 洋葱。
 - 公网出口：`run_nat.sh` 用假 WAN 验证了转发+MASQUERADE；真实公网未做；
 - 计费：逐链路双签 + 挑战；客户端签 grant/exit 签 claim 已接入；真实丢包容忍未做；
 - 链：模拟，未接真传输；
-- 选路：真实传输仍由单 controller 分配且 client 知道三跳；`internal/assign` 是模拟；
+- 选路：真实传输仍由单 controller 分配且 client 知道三跳；`internal/torpath` 是模拟；
 - 流量分析：没有 cover/padding；
 - 身份：TOFU + 自签证书。

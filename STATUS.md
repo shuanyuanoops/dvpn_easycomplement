@@ -59,7 +59,7 @@ go run ./cmd/chain` → `results/bench.csv`。
 
 ## 已知限制
 
-- 真实传输 client 仍知道完整三跳；`internal/assign`/`tunnelsim` 只是模拟。
+- 真实传输 client 仍知道完整三跳；`internal/torpath` 是矩阵/path lookup 模拟。
 - 链未接真实传输；controller 读本地 JSON，收据不上链。
 - NAT 是假 WAN；TLS 自签 + `-tls-insecure`；无 cover/PKI/REALITY。
 - `linkaudit` 精确比对，无丢包容忍。
@@ -78,7 +78,7 @@ bash scripts/run_local.sh
 
 ## 下一步
 
-1. 把 telescoping 接进真实 UDP transport（client 只知道 entry）。
+1. 把 TorPath 矩阵/path lookup 接进真实 UDP（client 只知道 entry）。
 2. 完整 TorPath（shuffle + 门限）或链接入。
 3. 真实公网出口/cover/PKI。
 

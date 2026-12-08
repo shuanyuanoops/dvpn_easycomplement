@@ -18,9 +18,7 @@ bash scripts/run_e2e.sh         # TUN + TLS/ECH + 链路双签，一条龙
 bash scripts/run_multi.sh       # 两个客户端、两个内层 IP，exit 按目的 IP 分流
 bash scripts/run_nat.sh         # exit 转发 + MASQUERADE 到假公网
 bash scripts/run_usage.sh       # TUN + TLS/ECH + 双签 + 客户端签用量结算
-go run ./cmd/assignsim          # 100 relay / 1000 client 的分布式选路模拟
-go run ./cmd/tunnelsim          # client 只知道 entry，逐跳扩展 3 个密钥
-go run ./cmd/tunnelsim -routeblob -threshold 2  # route blob + 2-of-3 门限模拟
+go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
 go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
 go run ./cmd/settle             # 客户端签 grant -> 节点 claim 封顶 demo
 # 集群脚本还会跑 cmd/linkaudit：逐链路双签 + 随机 challenge
@@ -71,7 +69,7 @@ go test ./...
 
 ## 已知限制（当前）
 
-- 真实传输的 client 仍知道完整三跳；`internal/assign`/`tunnelsim` 只是模拟，未接真实 UDP。
+- 真实传输的 client 仍知道完整三跳；`internal/torpath` 是矩阵/path lookup 模拟，未接真实 UDP。
 - 链是独立模拟；controller 读本地 `relays.json`，收据不上链。
 - NAT demo 是假 WAN；TLS 证书自签 + `-tls-insecure`；没有 cover/PKI/REALITY。
 - `linkaudit` 在真实传输里精确比对，没有丢包容忍。
