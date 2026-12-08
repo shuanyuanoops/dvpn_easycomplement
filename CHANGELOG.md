@@ -11,6 +11,19 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.33.0] - 2026-12-08
+
+### Added
+- `torpath.BuildBlind`: a matrix entry point that accepts only temporary public
+  keys, never relay IDs/addresses/AS/client identities.
+- `BlindNetwork.RowForClient` by temporary public key.
+- Tests: blind matrix contains no relay IDs/addresses/AS.
+
+### Limits
+- The normal `torpath.Build` still takes relay objects (simulation harness).
+- No real AS quorum/threshold shuffle yet; board still sees tuple access order.
+- Real UDP not wired.
+
 ## [0.32.0] - 2026-12-07
 
 ### Added

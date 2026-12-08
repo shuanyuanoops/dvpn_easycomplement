@@ -38,6 +38,7 @@
 | v0.30 | route blob + 2-of-3 门限模拟、CLI 开关 | `internal/assign/routeblob.go`、`cmd/tunnelsim` |
 | v0.31 | 真实 UDP 单层 `-single` 模式（payload 只加密到 exit） | `cmd/client`、`cmd/relay`、`run_tun_lab.sh` |
 | v0.32 | TorPath 矩阵/path lookup 模拟，client 只知道 entry | `internal/torpath`、`cmd/torpathsim` |
+| v0.33 | 身份盲矩阵入口（只收临时公钥） | `torpath.BuildBlind`、`blind_test.go` |
 
 全量：`go test ./...` 通过。
 
