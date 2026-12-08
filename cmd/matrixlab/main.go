@@ -319,6 +319,7 @@ func initParticipant(args []string) {
 	role := fs.String("role", "", "client|entry|middle|exit")
 	ip := fs.String("ip", "", "relay address or client inner IP")
 	tunIP := fs.String("tun-ip", "", "client/exit TUN CIDR")
+	dhtBootstrap := fs.String("dht", "", "DHT bootstrap; publish only the public key there")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist", "output directory")
 	fs.Parse(args)
 	p, err := setup.New(*id, *role, *ip, *tunIP)
@@ -335,6 +336,12 @@ func initParticipant(args []string) {
 	b, _ := json.MarshalIndent(pub, "", "  ")
 	if err := os.WriteFile(filepath.Join(*out, "pub-"+*id+".json"), b, 0o644); err != nil {
 		log.Fatal(err)
+	}
+	if *dhtBootstrap != "" {
+		if err := dhtPut("pub:"+*id, b, *dhtBootstrap); err != nil {
+			log.Fatalf("dht pub: %v", err)
+		}
+		fmt.Printf("init %s: pub also in DHT\n", *id)
 	}
 	fmt.Printf("init %s role=%s pub=%x\n", *id, *role, p.Pub())
 }
@@ -358,23 +365,38 @@ func asShare(args []string) {
 func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
 	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json")
+	ids := fs.String("ids", "", "comma-separated participant ids; fetch pub:<id> from DHT")
 	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address; publish matrix there")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
-	files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
-	sort.Strings(files)
 	var pubs []setup.Public
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			log.Fatal(err)
+	if *ids != "" && *dhtBootstrap != "" {
+		for _, id := range strings.Split(*ids, ",") {
+			b, err := dhtGet("pub:"+id, *dhtBootstrap)
+			if err != nil {
+				log.Fatalf("dht pub %s: %v", id, err)
+			}
+			var p setup.Public
+			if err := json.Unmarshal(b, &p); err != nil {
+				log.Fatal(err)
+			}
+			pubs = append(pubs, p)
 		}
-		var p setup.Public
-		if err := json.Unmarshal(b, &p); err != nil {
-			log.Fatal(err)
+	} else {
+		files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
+		sort.Strings(files)
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				log.Fatal(err)
+			}
+			var p setup.Public
+			if err := json.Unmarshal(b, &p); err != nil {
+				log.Fatal(err)
+			}
+			pubs = append(pubs, p)
 		}
-		pubs = append(pubs, p)
 	}
 	var m *setup.Matrix
 	if *sharesArg != "" {
@@ -504,7 +526,7 @@ func dhtPut(key string, val []byte, bootstrap string) error {
 		return err
 	}
 	n.Put(key, val, 3)
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 	return nil
 }
 

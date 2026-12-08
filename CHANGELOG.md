@@ -11,6 +11,20 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.51.0] - 2026-12-08
+
+### Changed
+- `run_matrix_dist.sh` now fetches the matrix from DHT for tuple/resolve, not
+  only for publish.
+- DHT GET queries all known peers, avoiding stale closest peers.
+
+### Measured
+- Distributed setup + matrix TUN works with matrix fetched via DHT.
+
+### Limits
+- `pub-*` submissions are still local files; only the matrix is on DHT.
+- 3-of-3 XOR shares, not 2-of-3 DKG.
+
 ## [0.50.0] - 2026-12-08
 
 ### Added

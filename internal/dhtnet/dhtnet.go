@@ -110,7 +110,10 @@ func (n *Node) serve() {
 				writeResp(n.conn, remote, response{Found: true, Val: v})
 				continue
 			}
-			for _, p := range n.closest(m.Key, m.K) {
+			n.mu.RLock()
+			peers := append([]string(nil), n.Peers...)
+			n.mu.RUnlock()
+			for _, p := range peers {
 				if p == n.Addr {
 					continue
 				}
@@ -186,7 +189,10 @@ func (n *Node) Get(key string, k int) ([]byte, error) {
 	if ok {
 		return append([]byte(nil), v...), nil
 	}
-	for _, p := range n.closest(key, k) {
+	n.mu.RLock()
+	peers := append([]string(nil), n.Peers...)
+	n.mu.RUnlock()
+	for _, p := range peers {
 		if p == n.Addr {
 			continue
 		}
