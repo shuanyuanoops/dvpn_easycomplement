@@ -10,27 +10,36 @@ import (
 // ClientFile is everything a client may know at runtime: entry address and
 // three per-hop keys. It has no middle/exit IDs or addresses.
 type ClientFile struct {
-	Entry string    `json:"entry"`
-	Keys  [3][]byte `json:"keys"`
+	Entry   string    `json:"entry"`
+	Keys    [3][]byte `json:"keys"`
+	TUNIP   string    `json:"tun_ip,omitempty"`
+	TUNName string    `json:"tun_name,omitempty"`
+	MTU     int       `json:"mtu,omitempty"`
 }
 
 // RelayFile is one relay's local view: its own key and only its adjacent
 // addresses. It has no full path.
 type RelayFile struct {
-	ID     string `json:"id"`
-	Role   string `json:"role"`
-	Listen string `json:"listen"`
-	Next   string `json:"next,omitempty"`
-	Prev   string `json:"prev,omitempty"`
-	Key    []byte `json:"key"`
-	Exit   bool   `json:"exit"`
+	ID      string `json:"id"`
+	Role    string `json:"role"`
+	Listen  string `json:"listen"`
+	Next    string `json:"next,omitempty"`
+	Prev    string `json:"prev,omitempty"`
+	Key     []byte `json:"key"`
+	Exit    bool   `json:"exit"`
+	TUNIP   string `json:"tun_ip,omitempty"`
+	TUNName string `json:"tun_name,omitempty"`
+	MTU     int    `json:"mtu,omitempty"`
 }
 
 // Generate creates the offline matrix package. This is a setup step; at runtime
 // no controller/registry is involved.
-func Generate(entry, middle, exit string) (ClientFile, []RelayFile, error) {
+func Generate(entry, middle, exit, clientTUN, exitTUN string) (ClientFile, []RelayFile, error) {
 	var c ClientFile
 	c.Entry = entry
+	c.TUNIP = clientTUN
+	c.TUNName = "dvpn0"
+	c.MTU = 800
 	for i := range c.Keys {
 		c.Keys[i] = make([]byte, 32)
 		if _, err := rand.Read(c.Keys[i]); err != nil {
@@ -40,7 +49,7 @@ func Generate(entry, middle, exit string) (ClientFile, []RelayFile, error) {
 	return c, []RelayFile{
 		{ID: "entry-0", Role: "entry", Listen: entry, Next: middle, Key: c.Keys[0]},
 		{ID: "middle-0", Role: "middle", Listen: middle, Next: exit, Prev: entry, Key: c.Keys[1]},
-		{ID: "exit-0", Role: "exit", Listen: exit, Prev: middle, Key: c.Keys[2], Exit: true},
+		{ID: "exit-0", Role: "exit", Listen: exit, Prev: middle, Key: c.Keys[2], Exit: true, TUNIP: exitTUN, TUNName: "dvpn1", MTU: 800},
 	}, nil
 }
 

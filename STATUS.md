@@ -51,6 +51,7 @@
 | v0.43 | DHT Join 引导发现 | `dhtnet.Join`、`TestJoinDiscoversPeers` |
 | v0.44 | DHT demo 只用 bootstrap/join | `run_dht.sh` |
 | v0.45 | 主 client 删除 controller；registry 移入 legacy | `cmd/client`、`legacy/` |
+| v0.46 | 真实 UDP 矩阵 TUN，无 controller | `cmd/matrixlab -tun`、`run_matrix_tun.sh` |
 
 全量：`go test ./...` 通过。
 

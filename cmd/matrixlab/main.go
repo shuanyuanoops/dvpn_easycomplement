@@ -7,8 +7,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"dvpn-sim/internal/frame"
@@ -16,6 +18,7 @@ import (
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/model"
 	"dvpn-sim/internal/onion"
+	"dvpn-sim/internal/tun"
 )
 
 func main() {
@@ -40,8 +43,10 @@ func gen(args []string) {
 	middle := fs.String("middle", "127.0.0.1:18102", "middle listen")
 	exit := fs.String("exit", "127.0.0.1:18103", "exit listen")
 	out := fs.String("out", "/tmp/dvpn-matrix", "output directory")
+	clientTUN := fs.String("client-tun", "10.99.0.2/24", "client TUN CIDR")
+	exitTUN := fs.String("exit-tun", "10.99.0.1/24", "exit TUN CIDR")
 	fs.Parse(args)
-	c, rs, err := matrix.Generate(*entry, *middle, *exit)
+	c, rs, err := matrix.Generate(*entry, *middle, *exit, *clientTUN, *exitTUN)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -62,6 +67,7 @@ func gen(args []string) {
 func relay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	file := fs.String("file", "", "relay json")
+	tunMode := fs.Bool("tun", false, "exit TUN data plane")
 	fs.Parse(args)
 	r, err := matrix.ReadRelay(*file)
 	if err != nil {
@@ -77,6 +83,36 @@ func relay(args []string) {
 	}
 	defer conn.Close()
 	fmt.Printf("relay %s %s listening on %s next=%q prev=%q\n", r.ID, r.Role, r.Listen, r.Next, r.Prev)
+	var tunDev *tun.Native
+	if *tunMode && r.Exit {
+		var err error
+		tunDev, err = tun.Open(r.TUNName)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer tunDev.Close()
+		if err := tun.Configure(tunDev.Name(), r.TUNIP, r.MTU); err != nil {
+			log.Fatal(err)
+		}
+		go func() {
+			buf := make([]byte, r.MTU)
+			for {
+				n, err := tunDev.Read(buf)
+				if err != nil {
+					return
+				}
+				enc, err := handshake.SealPayload(r.Key, buf[:n])
+				if err != nil {
+					continue
+				}
+				out, err := frame.Encode(enc, 1200, frame.TypeReply, 1, 0)
+				if err != nil {
+					continue
+				}
+				send(conn, out, r.Prev)
+			}
+		}()
+	}
 	buf := make([]byte, 4096)
 	var clientAddr *net.UDPAddr
 	for {
@@ -99,6 +135,18 @@ func relay(args []string) {
 				continue
 			}
 			if r.Exit {
+				if tunDev != nil {
+					pkt := payload
+					if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+						n := int(binary.BigEndian.Uint16(pkt[2:4]))
+						if n >= 20 && n <= len(pkt) {
+							pkt = pkt[:n]
+						}
+					}
+					tunDev.Write(pkt)
+					_ = next
+					continue
+				}
 				enc, err := handshake.SealPayload(r.Key, payload)
 				if err != nil {
 					continue
@@ -142,6 +190,7 @@ func client(args []string) {
 	fs := flag.NewFlagSet("client", flag.ExitOnError)
 	file := fs.String("file", "", "client json")
 	n := fs.Int("n", 100, "packets")
+	tunMode := fs.Bool("tun", false, "TUN data plane")
 	fs.Parse(args)
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
@@ -164,6 +213,19 @@ func client(args []string) {
 	}
 	path := []model.NodeID{"h0", "h1", "h2"}
 	var replies atomic.Int64
+	var tunDev *tun.Native
+	if *tunMode {
+		var err error
+		tunDev, err = tun.Open(c.TUNName)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer tunDev.Close()
+		if err := tun.Configure(tunDev.Name(), c.TUNIP, c.MTU); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("matrix client TUN %s ip=%s\n", tunDev.Name(), c.TUNIP)
+	}
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -175,13 +237,49 @@ func client(args []string) {
 			if err != nil || typ != frame.TypeReply {
 				continue
 			}
-			if _, err := handshake.OpenPayload(c.Keys[2], inner); err == nil {
+			plain, err := handshake.OpenPayload(c.Keys[2], inner)
+			if err != nil {
+				continue
+			}
+			if tunDev != nil {
+				tunDev.Write(plain)
+			} else {
 				replies.Add(1)
 			}
 		}
 	}()
 
 	tag := uint64(1)
+	if *tunMode {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		go func() { <-sig; tunDev.Close() }()
+		buf := make([]byte, c.MTU)
+		var seq uint64
+		for {
+			nn, err := tunDev.Read(buf)
+			if err != nil {
+				break
+			}
+			if nn == 0 {
+				continue
+			}
+			cell, err := onion.Build(path, buf[:nn], keys, 1004)
+			if err != nil {
+				continue
+			}
+			seq++
+			out, err := frame.Encode(cell, 1200, frame.TypeForward, tag, seq)
+			if err != nil {
+				continue
+			}
+			if _, err := conn.Write(out); err != nil {
+				break
+			}
+		}
+		fmt.Printf("matrix client TUN done\n")
+		return
+	}
 	for i := 0; i < *n; i++ {
 		payload := make([]byte, 64)
 		binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
