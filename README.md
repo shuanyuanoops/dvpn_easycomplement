@@ -6,49 +6,32 @@
 
 ## 运行
 
-### 真传输（本机 UDP 三跳）
+### 最终方向：TorPath 矩阵 / DHT / TUN
 
 ```bash
-bash scripts/run_local.sh       # 固定 3 跳 demo
-# legacy: legacy/controller (central assignment, not final)
-bash scripts/run_tun_lab.sh     # TUN 端到端：client TUN -> 洋葱 -> exit TUN -> HTTP
-bash scripts/run_tls.sh         # TLS 1.3 入口网关
-bash scripts/run_tls_ech.sh     # TLS 1.3 + ECH 入口网关
-bash scripts/run_e2e.sh         # TUN + TLS/ECH + 链路双签，一条龙
-bash scripts/run_multi.sh       # 两个客户端、两个内层 IP，exit 按目的 IP 分流
-bash scripts/run_nat.sh         # exit 转发 + MASQUERADE 到假公网
-bash scripts/run_usage.sh       # TUN + TLS/ECH + 双签 + 客户端签用量结算
-go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
-bash scripts/run_matrix_dist.sh # 分散 setup：各自 init -> DHT pub -> 3 AS shares -> DHT 矩阵 -> tuple/resolve -> TUN
-bash scripts/run_dht.sh        # 真实 UDP DHT：3 节点 put/get，无中心注册表
-go run ./cmd/torpathsim -clients 1000 -relays 30 # 矩阵 + path lookup 模拟
-bash scripts/run_matrix_dist.sh # 分散 setup：各自 init -> DHT pub -> 3 AS shares -> DHT 矩阵 -> tuple/resolve -> TUN
-bash scripts/run_dht.sh        # 真实 UDP DHT：3 节点 put/get，无中心注册表
-go run ./cmd/settle             # 客户端签 grant -> 节点 claim 封顶 demo
-# 集群脚本还会跑 cmd/linkaudit：逐链路双签 + 随机 challenge
-SINGLE_FLAG=-single bash scripts/run_tun_lab.sh  # 单层模式：payload 只加密到 exit
-# TUN 模式（需要 root/TUN 权限）：
-#   client -tun -tun-name dvpn0 ... ; exit relay -tun -tun-name dvpn1 ...
+bash scripts/run_matrix_dist.sh   # 各自 init -> DHT pub -> 3 AS share -> DHT 矩阵 -> tuple/resolve -> TUN
+bash scripts/run_dht.sh           # 真实 UDP DHT：bootstrap/join put/get
+go run ./cmd/torpathsim -clients 1000 -relays 30
 ```
-
-会启动 `sink ← exit ← middle ← entry ← client`，发送 4000 个 1024 B 帧，
-打印吞吐、单向延迟和每个 relay 的包数/字节数；最后用 `cmd/audit` 验证
-签名收据并检查 `client -> entry -> middle -> exit -> sink` 的字节链。
 
 ### 仿真
 
 ```bash
 go run ./cmd/sim -scenario all
-go run ./cmd/sim -scenario overreport -clients 120 -packets 50
-go run ./cmd/sim -scenario honest -dns local
-go run ./cmd/sim -scenario honest -hops 2 -cell 512
-go run ./cmd/sim -scenario honest -cover 100
-go run ./cmd/sim -scenario honest -hops-min 3 -hops-max 5
-go run ./cmd/sim -scenario overreport -loss 0.1 -dup 0.1
 go run ./cmd/bench
 go run ./cmd/chain
 go test ./...
 ```
+
+### Legacy
+
+旧的 UDP/TUN/TLS/usage demo 在 `legacy/`：
+
+- `legacy/client`、`legacy/relay`、`legacy/tlsgate`、`legacy/sink`；
+- `legacy/controller`、`legacy/registry`；
+- `legacy/run_*.sh`。
+
+这些不是最终路径，client 仍知道完整三跳。
 
 ## 当前模型
 
@@ -73,11 +56,11 @@ go test ./...
 
 ## 已知限制（当前）
 
-- 真实传输的 client 仍知道完整三跳；`internal/torpath` 是矩阵/path lookup 模拟，未接真实 UDP。
-- 注册表 DHT 在 `internal/dht`（K=3 复制），还没有接真实 transport。
-- 链是独立模拟；controller 读本地 `relays.json`，收据不上链。
-- NAT demo 是假 WAN；TLS 证书自签 + `-tls-insecure`；没有 cover/PKI/REALITY。
-- `linkaudit` 在真实传输里精确比对，没有丢包容忍。
+- 最终矩阵路径：DHT 存 `pub:<id>` 和矩阵；AS 是 3-of-3 XOR，不是 2-of-3 DKG。
+- 矩阵 TUN 还没接 TLS/ECH/usage。
+- `legacy/` 里的旧 client 仍知道完整三跳；不属于最终路径。
+- 链是独立模拟，没有真链。
+- DHT 不是完整 Kademlia。
 - 完整清单和“哪些是模拟”见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。
 
 ## 目录

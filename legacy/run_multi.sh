@@ -91,9 +91,9 @@ done
 [[ -e /dev/net/tun ]] || { echo "missing /dev/net/tun" >&2; exit 1; }
 
 echo "== build =="
-go build -o bin/relay ./cmd/relay
-go build -o bin/client ./cmd/client
-go build -o bin/tlsgate ./cmd/tlsgate
+go build -o bin/relay ./legacy/relay
+go build -o bin/client ./legacy/client
+go build -o bin/tlsgate ./legacy/tlsgate
 go build -o bin/linkaudit ./cmd/linkaudit
 
 echo "== two client netns =="

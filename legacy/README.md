@@ -14,3 +14,9 @@ Deleted earlier (recover from git history if needed):
 
 The current assignment direction is `internal/torpath`:
 temporary public-key matrix + path lookup + 2-of-3 AS seed shares.
+
+## Legacy transport
+
+- `client/`, `relay/`, `tlsgate/`, `sink/`: old fixed-path UDP/TUN/TLS transport.
+- `run_*.sh`: old demos (local, multi, NAT, TLS, ECH, usage, TUN lab).
+- These scripts build from `legacy/...`, not `cmd/...`.

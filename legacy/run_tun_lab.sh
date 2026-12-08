@@ -23,8 +23,8 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== build =="
-go build -o "$TMP/client" ./cmd/client
-go build -o "$TMP/relay" ./cmd/relay
+go build -o "$TMP/client" ./legacy/client
+go build -o "$TMP/relay" ./legacy/relay
 
 echo "== client netns + veth =="
 unshare -n sleep 300 &

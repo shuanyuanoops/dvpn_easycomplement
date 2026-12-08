@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p bin
 
-go build -o bin/relay ./cmd/relay
-go build -o bin/client ./cmd/client
-go build -o bin/sink ./cmd/sink
+go build -o bin/relay ./legacy/relay
+go build -o bin/client ./legacy/client
+go build -o bin/sink ./legacy/sink
 go build -o bin/audit ./cmd/audit
 
 pids=()

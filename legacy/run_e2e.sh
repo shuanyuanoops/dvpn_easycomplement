@@ -15,13 +15,13 @@
 # Runs in a user namespace; no root required. Needs /dev/net/tun.
 set -euo pipefail
 
-if [[ "${DVPN_USAGE:-}" != "1" ]]; then
-	exec unshare -Urnm env DVPN_USAGE=1 bash "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$@"
+if [[ "${DVPN_E2E:-}" != "1" ]]; then
+	exec unshare -Urnm env DVPN_E2E=1 bash "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$@"
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-TMP=/tmp/dvpn-usage
+TMP=/tmp/dvpn-e2e
 rm -rf "$TMP"
 mkdir -p "$TMP" bin
 
@@ -121,11 +121,10 @@ done
 [[ -e /dev/net/tun ]] || { echo "ERROR: /dev/net/tun is missing" >&2; exit 1; }
 
 echo "== build =="
-go build -o bin/relay ./cmd/relay
-go build -o bin/client ./cmd/client
-go build -o bin/tlsgate ./cmd/tlsgate
+go build -o bin/relay ./legacy/relay
+go build -o bin/client ./legacy/client
+go build -o bin/tlsgate ./legacy/tlsgate
 go build -o bin/linkaudit ./cmd/linkaudit
-go build -o bin/settle ./cmd/settle
 
 echo "== client netns + veth =="
 ip link set lo up
@@ -158,7 +157,6 @@ PIDS+=($!)
 bin/relay -id exit-0 -role exit -name exit-0 -listen 127.0.0.1:17103 \
 	-routes "$TMP/routes.json" -identity-out "$TMP/exit.id" \
 	-receipt "$TMP/exit.json" -control-addr 127.0.0.1:17203 \
-	-claim-out "$TMP/claim.json" -claim-epoch 1 \
 	-tun -tun-name dvpn1 -tun-ip 10.99.0.1/24 -tun-mtu 800 \
 	> "$TMP/exit.log" 2>&1 &
 PIDS+=($!)
@@ -194,7 +192,6 @@ nsenter -t "$CLIENT_NS_PID" -n bin/client \
 	-tun -tun-name dvpn0 -tun-ip 10.99.0.2/24 -tun-mtu 800 \
 	-tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-insecure \
 	-ech-config "$TMP/ech.bin" \
-	-usage-out "$TMP/grant.json" -usage-epoch 1 \
 	-entry 10.200.0.1:17101 -path entry-0,middle-0,exit-0 \
 	-id-entry "$TMP/entry.id" -id-middle "$TMP/middle.id" -id-exit "$TMP/exit.id" \
 	> "$TMP/client.log" 2>&1 &
@@ -246,26 +243,8 @@ if [[ ! "$ok_challenges" =~ ^[0-9]+$ ]] || [[ "$ok_challenges" -le 0 ]]; then
 	fail "expected ok_challenges > 0, got: $line"
 fi
 
-echo "== usage settlement =="
-for i in $(seq 1 50); do [[ -s "$TMP/grant.json" ]] && break; sleep 0.1; done
-[[ -s "$TMP/grant.json" ]] || fail "client did not write a usage grant"
-sleep 0.5
-# SIGTERM the exit so it writes its signed claim; the client keeps running.
-for p in "${PIDS[@]}"; do
-	[[ "$p" == "$CLIENT_PID" ]] && continue
-	kill -TERM "$p" 2>/dev/null || true
-done
-for i in $(seq 1 50); do [[ -s "$TMP/claim.json" ]] && break; sleep 0.1; done
-[[ -s "$TMP/claim.json" ]] || fail "exit did not write a usage claim"
-bin/settle -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 | tee "$TMP/settle.log"
-grep -qE 'paid_bytes=[1-9][0-9]*' "$TMP/settle.log" || fail "settled zero bytes"
-grant_b=$(sed -E 's/.*grant_bytes=([0-9]+).*/\1/' "$TMP/settle.log")
-paid_b=$(sed -E 's/.*paid_bytes=([0-9]+).*/\1/' "$TMP/settle.log")
-[[ "$paid_b" -le "$grant_b" ]] || fail "paid $paid_b > grant $grant_b"
-
 echo
 echo "OK: end-to-end demo passed"
 echo "  HTTP: client TUN 10.99.0.2 -> TLS1.3+ECH -> entry -> middle -> exit TUN 10.99.0.1"
-echo "  linkaudit: $line
-  usage: $(cat "$TMP/settle.log")"
+echo "  linkaudit: $line"
 echo "  logs: $TMP"

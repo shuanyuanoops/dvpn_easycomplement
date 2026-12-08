@@ -11,6 +11,17 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.55.0] - 2026-12-08
+
+### Changed
+- Moved the old fixed-path UDP/TUN/TLS transport (`client`, `relay`, `tlsgate`,
+  `sink`) and old demo scripts into `legacy/`.
+- Main README now lists only the TorPath/DHT/matrix path plus simulation.
+- `run_matrix_dist.sh` remains the only real TUN matrix demo.
+
+### Measured
+- `go test ./...` passes; distributed setup + matrix TUN still passes.
+
 ## [0.54.0] - 2026-12-08
 
 ### Removed
