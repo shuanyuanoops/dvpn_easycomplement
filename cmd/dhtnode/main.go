@@ -15,6 +15,7 @@ func main() {
 	peers := flag.String("peers", "", "comma-separated peer addresses")
 	put := flag.String("put", "", "key=value to put, then exit")
 	get := flag.String("get", "", "key to get, then exit")
+	join := flag.String("join", "", "bootstrap node to join")
 	k := flag.Int("k", 3, "replication/lookup K")
 	flag.Parse()
 
@@ -27,6 +28,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer n.Close()
+	if *join != "" {
+		if err := n.Join(*join); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if *put != "" {
 		kv := strings.SplitN(*put, "=", 2)
 		if len(kv) != 2 {

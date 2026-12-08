@@ -48,6 +48,7 @@
 | v0.40 | DHT 注册表模拟；controller 移入 legacy | `internal/dht`、`legacy/` |
 | v0.41 | DHT relay 目录记录 | `PutRelay`、`GetRelay` |
 | v0.42 | 真实 UDP DHT 节点 put/get | `internal/dhtnet`、`run_dht.sh` |
+| v0.43 | DHT Join 引导发现 | `dhtnet.Join`、`TestJoinDiscoversPeers` |
 
 全量：`go test ./...` 通过。
 

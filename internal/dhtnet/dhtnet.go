@@ -11,16 +11,18 @@ import (
 )
 
 type message struct {
-	Op  string `json:"op"`
-	Key string `json:"key"`
-	Val []byte `json:"val,omitempty"`
-	TTL int    `json:"ttl,omitempty"`
-	K   int    `json:"k,omitempty"`
+	Op    string   `json:"op"`
+	Key   string   `json:"key"`
+	Val   []byte   `json:"val,omitempty"`
+	TTL   int      `json:"ttl,omitempty"`
+	K     int      `json:"k,omitempty"`
+	Peers []string `json:"peers,omitempty"`
 }
 
 type response struct {
-	Found bool   `json:"found"`
-	Val   []byte `json:"val,omitempty"`
+	Found bool     `json:"found"`
+	Val   []byte   `json:"val,omitempty"`
+	Peers []string `json:"peers,omitempty"`
 }
 
 type Node struct {
@@ -72,6 +74,22 @@ func (n *Node) serve() {
 			continue
 		}
 		switch m.Op {
+		case "join":
+			n.mu.Lock()
+			peer := remote.String()
+			found := false
+			for _, p := range n.Peers {
+				if p == peer {
+					found = true
+				}
+			}
+			if !found {
+				n.Peers = append(n.Peers, peer)
+			}
+			peers := append([]string(nil), n.Peers...)
+			n.mu.Unlock()
+			peers = append(peers, n.Addr)
+			writeResp(n.conn, remote, response{Peers: peers})
 		case "put":
 			n.mu.Lock()
 			n.store[m.Key] = append([]byte(nil), m.Val...)
@@ -135,6 +153,18 @@ func rpc(addr string, m message, timeout time.Duration) (response, bool) {
 		return response{}, false
 	}
 	return r, true
+}
+
+// Join asks a bootstrap node for its peers and adopts them.
+func (n *Node) Join(bootstrap string) error {
+	r, ok := rpc(bootstrap, message{Op: "join"}, 500*time.Millisecond)
+	if !ok {
+		return errors.New("dhtnet: join failed")
+	}
+	n.mu.Lock()
+	n.Peers = append(n.Peers, r.Peers...)
+	n.mu.Unlock()
+	return nil
 }
 
 func (n *Node) Put(key string, val []byte, k int) {

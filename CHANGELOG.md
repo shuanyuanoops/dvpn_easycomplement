@@ -11,6 +11,16 @@ All important changes to `dvpn-sim` are recorded here.
 - Padding / batching experiment.
 - Stake ledger and settlement (currently only slash counters).
 
+## [0.43.0] - 2026-12-08
+
+### Added
+- DHT `Join`: a node can bootstrap from one peer and learn its peers; test
+  covers join-based discovery.
+
+### Limits
+- `run_dht.sh` still uses a static peer list for determinism; join exists but the
+  demo does not rely on it yet.
+
 ## [0.42.0] - 2026-12-08
 
 ### Added
