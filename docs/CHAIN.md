@@ -78,3 +78,24 @@ GET /health
 - `cmd/matrixgate -cert/-key` 用 VCA leaf；client `-tls-pin`；
 - `scripts/run_matrix_dist.sh` 已验证：TLS/ECH/pin、usage、chaind 注册+结算。
 - 仍不是共识链；不要把它描述成真链。
+
+
+## 7. 链的选择建议
+
+当前课程/原型阶段：继续用 `chaind` 本地模拟账本，接口稳定后再换适配器。
+
+如果要选真链，建议 **EVM 兼容 L2**（Base 或 Arbitrum）：
+
+- 低费用，适合按 epoch 批量结算，不是每包一笔；
+- USDC/稳定币和钱包生态成熟；
+- Solidity 合约 + EIP-712 签名，registry/stake/settlement 都能写；
+- 隐私：链上只放哈希/聚合，不放 payload/目标/原始 usage。
+
+不建议现在选：
+
+- Ethereum 主网：每笔结算太贵；
+- Cosmos 应用链：要自己运维验证人/共识，课程阶段太重；
+- Solana：性能好，但团队要接受 Rust/账户模型，EVM 生态更通用。
+
+具体做法：先写 `ChainAdapter` 接口，`chaind` 是实现一；真链用 Base Sepolia/Arbitrum Sepolia
+测试网，合约只存 node registry、stake、epoch settlement root/hash。
