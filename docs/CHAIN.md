@@ -1,0 +1,70 @@
+# 上链边界（本地模拟链 + 虚拟 CA）
+
+当前没有真链。为了先打通接口，做一个**本地模拟账本** `chaind`，它不是
+共识链；以后可替换成真链适配器。
+
+## 1. 什么上链
+
+上链：
+
+- relay 注册：relay 长期 Ed25519 公钥、endpoint、region、价格、质押；
+- 质押/解锁；
+- 每个 epoch 的 usage 结算：client、node、bytes/packets、amount、grant/claim 哈希；
+- 虚拟 CA 的根证书指纹/叶证书指纹（可选）。
+
+不上链：
+
+- payload；
+- 目标 IP/域名/SNI；
+- 原始 grant/claim 全文（只上哈希/聚合）；
+- 逐包日志；
+- 临时公钥/矩阵。
+
+## 2. chaind API（本地模拟）
+
+```text
+POST /register
+  {node, endpoint, region, price, stake, pub, sig}
+
+POST /settle
+  {session, client, node, epoch, bytes, packets, amount, grant_hash, claim_hash, pub, sig}
+
+GET /state
+GET /health
+```
+
+- 所有写操作要 Ed25519 签名；
+- 结算要校验 node 已注册、active、stake 足够、epoch 不重复；
+- 状态持久化到 JSON，重启可读；
+- 没有共识/出块网络，只有单进程账本；这是接口模拟，不是“真链”。
+
+## 3. 虚拟 CA
+
+- `vca init`：生成根 CA（P-256），写 root cert/key；
+- `vca issue`：给 gateway 签发叶证书（SAN `dvpn.local`）；
+- `matrixgate` 用 leaf cert/key；
+- client 用 `-tls-pin <sha256>` 固定叶证书/公钥；
+- 链上登记 root/leaf 指纹（可选）；
+- 这不是 PKI 生产方案，只是模拟分发和固定。
+
+## 4. usage 的链上部分
+
+链下：
+
+- client 签 grant；
+- exit 签 claim；
+- `cmd/settle` 验证签名和 `min(grant,claim)`。
+
+上链：
+
+- 只提交结算结果（paid bytes/packets、amount、grant/claim hash）；
+- 链校验 node 注册/质押/epoch，不重算 payload；
+- 链不保存原始 grant/claim。
+
+## 5. 验收
+
+- `go test ./...`；
+- `chaind` 注册、结算、重启持久化；
+- `vca` 签发证书，client pin 成功；
+- 现有 TLS/ECH/TUN/usage 脚本仍通过；
+- 链上 state 能看到 node 和 settlement。
