@@ -68,3 +68,13 @@ GET /health
 - `vca` 签发证书，client pin 成功；
 - 现有 TLS/ECH/TUN/usage 脚本仍通过；
 - 链上 state 能看到 node 和 settlement。
+
+
+## 6. 当前实现状态
+
+- `cmd/chaind`：HTTP 模拟账本，JSON 持久化，注册/结算/state/health；
+- `cmd/chainclient`：keygen/register/settle/state；结算用 `usage.Settle`；
+- `cmd/vca`：root CA + leaf 签发；
+- `cmd/matrixgate -cert/-key` 用 VCA leaf；client `-tls-pin`；
+- `scripts/run_matrix_dist.sh` 已验证：TLS/ECH/pin、usage、chaind 注册+结算。
+- 仍不是共识链；不要把它描述成真链。

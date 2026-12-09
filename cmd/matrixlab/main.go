@@ -344,6 +344,25 @@ func usageEd25519(hexKey string) (ed25519.PublicKey, ed25519.PrivateKey, error) 
 	return priv.Public().(ed25519.PublicKey), priv, nil
 }
 
+// dialGateway connects to the TLS gateway. When pinHex is non-empty the leaf
+// SHA-256 pin is authoritative: insecure is ignored, an invalid pin string is
+// an error, and a pin mismatch fails the dial.
+func dialGateway(addr, serverName string, insecure bool, pinHex string, frameSize int, echConfig []byte) (transport.FrameConn, error) {
+	if pinHex == "" {
+		return transport.DialTLSECH(addr, serverName, insecure, frameSize, echConfig)
+	}
+	pin, err := transport.ParsePin(pinHex)
+	if err != nil {
+		return nil, err
+	}
+	return transport.DialTLSECHOpts(addr, transport.TLSOptions{
+		ServerName: serverName,
+		FrameSize:  frameSize,
+		ECHConfig:  echConfig,
+		PinSHA256:  pin[:],
+	})
+}
+
 func client(args []string) {
 	fs := flag.NewFlagSet("client", flag.ExitOnError)
 	file := fs.String("file", "", "client json")
@@ -353,6 +372,7 @@ func client(args []string) {
 	tlsGate := fs.String("tls-gate", "127.0.0.1:17443", "TLS gateway address")
 	tlsName := fs.String("tls-name", "dvpn.local", "TLS server name")
 	tlsInsecure := fs.Bool("tls-insecure", true, "skip TLS certificate verification (demo)")
+	tlsPin := fs.String("tls-pin", "", "verify gateway leaf SHA-256 pin (hex); takes precedence over -tls-insecure")
 	echConfigPath := fs.String("ech-config", "", "ECHConfigList file for TLS ECH")
 	usageOut := fs.String("usage-out", "", "client-signed usage grant JSON output (TUN mode)")
 	usageSession := fs.String("usage-session", "matrix", "usage session id")
@@ -378,8 +398,11 @@ func client(args []string) {
 				log.Fatalf("ech config: %v", err)
 			}
 		}
-		conn, err = transport.DialTLSECH(*tlsGate, *tlsName, *tlsInsecure, frameSize, echConfig)
+		conn, err = dialGateway(*tlsGate, *tlsName, *tlsInsecure, *tlsPin, frameSize, echConfig)
 	} else {
+		if *tlsPin != "" {
+			log.Printf("matrixlab: -tls-pin ignored without -tls")
+		}
 		conn, err = transport.DialUDP(c.Entry, frameSize)
 	}
 	if err != nil {
@@ -544,6 +567,9 @@ func client(args []string) {
 	transportName := "udp"
 	if *tlsMode {
 		transportName = "tls"
+		if *tlsPin != "" {
+			transportName = "tls+pin"
+		}
 	}
 	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; no hop IDs)\n", *n, replies.Load(), c.Entry, transportName)
 }

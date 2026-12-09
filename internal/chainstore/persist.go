@@ -1,0 +1,150 @@
+package chainstore
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Open loads a store from path. A missing state file starts an empty ledger; a
+// malformed or inconsistent file is an error rather than silently losing data.
+// An empty path means memory-only operation (no persistence).
+func Open(path string) (*Store, error) {
+	st := emptyState()
+	if path != "" {
+		b, err := os.ReadFile(path)
+		switch {
+		case err == nil:
+			if err := json.Unmarshal(b, &st); err != nil {
+				return nil, fmt.Errorf("chainstore: parse %s: %w", path, err)
+			}
+			if err := normalize(&st); err != nil {
+				return nil, fmt.Errorf("chainstore: invalid state %s: %w", path, err)
+			}
+		case os.IsNotExist(err):
+			// First run: keep the empty state.
+		default:
+			return nil, fmt.Errorf("chainstore: read %s: %w", path, err)
+		}
+	}
+	return &Store{path: path, state: st}, nil
+}
+
+// normalize upgrades defaults and derives aggregate counters from the primary
+// records (nodes and settlements), so a hand-edited or older state file cannot
+// make Treasury/Paid disagree with the entries shown by GET /state.
+func normalize(st *State) error {
+	if st.Version == 0 {
+		st.Version = StateVersion
+	}
+	if st.Version > StateVersion {
+		return fmt.Errorf("state version %d is newer than supported %d", st.Version, StateVersion)
+	}
+	if st.Nodes == nil {
+		st.Nodes = map[string]Node{}
+	}
+	if st.Settlements == nil {
+		st.Settlements = []Settlement{}
+	}
+
+	st.Treasury = 0
+	st.Paid = 0
+	for id, n := range st.Nodes {
+		if n.Stake < 0 {
+			return fmt.Errorf("node %q has negative stake %d", id, n.Stake)
+		}
+		if n.Earned < 0 {
+			return fmt.Errorf("node %q has negative earned %d", id, n.Earned)
+		}
+		n.Node = id
+		n.Earned = 0
+		n.Pub = append([]byte(nil), n.Pub...)
+		st.Nodes[id] = n
+		st.Treasury += n.Stake
+	}
+
+	type nodeEpoch struct {
+		node  string
+		epoch int64
+	}
+	seen := make(map[nodeEpoch]struct{}, len(st.Settlements))
+	for i := range st.Settlements {
+		settlement := st.Settlements[i]
+		if settlement.Epoch < 0 || settlement.Bytes < 0 ||
+			settlement.Packets < 0 || settlement.Amount < 0 {
+			return fmt.Errorf("settlement %d has a negative field", i)
+		}
+		node, ok := st.Nodes[settlement.Node]
+		if !ok {
+			return fmt.Errorf("settlement %d references unknown node %q", i, settlement.Node)
+		}
+		key := nodeEpoch{node: settlement.Node, epoch: settlement.Epoch}
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("duplicate settlement for node %q epoch %d",
+				settlement.Node, settlement.Epoch)
+		}
+		seen[key] = struct{}{}
+		node.Earned += settlement.Amount
+		st.Nodes[settlement.Node] = node
+		st.Paid += settlement.Amount
+	}
+	return nil
+}
+
+// save atomically replaces the state file: encode to a temporary file in the
+// same directory, fsync it, then rename over the target. A crash therefore
+// leaves either the old complete state or the new complete state, never a
+// partially written JSON document.
+func (s *Store) save(st State) error {
+	if s.path == "" {
+		return nil
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("chainstore: encode state: %w", err)
+	}
+	b = append(b, '\n')
+
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("chainstore: create state directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".chaind-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("chainstore: create temp state: %w", err)
+	}
+	name := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(name)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		return fmt.Errorf("chainstore: chmod temp state: %w", err)
+	}
+	if _, err := tmp.Write(b); err != nil {
+		return fmt.Errorf("chainstore: write temp state: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("chainstore: sync temp state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("chainstore: close temp state: %w", err)
+	}
+	if err := os.Rename(name, s.path); err != nil {
+		return fmt.Errorf("chainstore: rename state: %w", err)
+	}
+	committed = true
+
+	// Best effort: make the rename durable too. Failure here does not undo the
+	// accepted write, so only report it as a log-worthy error.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}

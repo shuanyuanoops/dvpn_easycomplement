@@ -64,6 +64,7 @@
 | v0.56 | 单层 exit payload；位置化 relay；去掉运行期 id | `cmd/matrixlab`、`internal/matrix` |
 | v0.57 | DKG 2-of-3 + 门限加密 + Neff shuffle + 矩阵 | `internal/threshold`、`run_matrix_dist.sh` |
 | v0.58 | matrix TUN 接 TLS1.3+ECH 和 usage | `cmd/matrixgate`、`run_matrix_dist.sh` |
+| v0.59 | VCA + leaf pin + chaind 注册/结算 | `cmd/vca`、`cmd/chaind`、`cmd/chainclient` |
 
 全量：`go test ./...` 通过。
 

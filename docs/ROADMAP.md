@@ -121,7 +121,7 @@ bash scripts/run_dht.sh
 - [x] 单层 exit payload 加密（取消三层 onion/telescoping）
 - [x] matrix TUN 接 TLS/ECH（client↔gateway，gateway→relay 仍 UDP）
 - [x] matrix TUN 接 usage grant/claim（exit 方向 payload）
-- [ ] 真链/模拟链边界确定
+- [x] 真链/模拟链边界确定（chaind 明确是模拟账本）
 - [ ] 清理旧文档 `docs/OVERVIEW.md` 的重复/过期段落（README/TORPATH/SCHEME_C 已更新）
 
 ## G. 为什么不能一轮全做完

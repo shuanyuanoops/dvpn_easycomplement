@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -43,13 +44,14 @@ func main() {
 
 	var cert tls.Certificate
 	var err error
-	if *certFile != "" && *keyFile != "" {
-		cert, err = tls.LoadX509KeyPair(*certFile, *keyFile)
-	} else {
-		cert, err = selfSigned(*tlsName)
-	}
+	cert, err = loadServerCert(*certFile, *keyFile, *tlsName)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if cert.Leaf != nil {
+		fp := sha256.Sum256(cert.Leaf.Raw)
+		fmt.Printf("matrixgate leaf sha256=%x subject=%q dns=%v\n",
+			fp, cert.Leaf.Subject.CommonName, cert.Leaf.DNSNames)
 	}
 
 	cfg := &tls.Config{
@@ -87,6 +89,36 @@ func main() {
 		}
 		go handle(c, *entry, *frameSize)
 	}
+}
+
+// loadServerCert loads a VCA-issued leaf when -cert/-key are given and falls
+// back to a throwaway self-signed certificate otherwise. Both flags must be
+// supplied together. The parsed leaf is retained for fingerprint logging.
+func loadServerCert(certFile, keyFile, name string) (tls.Certificate, error) {
+	var cert tls.Certificate
+	var err error
+	switch {
+	case certFile == "" && keyFile == "":
+		cert, err = selfSigned(name)
+	case certFile == "" || keyFile == "":
+		return tls.Certificate{}, fmt.Errorf("matrixgate: -cert and -key must be set together")
+	default:
+		cert, err = tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return tls.Certificate{}, fmt.Errorf("matrixgate: load cert/key: %w", err)
+		}
+	}
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if cert.Leaf == nil && len(cert.Certificate) > 0 {
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return tls.Certificate{}, fmt.Errorf("matrixgate: parse leaf: %w", err)
+		}
+		cert.Leaf = leaf
+	}
+	return cert, nil
 }
 
 func selfSigned(name string) (tls.Certificate, error) {

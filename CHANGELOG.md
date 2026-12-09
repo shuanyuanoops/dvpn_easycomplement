@@ -1,3 +1,26 @@
+## [0.59.0] - 2026-12-09
+
+### Added
+- `cmd/vca` + `internal/vca`: virtual P-256 root CA, leaf issuance, SHA-256
+  fingerprints.
+- TLS leaf pinning in `internal/transport` and matrixlab `-tls-pin`;
+  matrixgate loads VCA leaf cert.
+- `cmd/chaind` + `internal/chainstore`: local simulated ledger with
+  /register, /settle, /state, /health and atomic JSON persistence.
+- `cmd/chainclient`: keygen/register/settle/state for chaind.
+- `run_matrix_dist.sh` now uses VCA pin, usage grant/claim, chaind registration
+  and settlement.
+
+### Measured
+- TLS 1.3, ECH accepted, leaf pin verified.
+- grant=398 B / 6 packets, claim=398 B / 6 packets, paid=398.
+- chaind: node registered, settlement recorded, paid=398.
+
+### Limits
+- chaind is a single-process simulated ledger, not a consensus chain.
+- VCA root distribution/pinning is out of band; no revocation/rotation.
+- TLS only client↔gateway; relay links remain UDP.
+
 ## [0.58.0] - 2026-12-08
 
 ### Added

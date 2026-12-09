@@ -23,6 +23,18 @@ echo '== build =='
 go build -o bin/matrixlab ./cmd/matrixlab
 go build -o bin/matrixgate ./cmd/matrixgate
 go build -o bin/dhtnode ./cmd/dhtnode
+go build -o bin/vca ./cmd/vca
+go build -o bin/chaind ./cmd/chaind
+go build -o bin/chainclient ./cmd/chainclient
+echo '== local simulated chain =='
+bin/chaind -listen 127.0.0.1:18080 -state "$TMP/chain-state.json" > "$TMP/chaind.log" 2>&1 & PIDS+=($!)
+sleep .6
+
+echo '== virtual CA =='
+bin/vca init -out "$TMP/vca" >/dev/null
+LEAF_SHA=$(bin/vca issue -ca "$TMP/vca" -name dvpn.local -out "$TMP/vca" | sed -n 's/.*leaf sha256: //p')
+[[ -n "$LEAF_SHA" ]] || { echo 'vca leaf fingerprint missing'; exit 1; }
+echo "vca leaf sha256=$LEAF_SHA"
 echo '== client netns =='
 ip link set lo up
 unshare -n sleep 300 & NS=$!
@@ -139,6 +151,7 @@ sleep .3
 echo '== TLS 1.3 + ECH gateway in front of position 0 =='
 ECH="$TMP/ech.bin"
 bin/matrixgate -listen 10.200.0.1:17443 -entry 10.200.0.1:18101 -frame 1200 \
+  -cert "$TMP/vca/leaf.pem" -key "$TMP/vca/leaf-key.pem" \
   -tls-name dvpn.local -ech -ech-out "$ECH" > "$TMP/matrixgate.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 60); do
   [[ -s "$ECH" ]] && break
@@ -151,9 +164,11 @@ for _ in $(seq 1 60); do
 done
 grep -q 'matrixgate listening on' "$TMP/matrixgate.log" || { echo 'gateway did not listen'; cat "$TMP/matrixgate.log"; exit 1; }
 echo '== client (single-layer encrypt to exit; relays forward opaque; TLS/ECH to gateway) =='
+bin/chainclient -cmd keygen -out "$TMP/usage.key" >/dev/null
+USAGE_KEY=$(cat "$TMP/usage.key")
 nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun \
-  -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-insecure \
-  -ech-config "$ECH" \
+  -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-pin "$LEAF_SHA" \
+  -ech-config "$ECH" -usage-key "$USAGE_KEY" \
   -usage-out "$TMP/grant.json" -usage-session "$USAGE_SESSION" \
   -usage-epoch "$USAGE_EPOCH" -usage-client client -usage-interval "$USAGE_INTERVAL" \
   > "$TMP/client.log" 2>&1 & CPID=$!
@@ -169,6 +184,7 @@ echo '== gateway TLS/ECH (actual handshake state) =='
 grep -H 'matrixgate' "$TMP/matrixgate.log" || cat "$TMP/matrixgate.log"
 grep -q 'version=0x0304' "$TMP/matrixgate.log" || { echo 'gateway did not negotiate TLS 1.3'; cat "$TMP/matrixgate.log"; exit 1; }
 grep -q 'ech_accepted=true' "$TMP/matrixgate.log" || { echo 'ECH was not accepted by the gateway'; cat "$TMP/matrixgate.log"; exit 1; }
+grep -q "leaf sha256=$LEAF_SHA" "$TMP/matrixgate.log" || { echo 'gateway did not load VCA leaf'; cat "$TMP/matrixgate.log"; exit 1; }
 echo '== relay positions =='
 grep -H 'relay pos=' "$TMP"/relay-*.log || true
 echo '== usage: client-signed grant + exit-signed claim =='
@@ -217,5 +233,22 @@ if grep -qiE 'signature|mismatch|no claim' <<<"$SETTLE_OUT"; then
   echo 'settle reported a signature/mismatch problem'
   exit 1
 fi
+echo '== chain: register exit node and settle usage =='
+NODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node"])' "$TMP/claim.json")
+bin/chainclient -url http://127.0.0.1:18080 -cmd keygen -out "$TMP/exit-chain.key" >/dev/null
+bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.key" \
+  -node "$NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
+bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1
+bin/chainclient -url http://127.0.0.1:18080 -cmd state > "$TMP/chain-state.json"
+python3 - "$TMP/chain-state.json" "$NODE" <<'PY'
+import json,sys
+st=json.load(open(sys.argv[1])); node=sys.argv[2]
+assert st["paid"] > 0, st
+assert node in st["nodes"], st
+assert any(s["node"]==node for s in st["settlements"]), st
+print("chain: node=%s paid=%d settlements=%d" % (node, st["paid"], len(st["settlements"])))
+PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
+echo "OK: chaind registered exit and recorded settlement"
