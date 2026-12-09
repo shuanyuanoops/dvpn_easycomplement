@@ -19,7 +19,7 @@
 | v0.12 | Merkle root/proof、链上争议验 proof、tag 过期 | `internal/merkle`、`TestExpiry` |
 | v0.13 | 丢包/重复包建模、3σ 容忍判罚 | `TestHonestLossDupNoFalsePositive` |
 | v0.14 | seq 防重放、握手 ACK、反向加密、身份绑定、sent/recv 双签 | `internal/identity`、`TestExpiry` |
-| v0.15 | 链上 cap/leaf 验签/nonce/唯一 epoch/争议窗口；bursty loss + CI；PRIVACY.md | `internal/chain`、`cmd/bench` |
+| v0.15 | 链上 cap/leaf 验签/nonce/唯一 epoch/争议窗口；bursty loss + CI；docs/DESIGN.md | `internal/chain`、`cmd/bench` |
 | v0.15.1 | nonce 强制；Seal 原子回滚 | `TestSealAtomicOnBadNonce` |
 | v0.16 | 注册表 + controller 随机选路、routes 路由表、2×2×2 集群脚本 | `internal/registry`、`run_cluster.sh` |
 | v0.17 | TUN 设备 + client/exit TUN 模式 | `internal/tun`、`TestOpenTUN` |
@@ -89,7 +89,7 @@ go run ./cmd/chain` → `results/bench.csv`。
 - 链未接真实传输；controller 读本地 JSON，收据不上链。
 - NAT 是假 WAN；TLS 自签 + `-tls-insecure`；无 cover/PKI/REALITY。
 - `linkaudit` 精确比对，无丢包容忍。
-- 完整状态矩阵见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。
+- 完整状态矩阵见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 命令
 
@@ -108,4 +108,4 @@ bash scripts/run_local.sh
 2. 完整 TorPath（shuffle + 门限）或链接入。
 3. 真实公网出口/cover/PKI。
 
-详见 [docs/OVERVIEW.md](docs/OVERVIEW.md)。
+详见 [docs/DESIGN.md](docs/DESIGN.md)。

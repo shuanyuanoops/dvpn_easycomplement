@@ -1,199 +1,273 @@
-# dVPN 设计说明（当前实现）
+# dVPN 完整设计（当前实现，以此文为准）
 
-这份文档解释“现在到底怎么工作、为什么这么设计、哪些还没做”。不是论文，是给实现和答辩用的底稿。
+更新时间：2026-12-09。  
+状态：**课程原型**，不是生产 dVPN，也不是匿名网络。
 
-> 全项目总览（真实/仿真/原型/链/状态矩阵）以 [OVERVIEW.md](OVERVIEW.md) 为准。
+## 0. 一句话
 
-## 1. 拓扑和角色
-
-```
-应用
-  | 内层 IP 包：源 10.99.0.2，目的 10.99.0.1 或公网 IP
-  v
-客户端 TUN
-  | 外层 UDP/TLS：客户端公网地址 -> entry 的 TLS 网关
-  v
-tlsgate（入口网关，TLS 1.3 + ECH 终止）
-  | 明文固定帧，UDP 转给 entry
-  v
-entry -> middle -> exit（三层洋葱）
-  | exit 解出内层 IP 包
-  v
-exit TUN -> 本地服务，或（将来）公网出口
-```
-
-- **entry**：入口，知道客户端（或 tlsgate）的地址，不知道最终目标。
-- **middle**：只知道前后两跳。
-- **exit**：知道目标，不知道客户端真实地址；它需要把内层包送到目标。
-- **tlsgate**：现在和 entry 部署在一起；它终止 TLS/ECH，entry 只看到网关的 UDP 地址。
-
-## 2. 选路：谁选，客户端知不知道
-
-现在不是客户端自己选。
-
-1. 客户端向 controller 发 `GET /assign`；
-2. controller 从注册表里随机选 entry/middle/exit；
-3. 客户端拿到这三个 relay 的 ID、地址、身份文档路径；
-4. 客户端按这个顺序建洋葱。
-
-所以：
-
-- **controller 随机分配**；
-- **客户端知道被分配到哪三跳**，因为它要自己套洋葱；
-- 客户端不“挑选” relay，只是接收分配结果。
-
-这和 Tor 的“客户端自己选路径”不同；Tor 客户端确实知道整条路径。源路由必须知道每一跳是谁，否则没法套层。
-
-### 现在的 AS 问题
-
-注册表已加 `AS` 字段；`Assign()` 会优先选 AS 两两不同的 entry/middle/exit。池子无法满足时，退化为任意随机组合，但保证 ID 不重复。
-
-注意：AS 只表示注册时填的归属，不等于可验证的 BGP 归属；controller 也不会自己去查 BGP。
-
-### TorPath 矩阵/path lookup 原型
-
-- `internal/torpath` 生成临时 X25519 公钥矩阵，行内没有 relay ID/地址/AS；
-- path lookup 用 `(owner_pub, to_pub, sealed_ip)` tuple，shuffle 后每个参与者只解自己的 tuple；
-- client 只拿 entry IP，relay 只拿相邻 IP；
-- `cmd/torpathsim -clients 1000 -relays 30` 演示。
-
-`torpath.BuildBlind` 只接受临时公钥，矩阵里没有身份；但当前 shuffle 是模拟的 3 次随机置换，不是 Neff，也没有真实门限解密。真实 UDP 未接。
-
-## 3. sessionKey 是什么
-
-`sessionKey` 是客户端为**每一跳**生成的 32 字节对称密钥。
-
-- 客户端用 relay 的 X25519 公钥把它封起来（`handshake.Seal`）；
-- relay 用自己的 X25519 私钥解开（`handshake.Open`）；
-- 之后这一跳的洋葱层用这个 32 B key 做 AES-256-GCM。
-
-它不是 TLS 会话密钥，也不是客户端和服务器的长期密钥；它只用于这一跳的洋葱层，电路结束就丢。
-
-## 4. 握手流程
-
-客户端为每跳生成 `sessionKey`：
-
-- entry/middle 的 sealed 明文：
+3 个 relay 位置的路径，client 的 payload 只加密给 exit；TLS 1.3+ECH 只保护
+client→gateway；链只做注册/质押/usage 结算，不做传输。
 
 ```text
-nextHopID(16) || sessionKey(32)
+client TUN
+  -> TLS 1.3 + ECH + leaf pin -> matrixgate
+  -> UDP -> pos0 -> pos1 -> pos2(exit)
+  -> exit TUN -> HTTP/dest
 ```
 
-- exit 的 sealed 明文：
+## 1. 角色和信任边界
+
+| 角色 | 看到什么 | 看不到什么 |
+|---|---|---|
+| client | 自己的 TUN/IP、entry 地址、exit 临时公钥、自己的 key | pos1/pos2 的地址/身份 |
+| matrixgate | client 的 TLS 连接、客户端 IP、1200 B 密文帧 | IP 包明文 |
+| pos0 (entry) | gateway 的 UDP 地址、pos1 地址、密文 | exit、dest、payload |
+| pos1 (middle) | pos0/pos2 地址、密文 | client、dest、payload |
+| pos2 (exit) | pos1 地址、dest、payload 明文 | client 真实 IP、完整路径 |
+| VCA | root/leaf 签发 | 流量 |
+| DHT | 临时公钥、加密 submission、矩阵 | 私钥、明文 IP、payload |
+| chaind | 注册、质押、usage 结算/hash | payload、目标、原始 grant/claim |
+| dest | exit 的公网 IP；如果 HTTPS，内容端到端加密 | client 真实 IP |
+
+- client 直接对话的是 **matrixgate**，不是 pos0。
+- gateway 终止 TLS/ECH，把帧用 UDP 转给 pos0。
+- TLS 只保护 client↔gateway；gateway→relay、relay↔relay 是 UDP。
+- exit 是 payload 的信任边界；如果应用是 HTTPS，exit 只看到 HTTPS 密文。
+
+## 2. 密钥
+
+| key | 谁有 | 用途 |
+|---|---|---|
+| client X25519 | client | exit 回程加密给 client |
+| exit X25519 | exit 有私钥；client 有公钥 | client 去程加密给 exit |
+| gateway TLS leaf + key | gateway | TLS 1.3/ECH；client 用 leaf SHA256 pin |
+| VCA root | 测试环境 | 签发 gateway leaf；视为完全可信，不做撤销/轮换 |
+| client usage Ed25519 | client | 签 usage.Grant |
+| exit usage Ed25519 | exit | 签 usage.Claim |
+| chain relay Ed25519 | relay/operator | 注册/质押交易签名 |
+| DKG shares | 3 个 AS | 2-of-3 门限解密 |
+
+`node = hex(exit X25519 公钥)` 只是公钥的十六进制，不是私钥。
+
+## 3. Setup：DKG + 加密提交 + Neff shuffle + 矩阵
+
+代码：`internal/threshold`、`internal/setup`、`cmd/matrixlab`。
+
+### 3.1 每个 participant 自己生成临时密钥
+
+`matrixlab init`：
+
+- client/relay 各自生成 X25519 临时密钥；
+- 私钥只在本机；
+- 公钥通过随机 token 提交，不带 id/label/地址。
+
+### 3.2 DKG
+
+`matrixlab dkg`：
+
+- 3 个 AS，Pedersen DKG，threshold=2；
+- 每个 AS 得到 `DistKeyShare`；
+- `Commits[0]` 是门限公钥 Y；
+- 任意 2 份 share 可解密，1 份不行。
+
+当前 `dkg.json` 是**进程内模拟**，包含全部 share；生产必须每个 AS 只拿自己的一份。
+
+### 3.3 提交加密
+
+participant 把 32 B 临时公钥拆成两段 16 B：
 
 ```text
-sessionKey(32) || replyKey(32) || nonce(8) || clientIP(4)
+C1_j = r_j G
+C2_j = M_j + r_j Y
 ```
 
-发送顺序：
-
-1. 客户端把三个 sealed key 拼成 handshake payload，发给 entry；
-2. entry 解开自己的，拿到 `nextHopID=middle` 和 sessionKey，把剩下的转发给 middle；
-3. middle 同样拿到 `nextHopID=exit`，转发给 exit；
-4. exit 解开自己的，存 sessionKey、replyKey、nonce、clientIP，回一个加密 ACK；
-5. ACK 沿反向 tag 回到客户端；客户端 300 ms 没收到就重试，最多 3 次。
-
-这不是完整 TLS/Noise 握手：会话密钥由客户端生成，relay 只解封自己的那份；ACK 是“整条链装好了”的确认。
-
-## 5. 洋葱数据面
-
-客户端从 TUN 读一个 IP 包，调用 `onion.Build`：
+两段作为一条 submission：
 
 ```text
-exit 层：next="dest" + payload，用 exit 的 sessionKey 加密
-middle 层：next="exit" + 上一层，用 middle 的 sessionKey 加密
-entry 层：next="middle" + 上一层，用 entry 的 sessionKey 加密
+subc:<random-token>  client
+subr:<random-token>  relay
 ```
 
-得到固定 1024 B cell，套 entry 的 tag `t0` 和 seq，发给 entry。
+DHT key 不含 id/label。
 
-- entry 解一层，得到 `next=middle`，把 `t0` 换成 `t1`，发 middle；
-- middle 解一层，把 `t1` 换成 `t2`，发 exit；
-- exit 解最后一层，得到原始 IP 包，写进 exit TUN。
+### 3.4 Neff shuffle
 
-反向：
+`internal/threshold/shuffle.go`：
 
-- exit 从 TUN 读到回包，按目的 IP 找对应客户端；
-- 用 replyKey 加密，套 `t2` 发 middle；
-- middle/entry 按 `ReplyPeer` 把 `t2 -> t1 -> t0` 还原；
-- 客户端用 replyKey 解密，写回 TUN。
+- 用 kyber `SequencesShuffle` 对两段做同一置换；
+- 同一 submission 的两段不会被拆开；
+- 输出重随机化密文 + Neff proof；
+- `VerifyShuffle` 通过才继续；
+- 证明写 `shuffle-proofs.json`。
 
-## 6. tag 和 seq
+### 3.5 2-of-3 门限解密
 
-- 每个 relay 自己维护 `in`/`out` map；
-- tag 是随机 64 位数，只在本 relay 内检查冲突；
-- 没有全局 circuit ID；全局唯一反而会帮助关联；
-- 帧头带 seq，relay 按 tag 拒绝重复/旧包；
-- tag 有 TTL，闲置会被清理。
+- 每个 AS 算 `s_i*C1`；
+- 任意 2 份 Lagrange 合并得到 `rY`；
+- `M = C2 - rY`；
+- `M.Data()` 还原 16 B 段，拼回 32 B 公钥；
+- 1 份 share 解不出。
 
-## 7. 收据和计量（当前）
+### 3.6 矩阵和 path lookup
 
-### 真传输
+- 解密后的 pub 分 client/relay 池；
+- `setup.BuildMatrixSeeded` 生成矩阵行：
+  ```text
+  client_pub | pos0_pub | pos1_pub | pos2_pub
+  ```
+- 矩阵只有临时公钥，不写 id/地址/固定职责；
+- DHT key `matrix`；
+- 每个 participant 从矩阵找自己的 pub，得到邻居 pub；
+- `tuple = (owner_pub, to_pub, sealed_ip)`，自己的 IP 用邻居 pub 加密；
+- `resolve` 只解 `to_pub == 自己 pub` 的 tuple，得到 entry 或邻居 IP；
+- runtime 文件只存整数 position，不存 id/role。
 
-每段链路两个半条记录：
+## 4. 数据面
+
+### 4.1 去程
+
+1. client TUN 读一个 IP 包（明文）；
+2. client 用 exit 临时公钥加密一次，得到 exit 密文；
+3. 前面加 client 临时公钥，组成 1200 B 帧；
+4. 通过 TLS 1.3 + ECH 发给 matrixgate；
+5. gateway 解 TLS，拿到 exit 密文，UDP 给 pos0；
+6. pos0/pos1 按 runtime next 地址转发，不 peel；
+7. exit 用自己私钥解出 IP 包，写 exit TUN；
+8. exit TUN 转发到 HTTP/dest。
+
+### 4.2 回程
+
+1. exit TUN 读回复；
+2. 用 client 临时公钥加密；
+3. 沿 prev 回 pos1/pos0；
+4. gateway 套 TLS；
+5. client 解 TLS + exit 回复密文，写回 client TUN。
+
+### 4.3 TLS/ECH/pin
+
+- `cmd/matrixgate` TLS 1.3 listener；
+- ECH 用 `internal/ech`；
+- VCA 签发 leaf；client `-tls-pin` 校验 leaf SHA256；
+- pin 不对就断开；
+- CA 视为完全安全，不做撤销/轮换。
+
+## 5. usage 计量
+
+### 5.1 client
+
+- 从 TUN 读出 IP 包；
+- 只统计成功交给 transport 的帧；
+- 计的是 IP 包长度，不是 TLS/1200 B 帧开销；
+- 只统计去程；
+- 每 100ms 写 Ed25519 签名 grant：
+  ```text
+  session, client, node, epoch, bytes, packets, pub, sig
+  ```
+
+### 5.2 exit
+
+- 解出 payload 后统计长度/包数；
+- 只统计去程；
+- 每 100ms 写 Ed25519 签名 claim；
+- SIGTERM 写最终 claim。
+
+### 5.3 结算
 
 ```text
-sender:   link-half-v1|tag|from|to|sender|packets|bytes
-receiver: link-half-v1|tag|from|to|receiver|packets|bytes
+paid = min(claim.bytes, grant.bytes)
+amount = paid * price
 ```
 
-各自 Ed25519 签名；relay 的 `/links` 暴露自己的半条；`/hash` 暴露某 seq 的包 hash；`cmd/linkaudit` 按 tag 配对、验签、比计数、抽查 hash。
+- exit 多报被 grant 封顶；
+- 不是逐包证明；
+- 当前只有 exit claim，pos0/pos1 没有 claim；
+- 丢包/重复包无法精确判定。
 
-**问题**：两个总数无法区分“丢包”和“多报”。现在 `linkaudit` 是精确比对，有丢包就失败；仿真里有 3σ 容忍，但真传输没有。
+## 6. 链
 
-### 客户端签用量（已接入）
+`chaind` 是**单进程模拟账本**，不是共识链：
 
-- 客户端每 200 ms 写一份签名 grant：`session=内层IP`、`node=exit id`、
-  `bytes/packets`、epoch；
-- exit 在 SIGTERM 时按客户端内层 IP 写签名 claim；
-- `cmd/settle` 验双方签名，`paid = min(claim, grant)`，所以节点不能超过
-  客户端签的量多收；
-- `scripts/run_usage.sh` 实测 `grant=398 claim=398 paid=398`；
-- `cmd/settle` demo 用 grant=1000、claim=1500 证明封顶到 1000。
+- `POST /register`：节点注册/质押；
+- `POST /settle`：usage 结算（bytes/packets/amount/grant hash/claim hash）；
+- `GET /state`、`GET /health`；
+- JSON 持久化，重启可读。
 
-局限：客户端 200 ms 才写一次，进程被 SIGKILL 时最后一次可能没写；exit 只在
-SIGTERM 时写 claim；多客户端的 usage 还没单独跑。
+上链：
 
-### 将来
+- relay 注册/质押；
+- usage 结算结果；
+- 可选 CA 指纹。
 
-- 逐包/逐批 ACK，让“丢包 vs 多报”可裁决；
-- 邻居双签只做审计，不作为唯一付款依据。
+不上链：
 
-## 8. 链
+- payload；
+- 目标/SNI；
+- 原始 grant/claim；
+- 逐包日志；
+- 临时公钥/矩阵。
 
-`internal/chain` 是模拟账本：注册、质押、结算、争议、Merkle proof、nonce、原子出块。
+真链建议：EVM L2（Base 或 Arbitrum），按 epoch 批量结算，链上只放
+registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 
-**但它没有接进真传输**：
+## 7. 代码目录
 
-- `cmd/controller` 读本地 `relays.json`，不读链；
-- `run_e2e`/`run_cluster` 不提交收据；
-- 收据没上链。
+### 主路径
 
-所以“注册上链/结算上链”目前只是 `cmd/chain` 的 demo。
+| 目录 | 作用 |
+|---|---|
+| `internal/threshold` | DKG、门限 ElGamal、Neff shuffle、门限解密 |
+| `internal/setup` | participant、tuple、resolve、矩阵构建 |
+| `internal/torpath` | blind matrix / AS share 辅助 |
+| `internal/matrix` | 运行时文件 |
+| `internal/dhtnet` | 真实 UDP DHT |
+| `internal/transport` | UDP/TLS FrameConn、ECH、pin |
+| `internal/tun` | TUN 设备 |
+| `internal/usage` | grant/claim/settle |
+| `internal/vca` | 虚拟 CA |
+| `internal/chainstore` | chaind 状态/校验/持久化 |
+| `internal/ech` | ECHConfig 生成 |
+| `internal/frame` | 1200 B 偏移/固定帧 |
+| `internal/handshake` | X25519 seal/open |
+| `cmd/matrixlab` | init/publish/tuple/resolve/dkg/relay/client |
+| `cmd/matrixgate` | TLS 1.3 + ECH 网关 |
+| `cmd/dhtnode` | DHT 节点 |
+| `cmd/chaind` | 模拟链服务 |
+| `cmd/chainclient` | 注册/结算客户端 |
+| `cmd/settle` | 本地 grant/claim 校验 |
 
-## 9. TLS/ECH
+### 仿真/旧路径
 
-- 客户端 ↔ tlsgate：TLS 1.3；
-- tlsgate ↔ entry：UDP；
-- ECH：`internal/ech` 生成 X25519/HKDF-SHA256/AES-128-GCM 的 ECHConfig；客户端加载 config list；
-- 证书是自签，客户端 `-tls-insecure`，**只加密不认证**；要认证需要私有 CA/pin/公共 CA。
+| 目录 | 作用 |
+|---|---|
+| `internal/sim` | 事件仿真 |
+| `internal/audit` | 审计/outlier |
+| `internal/circuit` | 旧电路模型 |
+| `internal/onion` | 旧三层 onion |
+| `internal/link` | 双签链路收据 |
+| `internal/receipt` | 收据/签名 |
+| `internal/merkle` | Merkle root/proof |
+| `internal/chain` | 旧模拟链 demo |
+| `internal/identity` | 旧 TOFU 身份 |
+| `internal/privacy` | 仿真隐私指标 |
+| `internal/dht` | 进程内 DHT |
+| `legacy/` | 旧 client/relay/tlsgate/sink/controller/registry/scripts |
 
-TLS 只保护 client→gateway，不保护 middle/exit 之间的 UDP 洋葱。
+## 8. 运行
 
-## 10. 为什么不用门限
+```bash
+bash scripts/run_matrix_dist.sh   # 主路径：DKG+shuffle+TLS/ECH+usage+chaind+TUN
+bash scripts/run_dht.sh           # DHT bootstrap/join put/get
+go test ./...
+```
 
-门限（t-of-n）是“一个秘密分成 n 份，t 份才能拼回来”。洋葱不需要拼回全局秘密：
+## 9. 明确没做
 
-- 每跳只解自己那层；
-- 用门限反而让任意 t 个 relay 能合谋解一层；
-- 所以用分层加密 + 源路由。
-
-## 11. 当前边界
-
-- 多客户端：exit 已按内层 IP 分流，双客户端 `run_multi.sh` 已验证；
-- 公网出口：`run_nat.sh` 用假 WAN 验证了转发+MASQUERADE；真实公网未做；
-- 计费：逐链路双签 + 挑战；客户端签 grant/exit 签 claim 已接入；真实丢包容忍未做；
-- 链：模拟，未接真传输；
-- 选路：真实传输仍由单 controller 分配且 client 知道三跳；`internal/torpath` 是模拟；
-- 流量分析：没有 cover/padding；
-- 身份：TOFU + 自签证书。
+- DKG 是进程内模拟，`dkg.json` 含全部 share；
+- publish 是单进程组合者，不是三个独立 AS 服务；
+- chaind 不是共识链；
+- TLS 只保护 client↔gateway；
+- relay 之间 UDP；
+- usage 只结算 exit，没有逐跳 claim/逐包证明；
+- 没有 cover traffic/抗流量分析；
+- 没有真链、没有真 USDC 结算；
+- 没有 CA 撤销/轮换（CA 视为完全安全）。

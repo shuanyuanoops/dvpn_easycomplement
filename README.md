@@ -69,12 +69,7 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 - VCA 是虚拟 CA；client 用 leaf pin，不是公共 PKI；无 CRL/OCSP/轮换。
 - usage 只计 exit 方向 payload；SIGKILL 时最后一个 grant 可能晚一个周期。
 - `chaind` 是单进程模拟账本，没有共识/出块/重组；不是真链。
-- 没有真链；`internal/chain` 是模拟。
 - DHT 不是完整 Kademlia；提交 token 仍可能按网络层关联。
 - `cmd/torpathsim` 是早期矩阵模拟，不是当前主路径。
 
-详细设计：
-
-- [docs/SCHEME_C.md](docs/SCHEME_C.md)
-- [docs/ROADMAP.md](docs/ROADMAP.md)
-- [docs/TORPATH.md](docs/TORPATH.md)
+完整设计：[docs/DESIGN.md](docs/DESIGN.md)。
