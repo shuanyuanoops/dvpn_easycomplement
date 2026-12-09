@@ -122,6 +122,44 @@ DHT key 不含 id/label。
 - `resolve` 只解 `to_pub == 自己 pub` 的 tuple，得到 entry 或邻居 IP；
 - runtime 文件只存整数 position，不存 id/role。
 
+
+### 3.7 当前矩阵的隐私缺口（重要）
+
+当前 `matrix` 是**公开**放在 DHT 的，`Matrix.MarshalJSON` 会写完整行：
+
+```text
+client_pub | pos0_pub | pos1_pub | pos2_pub
+```
+
+因此：
+
+- 任何能读 DHT 的人都能看到所有路径的**拓扑**，即使没有真实 IP；
+- client/relay 进程加载的是完整矩阵，不只是自己那一行；
+- 一旦某个临时公钥被关联到真实节点/客户端，整条路径就暴露；
+- 矩阵没有加密；“只含临时公钥”不等于“不泄露路径”。
+
+当前实现**没有**做到“每个人只能读自己的邻接信息”。这是隐私部分的主要未完成项。
+
+### 3.8 矩阵构建没有实现的约束
+
+`BuildBlindSeeded` 目前只做：
+
+- 从 client/relay 池随机选三个 relay；
+- 拒绝同一行内 pub 重复；
+- 打乱行顺序。
+
+它**没有**：
+
+- AS 多样性；
+- 节点在线状态；
+- 质押状态；
+- 路径之间是否允许共享 relay 的控制；
+- 节点容量/限流；
+- 真实身份/地址绑定。
+
+这些约束需要 registry/chain 提供元数据，并在矩阵构建前过滤；当前 `chaind` 和矩阵构建没有连接。
+
+
 ## 4. 数据面
 
 ### 4.1 去程
@@ -183,6 +221,43 @@ amount = paid * price
 - 当前只有 exit claim，pos0/pos1 没有 claim；
 - 丢包/重复包无法精确判定。
 
+
+### 5.4 计量缺口与重构方向
+
+当前只是：
+
+```text
+client grant（累计字节/包）
+exit claim（累计字节/包）
+paid = min(grant, claim)
+```
+
+它不能回答：
+
+- 哪个包被谁丢弃；
+- entry/middle 是否真的转发；
+- 总包数相同但具体包重复/替换；
+- 网络丢包还是节点故意丢包；
+- 哪个链路该负责。
+
+因此计量不能只停在 grant/claim。建议分四层：
+
+1. **协议检查**：帧长、AEAD、seq、重放、下一跳、额度；
+2. **链路对账**：每条链路独立 `SEND/RECEIVE/ACK`，接收方签名确认；
+3. **审计**：批次 Merkle root + 随机挑战 + 冲突证据；
+4. **结算**：只对已确认交付计费；未确认先挂起；明确作弊证据才罚没。
+
+关键原则：
+
+- 丢包 ≠ 作弊；
+- 签名只证明“签了某个数”，不证明数是真的；
+- 逐链路 ID/摘要不能用全局 cell hash，否则跨跳可关联；
+- 2-of-3 门限解密 ≠ 2-of-3 匿名性；
+- 当前 publish 进程持有全部 DKG share，因此它本身就能解密并知道映射；生产必须把 share 分到独立 AS 进程/机器，并且 publish 不能持有全部 share。
+
+优先级：逐链路 seq + ACK > 每跳独立计数 > Merkle/随机挑战 > 争议规则 > TEE/ZK。
+
+
 ## 6. 链
 
 `chaind` 是**单进程模拟账本**，不是共识链：
@@ -208,6 +283,12 @@ amount = paid * price
 
 真链建议：EVM L2（Base 或 Arbitrum），按 epoch 批量结算，链上只放
 registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
+
+
+当前建议：**Base Sepolia → Base**，同时保留 Arbitrum 适配能力；不要现在发
+原生 token，先用 USDC/测试稳定币。ChainAdapter 接口要返回 tx id/状态，不能
+把 RPC 成功当最终结算。
+
 
 ## 7. 代码目录
 
