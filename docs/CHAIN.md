@@ -99,3 +99,60 @@ GET /health
 
 具体做法：先写 `ChainAdapter` 接口，`chaind` 是实现一；真链用 Base Sepolia/Arbitrum Sepolia
 测试网，合约只存 node registry、stake、epoch settlement root/hash。
+
+## 8. 传输不上链
+
+链不适合承载 VPN 数据面：
+
+- 每包上链费用/延迟不可接受；
+- 链上公开，会泄露流量元数据；
+- 链无法提供低延迟转发；
+- 隧道 key、payload、目标都不应上链。
+
+链只做：
+
+- relay 注册/质押；
+- usage 结算/争议；
+- CA 根/叶指纹（可选）；
+- epoch 的 settlement root/hash。
+
+## 9. client 签名 payload 能做什么
+
+“payload 用 client 私钥签名，dest 用 client 公钥验证”：
+
+- 签名 = 用 client **私钥**签，dest 用 client **公钥**验；
+- 能证明“这个 payload 确实来自持有该私钥的人”，并保证完整性；
+- 不提供机密性：payload 仍然明文，除非另外加密；
+- dest 必须知道/信任 client 公钥；
+- 普通网站不认识 dVPN client 的 key，也不会验证它；
+- 每包签名开销大，通常签批次/流，或用 AEAD；
+- 签名不能防止 exit 丢包、重放、流量分析。
+
+普通 HTTPS 已经提供：
+
+- client 到 dest 的加密；
+- dest 证书认证；
+- 完整性。
+
+dVPN 只应该转发这些端到端密文，不应该要求 dest 验证 dVPN 层签名。
+如果 dest 是 dVPN-aware 服务，可以额外做 client 凭证/签名，但那是应用层，不是链。
+
+## 10. 链的特征对比
+
+| 链 | 安全/去中心化 | 费用 | 最终性 | 合约 | 运维 | 适合 |
+|---|---|---|---|---|---|---|
+| Ethereum L1 | 最高 | 高 | 分钟级 | Solidity/EVM | 低（用现成） | 大额结算，不适合微支付 |
+| Base (L2) | 继承 Ethereum，sequencer 较集中 | 低 | 软确认快，提现慢 | EVM | 低 | dVPN 注册/批量结算，推荐 |
+| Arbitrum (L2) | 继承 Ethereum，较成熟 | 低 | 软确认快，提现慢 | EVM | 低 | 同 Base，偏 DeFi/生态 |
+| Optimism (L2) | 继承 Ethereum | 低 | 软确认快，提现慢 | EVM | 低 | 同 L2 |
+| Solana | 高吞吐，验证者集中度较高 | 很低 | 秒级 | Rust/账户模型 | 中 | 高频微支付，但团队要会 Rust |
+| Cosmos appchain | 自主，但需自建验证人 | 自定 | 秒级 | CosmWasm/自定义 | 高 | 有自己 token/经济模型 |
+| Polygon PoS / BNB | EVM 便宜 | 低 | 快 | EVM | 低 | 低成本，但去中心化较弱 |
+
+推荐：
+
+- 课程/原型：`chaind` 模拟账本；
+- 真链第一阶段：**Base Sepolia 或 Arbitrum Sepolia**；
+- 合约只存 registry/stake/settlement hash/amount；
+- 用 USDC/稳定币，按 epoch 批量结算；
+- 不把 payload/目标/原始 usage 上链。
