@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
@@ -122,6 +123,115 @@ func TestPositionBasedRolesAndSingleLayerView(t *testing.T) {
 	// Fixed network role strings are no longer accepted as identities.
 	if _, err := New("x", "entry", "127.0.0.1:1", ""); err == nil {
 		t.Fatal("fixed role string accepted as kind")
+	}
+}
+
+// Every runtime view carries only the X25519 public keys needed to derive the
+// MAC keys of its own adjacent links: the client pins the entry key and each
+// relay pins its prev/next neighbor. No global link-key registry is involved;
+// the keys are the ones already published in the matrix row.
+func TestRuntimeViewsCarryPerLinkMACPublicKeys(t *testing.T) {
+	v := buildTestView(t)
+	row := v.m.Rows[0]
+	if !bytes.Equal(v.cf.EntryPub, row.EntryPub) {
+		t.Fatalf("client entry link pub %x != row entry pub %x", v.cf.EntryPub, row.EntryPub)
+	}
+	if len(v.cf.ClientPriv) != 32 {
+		t.Fatalf("client link private key len=%d", len(v.cf.ClientPriv))
+	}
+	for _, rf := range v.rf {
+		if len(rf.LinkPriv) != 32 || len(rf.LinkPub) != 32 {
+			t.Fatalf("position %d link keypair: priv=%d pub=%d", rf.Position, len(rf.LinkPriv), len(rf.LinkPub))
+		}
+		k, err := ecdh.X25519().NewPrivateKey(rf.LinkPriv)
+		if err != nil {
+			t.Fatalf("position %d link_priv: %v", rf.Position, err)
+		}
+		if !bytes.Equal(k.PublicKey().Bytes(), rf.LinkPub) {
+			t.Fatalf("position %d link_pub does not match link_priv", rf.Position)
+		}
+		var prevPub, nextPub []byte
+		switch rf.Position {
+		case 0:
+			prevPub, nextPub = row.ClientPub, row.MiddlePub
+		case 1:
+			prevPub, nextPub = row.EntryPub, row.ExitPub
+		case 2:
+			prevPub = row.MiddlePub
+		}
+		if !bytes.Equal(rf.PrevPub, prevPub) {
+			t.Fatalf("position %d prev_pub %x, want %x", rf.Position, rf.PrevPub, prevPub)
+		}
+		if rf.Position < 2 && !bytes.Equal(rf.NextPub, nextPub) {
+			t.Fatalf("position %d next_pub %x, want %x", rf.Position, rf.NextPub, nextPub)
+		}
+		if rf.Position == 2 && len(rf.NextPub) != 0 {
+			t.Fatal("exit view carries a downstream link public key")
+		}
+	}
+}
+
+// The resolved client and relay views must derive the same key on each end of
+// every directed link, using only the neighbor X25519 public keys in the view.
+// This is the property that lets each hop verify and re-MAC without a shared
+// global registry.
+func TestRuntimeViewsDeriveMatchingPerLinkKeys(t *testing.T) {
+	v := buildTestView(t)
+	relays := map[int]matrix.RelayFile{}
+	for _, rf := range v.rf {
+		relays[rf.Position] = rf
+	}
+	ctx := func(position int, dir frame.Direction) frame.Context {
+		return frame.Context{Session: "matrix", Epoch: 1, Position: position, Direction: dir}
+	}
+	derive := func(priv, pub []byte, c frame.Context) []byte {
+		t.Helper()
+		k, err := frame.DeriveKey(priv, pub, c)
+		if err != nil {
+			t.Fatalf("derive %s: %v", c.LinkID(), err)
+		}
+		return k
+	}
+	clientFwd := derive(v.cf.ClientPriv, v.cf.EntryPub, ctx(0, frame.Forward))
+	clientRev := derive(v.cf.ClientPriv, v.cf.EntryPub, ctx(0, frame.Reverse))
+	pos0 := relays[0]
+	pos1 := relays[1]
+	exit := relays[2]
+	pos0FwdIn := derive(pos0.LinkPriv, pos0.PrevPub, ctx(0, frame.Forward))
+	pos0RevOut := derive(pos0.LinkPriv, pos0.PrevPub, ctx(0, frame.Reverse))
+	pos0FwdOut := derive(pos0.LinkPriv, pos0.NextPub, ctx(1, frame.Forward))
+	pos0RevIn := derive(pos0.LinkPriv, pos0.NextPub, ctx(1, frame.Reverse))
+	pos1FwdIn := derive(pos1.LinkPriv, pos1.PrevPub, ctx(1, frame.Forward))
+	pos1RevOut := derive(pos1.LinkPriv, pos1.PrevPub, ctx(1, frame.Reverse))
+	pos1FwdOut := derive(pos1.LinkPriv, pos1.NextPub, ctx(2, frame.Forward))
+	pos1RevIn := derive(pos1.LinkPriv, pos1.NextPub, ctx(2, frame.Reverse))
+	exitFwdIn := derive(exit.LinkPriv, exit.PrevPub, ctx(2, frame.Forward))
+	exitRevOut := derive(exit.LinkPriv, exit.PrevPub, ctx(2, frame.Reverse))
+
+	pairs := []struct {
+		name string
+		a, b []byte
+	}{
+		{"L0 forward", clientFwd, pos0FwdIn},
+		{"L0 reverse", clientRev, pos0RevOut},
+		{"L1 forward", pos0FwdOut, pos1FwdIn},
+		{"L1 reverse", pos0RevIn, pos1RevOut},
+		{"L2 forward", pos1FwdOut, exitFwdIn},
+		{"L2 reverse", pos1RevIn, exitRevOut},
+	}
+	for _, p := range pairs {
+		if !bytes.Equal(p.a, p.b) {
+			t.Fatalf("%s: endpoints derived different keys", p.name)
+		}
+	}
+	// Every directed link must have a distinct key.
+	seen := map[string]string{}
+	for _, p := range pairs {
+		key := string(p.a)
+		if prev, ok := seen[key]; ok {
+			t.Fatalf("%s and %s derived the same key", prev, p.name)
+		}
+		seen[key] = p.name
 	}
 }
 

@@ -14,7 +14,10 @@ const (
 	TypeReceipt      byte = 5 // one signed per-link metering receipt
 	TypeReceiptQuery byte = 6 // request retransmission of receipts after a seq
 
-	// HeaderSize is 2 length + 1 type + 8 tag + 8 seq.
+	// HeaderSize is 2 length + 1 type + 8 tag + 8 seq. The legacy
+	// Encode/Decode layout is still used by the old data planes; the current
+	// single-layer matrix path uses the authenticated envelope in auth.go,
+	// whose fixed header also carries a 32-byte MAC (AuthHeaderSize).
 	//
 	// There is deliberately no sender-declared "metered" field. The receiver
 	// of a link signs the number of ciphertext bytes it actually received

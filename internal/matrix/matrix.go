@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -10,13 +11,20 @@ import (
 
 // ClientFile is everything a client may know at runtime: the first relay's
 // address, the exit relay's temporary X25519 public key, the client's own
-// temporary payload key for replies, and the public receipt keys needed to
-// verify the first link's ACKs. It has no per-hop payload keys, no
+// temporary payload key for replies, the entry relay's temporary X25519 public
+// key for deriving the L0 per-link MAC keys, and the public receipt keys needed
+// to verify the first link's ACKs. It has no per-hop payload keys, no
 // middle/exit addresses, and no relay identities.
 type ClientFile struct {
 	Entry      string `json:"entry"`
 	ExitPub    []byte `json:"exit_pub"`
 	ClientPriv []byte `json:"client_priv"`
+
+	// EntryPub is position 0's temporary X25519 public key. The client combines
+	// it with ClientPriv to derive the L0 forward and reverse MAC keys. It is
+	// the same public key already published in the matrix row; exposing it in
+	// the runtime view adds no new registry or global identifier.
+	EntryPub []byte `json:"entry_pub"`
 
 	// ReceiptPub is the client's own Ed25519 receipt public key. It is the
 	// sender_pub named in every L0 receipt. EntryReceiptPub is position 0's
@@ -31,9 +39,16 @@ type ClientFile struct {
 
 // RelayFile is one relay's local view. Position is a routing position in one
 // row (0 = first, 1 = second, 2 = third/exit), not a network identity. The
-// first and second relays carry no key material for the payload; only the
-// third-position relay carries its temporary X25519 private key so it can open
-// the payload the client encrypted to it.
+// first and second relays carry no key material that can open the single-layer
+// payload; only the third-position relay carries its temporary X25519 private
+// key as ExitPriv so it can open the payload the client encrypted to it.
+//
+// Every relay also carries its own temporary X25519 keypair as LinkPriv/LinkPub
+// (the same keypair published in the matrix row) plus the previous/next
+// neighbor X25519 public keys. These are used only for per-link MAC key
+// agreement: pos0 has no path to the payload even though it holds its own
+// X25519 private key, because the client sealed the payload to the exit key.
+// ExitPriv remains exit-only and is equal to LinkPriv at position 2.
 //
 // Every relay carries an Ed25519 receipt key (ReceiptPriv is its 32-byte seed).
 // It signs the receipts for the link it receives on (link_id session/position)
@@ -49,6 +64,14 @@ type RelayFile struct {
 	TUNIP    string `json:"tun_ip,omitempty"`
 	TUNName  string `json:"tun_name,omitempty"`
 	MTU      int    `json:"mtu,omitempty"`
+
+	// LinkPriv/LinkPub are this relay's temporary X25519 keypair for per-link
+	// MAC agreement. PrevPub/NextPub are the adjacent participants' published
+	// X25519 public keys. NextPub is absent at the exit position.
+	LinkPriv []byte `json:"link_priv"`
+	LinkPub  []byte `json:"link_pub"`
+	PrevPub  []byte `json:"prev_pub"`
+	NextPub  []byte `json:"next_pub,omitempty"`
 
 	ReceiptPriv    []byte `json:"receipt_priv,omitempty"`
 	ReceiptPub     []byte `json:"receipt_pub,omitempty"`
@@ -80,6 +103,9 @@ func ReadClient(path string) (ClientFile, error) {
 	if c.Entry == "" || len(c.ExitPub) != 32 || len(c.ClientPriv) != 32 {
 		return c, errors.New("matrix: bad client file")
 	}
+	if len(c.EntryPub) != 32 {
+		return c, errors.New("matrix: client file lacks the entry link public key")
+	}
 	if len(c.ReceiptPub) != 32 || len(c.EntryReceiptPub) != 32 {
 		return c, errors.New("matrix: client file lacks receipt public keys")
 	}
@@ -103,6 +129,33 @@ func ReadRelay(path string) (RelayFile, error) {
 	}
 	if !r.IsExit() && len(r.ExitPriv) != 0 {
 		return r, errors.New("matrix: non-exit relay carries a payload key")
+	}
+	// Every relay needs its own X25519 keypair and the adjacent participants'
+	// public keys to derive the per-link MAC keys. LinkPub must be the public
+	// half of LinkPriv; otherwise the relay would derive one key while its
+	// neighbors pin another.
+	if len(r.LinkPriv) != 32 || len(r.LinkPub) != 32 {
+		return r, errors.New("matrix: relay file lacks its X25519 link key")
+	}
+	linkKey, err := ecdh.X25519().NewPrivateKey(r.LinkPriv)
+	if err != nil {
+		return r, errors.New("matrix: relay link_priv is not a valid X25519 key")
+	}
+	if !bytes.Equal(linkKey.PublicKey().Bytes(), r.LinkPub) {
+		return r, errors.New("matrix: relay link_pub does not match link_priv")
+	}
+	if len(r.PrevPub) != 32 {
+		return r, errors.New("matrix: relay file lacks the upstream link public key")
+	}
+	if r.IsExit() {
+		if !bytes.Equal(r.LinkPriv, r.ExitPriv) {
+			return r, errors.New("matrix: exit link_priv does not match exit_priv")
+		}
+		if len(r.NextPub) != 0 {
+			return r, errors.New("matrix: exit relay carries a downstream link public key")
+		}
+	} else if len(r.NextPub) != 32 {
+		return r, errors.New("matrix: forwarding relay lacks the downstream link public key")
 	}
 	if len(r.ReceiptPriv) != ed25519.SeedSize || len(r.ReceiptPub) != ed25519.PublicKeySize {
 		return r, errors.New("matrix: relay file lacks its Ed25519 receipt key")

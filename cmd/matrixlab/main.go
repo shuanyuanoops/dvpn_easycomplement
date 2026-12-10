@@ -60,27 +60,29 @@ func main() {
 	}
 }
 
-// marshalReceiptFrame puts one signed receipt into a fixed-size frame. The
-// receipt is JSON (~500 bytes for Ed25519 keys), comfortably inside the
-// 1200-byte frame; if it ever did not fit, Encode returns an error instead of
-// silently dropping the ACK.
-func marshalReceiptFrame(rec linkmeter.Receipt, size int) ([]byte, error) {
+// marshalReceiptFrame puts one signed receipt into a fixed-size authenticated
+// frame. The receipt is JSON (~500 bytes for Ed25519 keys), comfortably inside
+// the 1200-byte frame; if it ever did not fit, EncodeAuth returns an error
+// instead of silently dropping the ACK. key/ctx is the reverse key of the link
+// the receipt is sent on.
+func marshalReceiptFrame(rec linkmeter.Receipt, size int, key []byte, ctx frame.Context) ([]byte, error) {
 	b, err := linkmeter.MarshalReceipt(rec)
 	if err != nil {
 		return nil, err
 	}
-	return frame.Encode(b, size, frame.TypeReceipt, 0, 0)
+	return frame.EncodeAuth(b, size, frame.TypeReceipt, 0, 0, key, ctx)
 }
 
 // marshalQueryFrame asks the downstream receiver to retransmit receipts after
-// the sender's last contiguous seq. It is a separate control frame, not a
-// modification of the data frame, so the 1200-byte data path is unchanged.
-func marshalQueryFrame(q linkmeter.Query, size int) ([]byte, error) {
+// the sender's last contiguous seq. It is a separate authenticated control
+// frame, not a modification of the data frame, so the 1200-byte data path is
+// unchanged. key/ctx is the forward key of the downstream link.
+func marshalQueryFrame(q linkmeter.Query, size int, key []byte, ctx frame.Context) ([]byte, error) {
 	b, err := linkmeter.MarshalQuery(q)
 	if err != nil {
 		return nil, err
 	}
-	return frame.Encode(b, size, frame.TypeReceiptQuery, 0, 0)
+	return frame.EncodeAuth(b, size, frame.TypeReceiptQuery, 0, 0, key, ctx)
 }
 
 // relay is a generic forwarding node. It learns its position (0/1/2) from its
@@ -131,6 +133,19 @@ func relay(args []string) {
 			log.Fatal(err)
 		}
 	}
+	// Per-link MAC keys are derived from X25519 ECDH with the adjacent
+	// participants. A relay only ever sees its own keypair and the two neighbor
+	// public keys that Resolve copied out of the published matrix row.
+	keys, err := deriveRelayLinkKeys(r, *session, *usageEpoch)
+	if err != nil {
+		log.Fatal(err)
+	}
+	rs := &relaySession{
+		position: r.Position,
+		keys:     keys,
+		receiver: receiver,
+		exitPriv: append([]byte(nil), r.ExitPriv...),
+	}
 
 	addr, err := net.ResolveUDPAddr("udp", r.Listen)
 	if err != nil {
@@ -143,6 +158,12 @@ func relay(args []string) {
 	defer conn.Close()
 	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q receipt_recv_link=%s\n",
 		r.Position, r.Listen, r.Next, r.Prev, receiver.LinkID())
+	sendDesc := keys.outRev.LinkID() + "/" + keys.outRev.Direction.String()
+	if !r.IsExit() {
+		sendDesc = keys.outFwd.LinkID() + "/" + keys.outFwd.Direction.String()
+	}
+	fmt.Printf("relay pos=%d frame MAC: recv=%s/%s send=%s\n",
+		r.Position, keys.inFwd.LinkID(), keys.inFwd.Direction, sendDesc)
 	if sender != nil {
 		fmt.Printf("relay pos=%d receipt_send_link=%s receipt_out=%q\n", r.Position, sender.LinkID(), *receiptOut)
 	} else {
@@ -215,7 +236,7 @@ func relay(args []string) {
 						Session:  *session,
 						LinkID:   sender.LinkID(),
 						AfterSeq: sender.QueryAfter(),
-					}, 1200)
+					}, 1200, keys.fwdOut, keys.outFwd)
 					if err != nil {
 						log.Printf("relay pos=%d query encode: %v", r.Position, err)
 						continue
@@ -256,7 +277,6 @@ func relay(args []string) {
 		os.Exit(0)
 	}()
 
-	var lastClientPub atomic.Pointer[[]byte]
 	var tunDev *tun.Native
 	if *tunMode && r.IsExit() {
 		tunDev, err = tun.Open(r.TUNName)
@@ -281,15 +301,16 @@ func relay(args []string) {
 				if n == 0 {
 					continue
 				}
-				cp := lastClientPub.Load()
+				// Only an authenticated, decrypted exit frame can set this.
+				cp := rs.LastClientPub()
 				if cp == nil {
 					continue
 				}
-				enc, err := handshake.Seal(*cp, buf[:n])
+				enc, err := handshake.Seal(cp, buf[:n])
 				if err != nil {
 					continue
 				}
-				out, err := frame.Encode(enc, 1200, frame.TypeReply, 0, 0)
+				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, 0, 0, keys.revOut, keys.outRev)
 				if err != nil {
 					continue
 				}
@@ -299,43 +320,27 @@ func relay(args []string) {
 	}
 
 	buf := make([]byte, 4096)
-	var clientAddr *net.UDPAddr
 	for {
 		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
-		inner, typ, tag, seq, err := frame.Decode(buf[:n])
+		af, err := frame.DecodeAuth(buf[:n])
 		if err != nil {
 			continue
 		}
-		switch typ {
+		switch af.Type {
 		case frame.TypeSingle, frame.TypeForward:
-			if r.Position == 0 && typ == frame.TypeSingle {
-				clientAddr = remote
-			}
-			// The receipt metric is the exact received ciphertext length. It
-			// is computed locally from the frame length prefix; there is no
-			// sender-declared metered field to trust.
-			wireBytes := int64(len(inner))
-			if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
-				log.Printf("relay pos=%d drop data seq=%d: inner=%d bytes outside (0,%d]",
-					r.Position, seq, wireBytes, linkmeter.MaxReceiptBytes)
-				continue
-			}
-			if !r.IsExit() {
-				// Forwarding position: sign the receipt for the link this
-				// relay just received on, then hand the opaque cell to the
-				// next link with that link's own sequence number. A duplicate
-				// seq is answered from the receipt cache and never counted or
-				// forwarded twice.
-				fresh := !receiver.Has(seq)
-				rec, err := receiver.Receipt(seq, wireBytes, 1)
+			// The MAC is verified before any relay state changes: clientAddr at
+			// position 0, the receipt cache, lastClientPub and the exit usage
+			// counters all move only after af.Verify succeeds.
+			if r.IsExit() {
+				rec, payload, cp, fresh, err := rs.acceptExitData(af)
 				if err != nil {
-					log.Printf("relay pos=%d receipt: %v", r.Position, err)
+					log.Printf("relay pos=%d drop exit data seq=%d: %v", r.Position, af.Seq, err)
 					continue
 				}
-				if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+				if out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev); err != nil {
 					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
 				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
 					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
@@ -343,104 +348,101 @@ func relay(args []string) {
 				if !fresh {
 					continue
 				}
-				if sender == nil || r.Next == "" {
+				wireBytes := int64(len(af.Inner))
+				// Claim and grant use the same wire-byte metric as all
+				// receipts: one settled byte is one ciphertext byte that
+				// traversed a link.
+				exitBytes.Add(wireBytes)
+				exitPackets.Add(1)
+				if tunDev != nil {
+					pkt := payload
+					if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+						n := int(binary.BigEndian.Uint16(pkt[2:4]))
+						if n >= 20 && n <= len(pkt) {
+							pkt = pkt[:n]
+						}
+					}
+					tunDev.Write(pkt)
 					continue
 				}
-				lseq, err := sender.NextSeq(wireBytes)
+				// No exit TUN: echo the plaintext so the non-TUN client mode
+				// can still exercise the same single-layer path.
+				enc, err := handshake.Seal(cp, payload)
 				if err != nil {
-					log.Printf("relay pos=%d next seq: %v", r.Position, err)
 					continue
 				}
-				out, err := frame.Encode(inner, 1200, frame.TypeForward, tag, lseq)
+				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, af.Tag, af.Seq, keys.revOut, keys.outRev)
 				if err != nil {
-					log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 					continue
 				}
-				send(conn, out, r.Next)
+				send(conn, out, r.Prev)
 				continue
 			}
-			// Exit position. A duplicate is answered from the cache without
-			// opening the payload or counting it a second time.
-			if receiver.Has(seq) {
-				rec, err := receiver.Receipt(seq, wireBytes, 1)
-				if err != nil {
-					log.Printf("relay pos=%d duplicate receipt: %v", r.Position, err)
-					continue
-				}
-				if out, err := marshalReceiptFrame(rec, 1200); err != nil {
-					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
-				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
-					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
-				}
-				continue
-			}
-			if len(inner) < 32+handshake.Overhead {
-				continue
-			}
-			cp := append([]byte(nil), inner[:32]...)
-			payload, err := handshake.Open(r.ExitPriv, inner[32:])
+
+			rec, fresh, err := rs.acceptData(af, remote)
 			if err != nil {
-				log.Printf("open: %v", err)
+				log.Printf("relay pos=%d drop data seq=%d: %v", r.Position, af.Seq, err)
 				continue
 			}
-			// The exit signs after decryption succeeds, using the exact
-			// received ciphertext length (not the plaintext length). Position
-			// 1 allocated the same wire byte count on L2, so any mismatch is
-			// rejected by that sender.
-			rec, err := receiver.Receipt(seq, wireBytes, 1)
-			if err != nil {
-				log.Printf("relay pos=%d receipt: %v", r.Position, err)
-				continue
-			}
-			if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+			// The signed receipt travels back on the reverse key of the link
+			// this relay just received on.
+			if out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev); err != nil {
 				log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
 			} else if _, err := conn.WriteToUDP(out, remote); err != nil {
 				log.Printf("relay pos=%d receipt send: %v", r.Position, err)
 			}
-			// Claim and grant use the same wire-byte metric as all receipts:
-			// one settled byte is one ciphertext byte that traversed a link.
-			exitBytes.Add(wireBytes)
-			exitPackets.Add(1)
-			lastClientPub.Store(&cp)
-			if tunDev != nil {
-				pkt := payload
-				if len(pkt) >= 20 && pkt[0]>>4 == 4 {
-					n := int(binary.BigEndian.Uint16(pkt[2:4]))
-					if n >= 20 && n <= len(pkt) {
-						pkt = pkt[:n]
-					}
-				}
-				tunDev.Write(pkt)
+			if !fresh {
+				// A replayed seq is answered from the immutable receipt cache
+				// and is never counted, re-signed with new seq, or forwarded
+				// twice.
 				continue
 			}
-			// No exit TUN: echo the plaintext so the non-TUN client mode can
-			// still exercise the same single-layer path.
-			enc, err := handshake.Seal(cp, payload)
+			if sender == nil || r.Next == "" {
+				continue
+			}
+			wireBytes := int64(len(af.Inner))
+			lseq, err := sender.NextSeq(wireBytes)
 			if err != nil {
+				log.Printf("relay pos=%d next seq: %v", r.Position, err)
 				continue
 			}
-			out, err := frame.Encode(enc, 1200, frame.TypeReply, tag, seq)
+			// Re-MAC the opaque inner cell with the *next* link's forward key;
+			// the incoming MAC is not reused across hops.
+			out, err := frame.EncodeAuth(af.Inner, 1200, frame.TypeForward, af.Tag, lseq, keys.fwdOut, keys.outFwd)
 			if err != nil {
+				log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 				continue
 			}
-			send(conn, out, r.Prev)
-			continue
+			send(conn, out, r.Next)
 		case frame.TypeReply:
 			if r.IsExit() {
 				continue
 			}
+			// A reply arrives from the downstream neighbor on the reverse
+			// direction of the downstream link. Re-MAC it with the reverse key
+			// of the upstream link before forwarding.
+			if err := rs.verifyFromNext(af); err != nil {
+				continue
+			}
+			out, err := frame.EncodeAuth(af.Inner, 1200, af.Type, af.Tag, af.Seq, keys.revOut, keys.outRev)
+			if err != nil {
+				continue
+			}
 			if r.Position == 0 {
-				if clientAddr != nil {
-					conn.WriteToUDP(buf[:n], clientAddr)
+				if addr := rs.ClientAddr(); addr != nil {
+					conn.WriteToUDP(out, addr)
 				}
 			} else if r.Prev != "" {
-				send(conn, buf[:n], r.Prev)
+				send(conn, out, r.Prev)
 			}
 		case frame.TypeReceipt:
 			if sender == nil {
 				continue
 			}
-			rec, err := linkmeter.UnmarshalReceipt(inner)
+			if err := rs.verifyFromNext(af); err != nil {
+				continue
+			}
+			rec, err := linkmeter.UnmarshalReceipt(af.Inner)
 			if err != nil {
 				log.Printf("relay pos=%d bad receipt: %v", r.Position, err)
 				continue
@@ -450,7 +452,12 @@ func relay(args []string) {
 				continue
 			}
 		case frame.TypeReceiptQuery:
-			q, err := linkmeter.UnmarshalQuery(inner)
+			// A query travels forward from the upstream sender; the response
+			// is a set of receipts sent back on the reverse key.
+			if err := rs.verifyFromPrev(af); err != nil {
+				continue
+			}
+			q, err := linkmeter.UnmarshalQuery(af.Inner)
 			if err != nil {
 				log.Printf("relay pos=%d bad receipt query: %v", r.Position, err)
 				continue
@@ -461,7 +468,7 @@ func relay(args []string) {
 				continue
 			}
 			for _, rec := range receiver.CachedAfter(q.AfterSeq, 256) {
-				out, err := marshalReceiptFrame(rec, 1200)
+				out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev)
 				if err != nil {
 					log.Printf("relay pos=%d retransmit encode: %v", r.Position, err)
 					continue
@@ -609,6 +616,12 @@ func client(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The client derives the two L0 keys from ECDH with position 0's published
+	// X25519 public key. It never learns any other hop's key or address.
+	ck, err := deriveClientLinkKeys(c, *session, *usageEpoch)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// One fixed frame size on both transports. UDP keeps datagram
 	// boundaries; TLS uses io.ReadFull over the stream.
@@ -648,6 +661,8 @@ func client(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("matrix client receipt_send_link=%s receipt_out=%q\n", sender.LinkID(), *receiptOut)
+	fmt.Printf("matrix client frame MAC: send=%s/%s recv=%s/%s\n",
+		ck.fwdCtx.LinkID(), ck.fwdCtx.Direction, ck.revCtx.LinkID(), ck.revCtx.Direction)
 
 	// TLS allows one reader and one writer at a time. Queries and data frames
 	// are both writes, so serialize them here rather than interleaving bytes
@@ -739,13 +754,18 @@ func client(args []string) {
 			if err != nil {
 				return
 			}
-			inner, typ, _, _, err := frame.Decode(frameBytes)
+			af, err := frame.DecodeAuth(frameBytes)
 			if err != nil {
 				continue
 			}
-			switch typ {
+			switch af.Type {
 			case frame.TypeReceipt:
-				rec, err := linkmeter.UnmarshalReceipt(inner)
+				// A receipt is authenticated on L0 reverse before it is parsed
+				// or allowed near the sender's ledger.
+				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
+					continue
+				}
+				rec, err := linkmeter.UnmarshalReceipt(af.Inner)
 				if err != nil {
 					log.Printf("matrix client bad receipt: %v", err)
 					continue
@@ -755,7 +775,11 @@ func client(args []string) {
 					continue
 				}
 			case frame.TypeReply:
-				plain, err := handshake.Open(c.ClientPriv, inner)
+				// Replies are authenticated on L0 reverse before decryption.
+				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
+					continue
+				}
+				plain, err := handshake.Open(c.ClientPriv, af.Inner)
 				if err != nil {
 					continue
 				}
@@ -782,7 +806,7 @@ func client(args []string) {
 			Session:  *session,
 			LinkID:   sender.LinkID(),
 			AfterSeq: sender.QueryAfter(),
-		}, frameSize)
+		}, frameSize, ck.fwd, ck.fwdCtx)
 		if err != nil {
 			log.Printf("matrix client query encode: %v", err)
 			return
@@ -867,7 +891,7 @@ func client(args []string) {
 				log.Printf("matrix client next seq: %v", err)
 				continue
 			}
-			out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
+			out, err := frame.EncodeAuth(inner, frameSize, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
 			if err != nil {
 				continue
 			}
@@ -898,7 +922,7 @@ func client(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
+		out, err := frame.EncodeAuth(inner, frameSize, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
 		if err != nil {
 			log.Fatal(err)
 		}

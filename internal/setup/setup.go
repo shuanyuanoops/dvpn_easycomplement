@@ -468,6 +468,7 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 			Entry:           entry,
 			ExitPub:         append([]byte(nil), row.ExitPub...),
 			ClientPriv:      append([]byte(nil), p.priv.Bytes()...),
+			EntryPub:        append([]byte(nil), row.EntryPub...),
 			ReceiptPub:      p.ReceiptPub(),
 			EntryReceiptPub: entryReceipt,
 			TUNIP:           p.TUNIP,
@@ -480,8 +481,13 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 		return nil, errors.New("setup: relay not in row")
 	}
 	rf := matrix.RelayFile{
-		Position:   pos,
-		Listen:     p.IP,
+		Position: pos,
+		Listen:   p.IP,
+		// LinkPriv/LinkPub are this relay's temporary X25519 keypair. They are
+		// used to derive per-link MAC keys with the adjacent participants; the
+		// relay still cannot open the client payload unless it is the exit.
+		LinkPriv:   append([]byte(nil), p.priv.Bytes()...),
+		LinkPub:    append([]byte(nil), p.pub...),
 		ReceiptPub: p.ReceiptPub(),
 		// Every relay receives the data link of its own position and signs
 		// receipts with this key. The seed is a local runtime secret.
@@ -510,12 +516,14 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 		return nil, err
 	}
 	rf.PrevReceiptPub = prevReceipt
+	rf.PrevPub = append([]byte(nil), prevPub...)
 	if nextPub != nil {
 		nextReceipt, err := m.receiptPubFor(nextPub)
 		if err != nil {
 			return nil, err
 		}
 		rf.NextReceiptPub = nextReceipt
+		rf.NextPub = append([]byte(nil), nextPub...)
 	}
 	return rf, nil
 }

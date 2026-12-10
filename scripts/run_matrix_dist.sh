@@ -30,6 +30,9 @@ go build -o bin/chainclient ./cmd/chainclient
 go build -o bin/asnode ./cmd/asnode
 go build -o bin/verifier ./cmd/verifier
 go build -o bin/auditor ./cmd/auditor
+go build -o bin/dkgd ./cmd/dkgd
+go build -o bin/dkgctl ./cmd/dkgctl
+go build -o bin/dkgexport ./cmd/dkgexport
 echo '== local simulated chain + auditor key =='
 bin/chainclient -cmd keygen -out "$TMP/auditor.key" >/dev/null
 bin/chaind -listen 127.0.0.1:18080 -state "$TMP/chain-state.json" \
@@ -58,8 +61,18 @@ sleep .3
 bin/dhtnode -addr 127.0.0.1:19302 -join 127.0.0.1:19301 > "$TMP/dht-2.log" 2>&1 & PIDS+=($!)
 bin/dhtnode -addr 127.0.0.1:19303 -join 127.0.0.1:19301 > "$TMP/dht-3.log" 2>&1 & PIDS+=($!)
 sleep .5
-echo '== Scheme C DKG (3 AS, threshold 2; split shares) =='
-bin/matrixlab dkg -out "$TMP/dkg.json" -shares-dir "$TMP/as-shares"
+echo '== Scheme C network DKG (3 independent dkgd, threshold 2) =='
+for i in 0 1 2; do
+  bin/dkgd -index "$i" -listen "127.0.0.1:1735$i" -data "$TMP/dkgd/as$i" > "$TMP/dkgd-$i.log" 2>&1 & PIDS+=($!)
+done
+sleep .6
+bin/dkgctl manifest -nodes "0=http://127.0.0.1:17350,1=http://127.0.0.1:17351,2=http://127.0.0.1:17352" \
+  -threshold 2 -out "$TMP/dkg-manifest.json" >/dev/null
+DKG_OUT=$(bin/dkgctl run -manifest "$TMP/dkg-manifest.json" -out "$TMP/dkg-report.json" 2>&1) || { echo "$DKG_OUT"; exit 1; }
+echo "$DKG_OUT" | tail -4
+DKG_SESSION=$(sed -n 's/.*session=\([0-9a-f]*\).*/\1/p' <<<"$DKG_OUT" | head -1)
+[[ -n "$DKG_SESSION" ]] || { echo 'network DKG session missing'; exit 1; }
+bin/dkgexport -data "$TMP/dkgd" -session "$DKG_SESSION" -out "$TMP" >/dev/null
 for i in 0 1 2; do
   bin/asnode -share "$TMP/as-shares/as$i-share.json" -dkg "$TMP/dkg.json" -listen "127.0.0.1:1738$i" > "$TMP/as$i.log" 2>&1 & PIDS+=($!)
 done

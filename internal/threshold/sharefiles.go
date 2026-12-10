@@ -515,3 +515,51 @@ func unmarshalPoints(suite *edwards25519.SuiteEd25519, raw [][]byte) ([]kyber.Po
 	}
 	return out, nil
 }
+
+// Save writes the canonical public DKG projection. It never writes shares.
+func (p *PublicDKG) Save(path string) error {
+	if p == nil {
+		return errors.New("threshold: nil public DKG")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+// SaveASShare writes exactly one AS share in the split-share format consumed
+// by cmd/asnode and cmd/verifier. It contains no other AS's share.
+func SaveASShare(path string, a *ASShare) error {
+	if a == nil || a.Share == nil || a.Share.Share == nil || a.Share.Share.V == nil {
+		return errors.New("threshold: nil AS share")
+	}
+	pubRaw, err := a.PublicKey.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	rec := shareFileJSON{
+		Format: ASShareFormat, Index: a.Index, Threshold: a.Threshold,
+		NumNodes: a.NumNodes, DKGHash: a.DKGHash, PublicKey: pubRaw,
+	}
+	for _, c := range a.Commits {
+		raw, err := c.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		rec.Commits = append(rec.Commits, raw)
+	}
+	v, err := a.Share.Share.V.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	rec.Share = v
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o600)
+}

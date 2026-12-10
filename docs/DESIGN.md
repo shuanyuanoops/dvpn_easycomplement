@@ -63,22 +63,21 @@ client TUN
 
 ### 3.2 DKG
 
-`matrixlab dkg`：
+现在是 3 个独立进程的网络 DKG：
 
-- 3 个 AS，Pedersen DKG，threshold=2；
-- 每个 AS 得到 `DistKeyShare`；
-- `Commits[0]` 是门限公钥 Y；
-- 任意 2 份 share 可解密，1 份不行。
+- `cmd/dkgd`：每个 AS 一个进程，长期 Ed25519 身份，只持有自己的 share；
+- `cmd/dkgctl`：协调者只转发签名 envelope，不组装 share；
+- 每轮 deal/response/justification 都签名并绑定 session/config/sender/recipient；
+- 完成后每个 AS 写自己的 share（0600），public transcript 写 commits/QUAL；
+- `cmd/dkgexport` 把网络 DKG 的 public transcript/share 转成 `dkg.json` + `as-shares/*`；
+- `publish` 只拿 public DKG，通过两个 `asnode` 的 `/partial` 取带 DLEQ 的 partial；
+- `cmd/verifier` 独立验证 2-of-3、DLEQ、Neff proof、partial combine、矩阵。
 
-`matrixlab dkg` 现在输出：
+限制：
 
-- `dkg.json`：public DKG（threshold/commits/public key/nodes，不含私钥）；
-- `as-shares/as0-share.json` 等：每份只含一个 AS 的 share；
-- setup 命令本身仍在进程内跑 DKG（短暂看到全部 share），这是剩余限制；
-- **publish 不再读取任何 share 文件**；它只拿 public DKG，通过两个 `asnode` 的
-  HTTP `/partial` 取带 DLEQ 的 partial decryption。
-- 独立 `cmd/verifier` 验证 DKG shape、2-of-3、Neff proof、DLEQ、partial combine、
-  矩阵；不是 publish 自证。
+- 1 个 AS 离线时，kyber justification 会让缺失索引的 share 在传输中可被被动
+  协调者拼出；在线 AS 的私有 share 不离开进程，但这是 DKG 的信任细节；
+- dkgd/asnode 仍是本地 HTTP，无 mTLS/认证/限流。
 
 ### 3.3 提交加密
 
@@ -216,7 +215,27 @@ client_pub | pos0_pub | pos1_pub | pos2_pub
 4. gateway 套 TLS；
 5. client 解 TLS + exit 回复密文，写回 client TUN。
 
-### 4.3 TLS/ECH/pin
+### 4.3 逐跳 MAC
+
+每条 relay 链路加 HMAC-SHA256 认证，不是 onion：
+
+```text
+X25519(本地, 邻居) -> HKDF(session, epoch, position, direction) -> MAC key
+```
+
+- 6 个方向 key：L0/L1/L2 的 forward/reverse；
+- 数据帧/控制帧都带 MAC；
+- 每跳先验 MAC，再 peel/forward/签 receipt；
+- MAC 失败不更新 clientAddr/receipt cache/lastClientPub；
+- 帧布局：旧 23 B 头 + 32 B MAC + inner，1200 B 仍兼容。
+
+限制：
+
+- MAC 是相邻 hop 的对称认证，不是第三方签名；恶意相邻 hop 能伪造该链路；
+- 不隐藏 type/tag/seq/长度；
+- 反向 reply 的 seq=0，没有反向 anti-replay window（数据帧有）。
+
+### 4.4 TLS/ECH/pin
 
 - `cmd/matrixgate` TLS 1.3 listener；
 - ECH 用 `internal/ech`；
@@ -224,13 +243,28 @@ client_pub | pos0_pub | pos1_pub | pos2_pub
 - pin 不对就断开；
 - CA 视为完全安全，不做撤销/轮换。
 
+### 4.5 双向数据与连接生命周期（设计，未实现）
+
+回程不是“重发之前的数据”。HTTP 场景：
+
+- 去程：client 的请求；
+- 回程：网站新生成的响应，网站是这一方向的数据源；
+- 只上传时回程只有 TCP ACK；下载时回程是主要数据。
+
+所以去程/回程是两个方向，不是同一批数据的重放。当前只计去程；双向需要每方向
+独立 link_id/seq/receipt，回程由 client/pos0/pos1 签收，可分别定价。
+
+连接不是一包一连接。应设 session_start、max_duration、max_bytes、
+soft_threshold=50%；到 50% 通知 AS/client/exit，选合适时间重建；旧连接 drain
+in-flight，新连接用新 session/keys，避免双计费。DKG 不需要每次连接重建；DKG 按
+epoch/AS 集变化，session key 可按连接派生。
+
 ## 5. usage 计量
 
 ### 5.1 client
 
-- 从 TUN 读出 IP 包；
 - 只统计成功交给 transport 的帧；
-- 计的是 IP 包长度，不是 TLS/1200 B 帧开销；
+- 计的是接收方实际收到的 `len(inner)` wire bytes，不是 TUN IP 包长度；
 - 只统计去程；
 - 每 100ms 写 Ed25519 签名 grant：
   ```text
@@ -239,7 +273,7 @@ client_pub | pos0_pub | pos1_pub | pos2_pub
 
 ### 5.2 exit
 
-- 解出 payload 后统计长度/包数；
+- 用实际收到的 `len(inner)` 统计 wire bytes/包数；
 - 只统计去程；
 - 每 100ms 写 Ed25519 签名 claim；
 - SIGTERM 写最终 claim。
@@ -253,13 +287,13 @@ amount = paid * price
 
 - exit 多报被 grant 封顶；
 - 不是逐包证明；
-- 当前只有 exit claim，pos0/pos1 没有 claim；
+- 逐链路 receipt 已作为证据，但结算仍只给 exit；pos0/pos1 没有独立付款；
 - 丢包/重复包无法精确判定。
 
 
 ### 5.4 计量缺口与重构方向
 
-当前只是：
+在最小闭环之前，只有：
 
 ```text
 client grant（累计字节/包）
@@ -289,7 +323,7 @@ paid = min(grant, claim)
 - 逐链路 ID/摘要不能用全局 cell hash，否则跨跳可关联；
 - 2-of-3 门限解密 ≠ 2-of-3 匿名性；
 - publish 不再持有 share；2-of-3 partial 由独立 AS HTTP 提供，DLEQ 由 verifier 检查。
-- 但 DKG 生成命令仍在进程内短暂持有全部 share；生产需要网络 DKG。
+- 网络 DKG 已是 3 个 dkgd 进程；但 1 个 AS 离线时 justification 会让缺失 share 在传输中可被拼出。
 - 2 个 AS 合谋仍可解密，这是 2-of-3 的信任假设。
 
 优先级：逐链路 seq + ACK > 每跳独立计数 > Merkle/随机挑战 > 争议规则 > TEE/ZK。
@@ -323,7 +357,7 @@ paid = min(grant, claim)
 - 只计量去程，回程不计量；
 - 计费口径是 wire bytes（内部密文 cell），不是 IP payload；
 - 没有用 receipt 做链上逐跳付款；链上只结算 exit 的 grant/claim；
-- frame header 没有逐跳 MAC；伪造帧导致 receipt/claim 缺失和审计失败，但不能归因到具体 hop；
+- 逐跳 MAC 已加；但 MAC 是相邻 hop 对称认证，恶意相邻 hop 仍能伪造该链路，且不能归因到第三方；
 - receipt 公钥作为公开 metadata 发布，会把 X25519 临时公钥和 receipt 公钥关联；
 - sender 只能证明“我收到下游签名确认”，不能证明 exit 真的交付给 dest；
 - 没有可信第三方观察者时，仍无法在所有情况下区分网络丢包和接收方故意不确认。
@@ -424,7 +458,7 @@ go test ./...
 
 ## 9. 明确没做
 
-- DKG 生成仍是进程内模拟（setup 短暂持有全部 share）；
+- 网络 DKG 已是 3 个 dkgd 进程；1 个 AS 离线时 justification 的信任细节仍需处理；
 - publish 不再持有 share；但 AS `/partial` 无认证/TLS/限流；
 - 2-of-3 的 DLEQ 已校验；2 个 AS 合谋仍可解密；
 - 选路元数据未认证，relay 运行时拒绝/reroute 未接；
