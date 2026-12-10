@@ -9,12 +9,14 @@ import (
 	"strings"
 )
 
-// FileExpect pins one receipt ledger to a run session and receiving position.
-// SenderPub/ReceiverPub are optional anchors; when they are nil the first
-// receipt supplies them. cmd/metercheck walks the three ledgers in order and
-// uses the receiver of link N as the required sender of link N+1.
+// FileExpect pins one receipt ledger to a run session, settlement epoch and
+// receiving position. SenderPub/ReceiverPub are optional anchors; when they
+// are nil the first receipt supplies them. cmd/metercheck walks the three
+// ledgers in order and uses the receiver of link N as the required sender of
+// link N+1.
 type FileExpect struct {
 	Session     string
+	Epoch       int64
 	Position    int
 	SenderPub   []byte
 	ReceiverPub []byte
@@ -38,10 +40,11 @@ type LinkStats struct {
 // VerifyReceiptFile reads one append-only receipt ledger and checks every
 // receipt in it:
 //   - the signature must verify under the pinned receiver key;
-//   - session, link_id, sender_pub and receiver_pub must match;
+//   - session, epoch, link_id, sender_pub and receiver_pub must match;
 //   - seq must be exactly 1..N with no duplicate and no gap;
 //   - each receipt must cover exactly one packet (this implementation is
-//     per-frame, not batched).
+//     per-frame, not batched);
+//   - each receipt's byte count must be positive and at most MaxReceiptBytes.
 //
 // It returns the first error and stops. An empty or missing ledger is an error.
 func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
@@ -54,6 +57,9 @@ func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
 	}
 	if fe.Session == "" {
 		return stats, fmt.Errorf("linkmeter: %s: empty session", path)
+	}
+	if fe.Epoch <= 0 {
+		return stats, fmt.Errorf("linkmeter: %s: epoch %d must be positive", path, fe.Epoch)
 	}
 	if fe.Position < 0 || fe.Position > 2 {
 		return stats, fmt.Errorf("linkmeter: %s: position %d out of range", path, fe.Position)
@@ -72,6 +78,7 @@ func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
 
 	exp := Expected{
 		Session:     fe.Session,
+		Epoch:       fe.Epoch,
 		LinkID:      stats.LinkID,
 		SenderPub:   stats.SenderPub,
 		ReceiverPub: stats.ReceiverPub,
@@ -105,6 +112,10 @@ func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
 		if rec.Packets != 1 {
 			return stats, fmt.Errorf("linkmeter: %s line %d: packets=%d, want per-frame receipt with 1",
 				path, lineNo, rec.Packets)
+		}
+		if rec.Bytes <= 0 || rec.Bytes > MaxReceiptBytes {
+			return stats, fmt.Errorf("linkmeter: %s line %d: bytes=%d outside (0,%d]",
+				path, lineNo, rec.Bytes, MaxReceiptBytes)
 		}
 		if seen[rec.Seq] {
 			return stats, fmt.Errorf("linkmeter: %s line %d: duplicate seq %d", path, lineNo, rec.Seq)

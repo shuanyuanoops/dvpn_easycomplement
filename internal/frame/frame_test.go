@@ -40,31 +40,51 @@ func TestReplyType(t *testing.T) {
 	}
 }
 
-func TestMeteredRoundTrip(t *testing.T) {
-	inner := []byte("hello")
-	b, err := EncodeMetered(inner, 64, TypeSingle, 0xdeadbeef, 42, 398)
+// The metering metric is the decoded inner length, not any sender-declared
+// header value. A short inner must be reported exactly as its true length, and
+// padding must never be counted.
+func TestDecodeReturnsExactInnerLength(t *testing.T) {
+	inner := make([]byte, 1181)
+	b, err := Encode(inner, 1200, TypeSingle, 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, typ, tag, seq, metered, err := DecodeMetered(b)
+	got, _, _, _, err := Decode(b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if typ != TypeSingle || tag != 0xdeadbeef || seq != 42 || metered != 398 || string(got) != string(inner) {
-		t.Fatalf("typ=%d tag=%x seq=%d metered=%d got=%q", typ, tag, seq, metered, got)
+	if len(got) != len(inner) {
+		t.Fatalf("decoded inner len=%d, want %d", len(got), len(inner))
 	}
-	// The legacy four-value Decode still ignores metered but must see the same
-	// sequence and inner cell.
-	got, typ, tag, seq, err = Decode(b)
-	if err != nil || typ != TypeSingle || tag != 0xdeadbeef || seq != 42 || string(got) != string(inner) {
-		t.Fatalf("legacy Decode: typ=%d tag=%x seq=%d got=%q err=%v", typ, tag, seq, got, err)
+	for _, n := range []int{1, 17, 1000} {
+		b, err := Encode(make([]byte, n), 1200, TypeForward, 1, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, _, _, err := Decode(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != n {
+			t.Fatalf("decoded inner len=%d, want %d", len(got), n)
+		}
 	}
-	// Encode leaves metered at zero.
-	b, err = Encode(inner, 64, TypeSingle, 1, 2)
+}
+
+func TestDecodeRejectsOverlongLength(t *testing.T) {
+	b, err := Encode([]byte("x"), 32, TypeSingle, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, metered, err = DecodeMetered(b); err != nil || metered != 0 {
-		t.Fatalf("Encode metered=%d err=%v", metered, err)
+	// Claim a length far beyond the datagram.
+	b[0], b[1] = 0xff, 0xff
+	if _, _, _, _, err := Decode(b); err == nil {
+		t.Fatal("overlong length prefix accepted")
+	}
+}
+
+func TestDecodeRejectsShortFrame(t *testing.T) {
+	if _, _, _, _, err := Decode(make([]byte, HeaderSize-1)); err == nil {
+		t.Fatal("short frame accepted")
 	}
 }

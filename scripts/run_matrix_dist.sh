@@ -66,9 +66,9 @@ done
 sleep .5
 echo '== participant init (private local; pub submitted under random token) =='
 bin/matrixlab init -label client  -kind client -ip 10.99.0.2       -tun-ip 10.99.0.2/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
-bin/matrixlab init -label relay-a -kind relay  -ip 10.200.0.1:18101 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
-bin/matrixlab init -label relay-b -kind relay  -ip 10.200.0.1:18102 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
-bin/matrixlab init -label relay-c -kind relay  -ip 10.200.0.1:18103 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
+bin/matrixlab init -label relay-a -kind relay  -ip 10.200.0.1:18101 -tun-ip 10.99.0.1/24 -as AS1 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
+bin/matrixlab init -label relay-b -kind relay  -ip 10.200.0.1:18102 -tun-ip 10.99.0.1/24 -as AS2 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
+bin/matrixlab init -label relay-c -kind relay  -ip 10.200.0.1:18103 -tun-ip 10.99.0.1/24 -as AS3 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 echo '== Scheme C publish: shuffle + verify + 2-of-3 decrypt =='
 bin/matrixlab publish -dkg "$TMP/dkg.json" -dir "$TMP" -dht 127.0.0.1:19301 \
   -as0 http://127.0.0.1:17380 -as1 http://127.0.0.1:17381 \
@@ -170,6 +170,7 @@ for lbl in relay-a relay-b relay-c; do
   else
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
+      -usage-epoch "$USAGE_EPOCH" \
       > "$TMP/$lbl.log" 2>&1 &
   fi
   RELAY_PID[$lbl]=$!
@@ -283,7 +284,8 @@ echo '== per-link receipts: L0 client->pos0, L1 pos0->pos1, L2 pos1->pos2 =='
 grep -E 'receipts link=' "$TMP/client.log" | tail -1
 grep -E 'receipts link=' "$TMP/$POS0_LABEL.log" | tail -1
 grep -E 'receipts link=' "$TMP/$POS1_LABEL.log" | tail -1
-bin/metercheck -session "$USAGE_SESSION" \
+bin/metercheck -session "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" \
   -l1 "$TMP/receipts-$POS0_LABEL.jsonl" \
   -l2 "$TMP/receipts-$POS1_LABEL.jsonl" | tee "$TMP/metercheck.out"
@@ -307,12 +309,21 @@ import json, sys
 tmp = sys.argv[1]
 g = json.load(open(tmp + "/grant.json"))
 c = json.load(open(tmp + "/claim.json"))
+import base64
 print("grant: session=%s client=%s node=%s epoch=%d bytes=%d packets=%d" % (
     g["session"], g["client"], g["node"], g["epoch"], g["bytes"], g["packets"]))
 print("claim: session=%s node=%s epoch=%d bytes=%d packets=%d" % (
     c["session"], c["node"], c["epoch"], c["bytes"], c["packets"]))
 assert g["session"] == c["session"] and g["epoch"] == c["epoch"], (g, c)
 assert g["node"] == c["node"], (g["node"], c["node"])
+# The settlement metric is wire ciphertext bytes on every link, so the client
+# grant and the exit claim must agree exactly. A prefix on either side is a
+# truncated run, not a discount.
+assert g["bytes"] == c["bytes"] and g["packets"] == c["packets"], (g, c)
+assert g["bytes"] > 0 and g["packets"] > 0, (g, c)
+assert len(base64.b64decode(g["receipt_pub"])) == 32, g
+assert len(base64.b64decode(c["receipt_pub"])) == 32, c
+assert g["receipt_pub"] != c["receipt_pub"], (g["receipt_pub"], c["receipt_pub"])
 PY
 SETTLE_OUT="$(go run ./cmd/settle -grant "$TMP/grant.json" -claim "$TMP/claim.json" 2>&1)" || { echo "settle failed: $SETTLE_OUT"; exit 1; }
 echo "$SETTLE_OUT"
@@ -327,6 +338,7 @@ bin/chainclient -url http://127.0.0.1:18080 -cmd keygen -out "$TMP/exit-chain.ke
 bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.key" \
   -node "$NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
 bin/auditor -session "$USAGE_SESSION" \
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
   -key "$TMP/auditor.key" -out "$TMP/audit.json"
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
@@ -344,4 +356,4 @@ PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
 echo "OK: chaind registered exit and recorded settlement"
-echo "OK: per-link metering: metercheck confirmed >0 bytes and packets on L0, L1 and L2"
+echo "OK: per-link metering: metercheck confirmed the same >0 wire bytes and packets on L0, L1 and L2, anchored to grant/claim and auditor report"

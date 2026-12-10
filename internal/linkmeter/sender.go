@@ -177,8 +177,9 @@ func (c *Confirmer) Close() error {
 }
 
 // Sender is the upstream end of one link. It assigns the link's own sequence
-// numbers, remembers the metered byte count for each seq, and accepts only a
-// receipt signed by the pinned downstream receiver with exactly those contents.
+// numbers, remembers the exact received-ciphertext byte count it expects for
+// each seq, and accepts only a receipt signed by the pinned downstream
+// receiver with exactly those contents.
 type Sender struct {
 	exp  Expected
 	conf *Confirmer
@@ -206,7 +207,9 @@ func NewSender(exp Expected, outPath string) (*Sender, error) {
 func (s *Sender) LinkID() string { return s.exp.LinkID }
 
 // NextSeq allocates the next independent sequence number on this link and
-// records the payload byte count that the matching receipt must name.
+// records the received-ciphertext byte count that the matching receipt must
+// name. Callers must pass len(inner) as received on the wire, never a
+// sender-declared metering field.
 func (s *Sender) NextSeq(bytes int64) (uint64, error) {
 	if bytes < 0 {
 		return 0, fmt.Errorf("linkmeter: negative frame bytes %d", bytes)

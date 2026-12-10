@@ -12,9 +12,11 @@ import (
 
 // Open loads a store from path. A missing state file starts an empty ledger; a
 // malformed or inconsistent file is an error rather than silently losing data.
-// An empty path means memory-only operation (no persistence). Open uses the
-// historic client-signature-only settlement policy; use OpenWithOptions with
-// Options.AuditorPub to require a signed auditor report.
+// An empty path means memory-only operation (no persistence).
+//
+// Open configures no auditor trust anchor, so the store can register nodes but
+// every settlement fails closed with ErrAuditRequired. Use OpenWithOptions with
+// Options.AuditorPub to enable audited settlements.
 func Open(path string) (*Store, error) {
 	return OpenWithOptions(path, Options{})
 }
@@ -74,6 +76,9 @@ func normalize(st *State) error {
 		if n.Stake < 0 {
 			return fmt.Errorf("node %q has negative stake %d", id, n.Stake)
 		}
+		if n.Price < 0 {
+			return fmt.Errorf("node %q has negative price %d", id, n.Price)
+		}
 		if n.Earned < 0 {
 			return fmt.Errorf("node %q has negative earned %d", id, n.Earned)
 		}
@@ -84,30 +89,51 @@ func normalize(st *State) error {
 		st.Treasury += n.Stake
 	}
 
-	type nodeEpoch struct {
-		node  string
-		epoch int64
+	type settlementKey struct {
+		session string
+		node    string
+		epoch   int64
 	}
-	seen := make(map[nodeEpoch]struct{}, len(st.Settlements))
+	seen := make(map[settlementKey]struct{}, len(st.Settlements))
+	seenAudit := make(map[string]struct{}, len(st.Settlements))
 	for i := range st.Settlements {
 		settlement := st.Settlements[i]
-		if settlement.Epoch < 0 || settlement.Bytes < 0 ||
+		if settlement.Epoch <= 0 || settlement.Bytes < 0 ||
 			settlement.Packets < 0 || settlement.Amount < 0 {
-			return fmt.Errorf("settlement %d has a negative field", i)
+			return fmt.Errorf("settlement %d has an invalid epoch or negative field", i)
 		}
 		if settlement.AuditHash != "" && !linkmeter.IsAuditHash(settlement.AuditHash) {
 			return fmt.Errorf("settlement %d has a malformed audit hash", i)
+		}
+		if settlement.GrantHash != "" && !linkmeter.IsAuditHash(settlement.GrantHash) {
+			return fmt.Errorf("settlement %d has a malformed grant hash", i)
+		}
+		if settlement.ClaimHash != "" && !linkmeter.IsAuditHash(settlement.ClaimHash) {
+			return fmt.Errorf("settlement %d has a malformed claim hash", i)
 		}
 		node, ok := st.Nodes[settlement.Node]
 		if !ok {
 			return fmt.Errorf("settlement %d references unknown node %q", i, settlement.Node)
 		}
-		key := nodeEpoch{node: settlement.Node, epoch: settlement.Epoch}
+		if settlement.Bytes != 0 && node.Price > maxInt64/settlement.Bytes {
+			return fmt.Errorf("settlement %d amount multiplication overflows", i)
+		}
+		if settlement.Amount != settlement.Bytes*node.Price {
+			return fmt.Errorf("settlement %d amount %d != bytes %d * node price %d",
+				i, settlement.Amount, settlement.Bytes, node.Price)
+		}
+		key := settlementKey{session: settlement.Session, node: settlement.Node, epoch: settlement.Epoch}
 		if _, duplicate := seen[key]; duplicate {
-			return fmt.Errorf("duplicate settlement for node %q epoch %d",
-				settlement.Node, settlement.Epoch)
+			return fmt.Errorf("duplicate settlement for session %q node %q epoch %d",
+				settlement.Session, settlement.Node, settlement.Epoch)
 		}
 		seen[key] = struct{}{}
+		if settlement.AuditHash != "" {
+			if _, duplicate := seenAudit[settlement.AuditHash]; duplicate {
+				return fmt.Errorf("settlement %d reuses audit hash %s", i, settlement.AuditHash)
+			}
+			seenAudit[settlement.AuditHash] = struct{}{}
+		}
 		node.Earned += settlement.Amount
 		st.Nodes[settlement.Node] = node
 		st.Paid += settlement.Amount

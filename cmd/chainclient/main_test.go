@@ -11,10 +11,24 @@ import (
 	"time"
 
 	"dvpn-sim/internal/linkmeter"
+	"dvpn-sim/internal/usage"
 )
 
-func clientAuditReport(t *testing.T, session string, auditor ed25519.PrivateKey, bytes, packets int64) (linkmeter.AuditReport, string) {
+type clientFixture struct {
+	grant     usage.Grant
+	claim     usage.Claim
+	report    linkmeter.AuditReport
+	hash      string
+	auditorPK ed25519.PublicKey
+	auditorSK ed25519.PrivateKey
+}
+
+func newClientFixture(t *testing.T, bytes, packets int64) *clientFixture {
 	t.Helper()
+	auditorPub, auditorPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var keys [4]linkmeter.Key
 	for i := range keys {
 		key, err := linkmeter.GenerateKey()
@@ -23,11 +37,40 @@ func clientAuditReport(t *testing.T, session string, auditor ed25519.PrivateKey,
 		}
 		keys[i] = key
 	}
+	clientPub, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := usage.Grant{
+		Session: "matrix", Client: "client-1", Node: "node-1", Epoch: 1,
+		Bytes: bytes, Packets: packets,
+		ReceiptPub: keys[0].Pub, Pub: clientPub,
+	}
+	usage.SignGrant(&g, clientPriv)
+	c := usage.Claim{
+		Session: "matrix", Node: "node-1", Epoch: 1,
+		Bytes: bytes, Packets: packets,
+		ReceiptPub: keys[3].Pub, Pub: nodePub,
+	}
+	usage.SignClaim(&c, nodePriv)
+	grantHash, err := usage.GrantHash(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimHash, err := usage.ClaimHash(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	links := make([]linkmeter.AuditLink, 3)
 	for i := 0; i < 3; i++ {
 		links[i] = linkmeter.AuditLink{
 			Position:    i,
-			LinkID:      linkmeter.LinkID(session, i),
+			LinkID:      linkmeter.LinkID("matrix", i),
 			Status:      linkmeter.AuditPass,
 			Count:       int(packets),
 			FirstSeq:    1,
@@ -39,16 +82,21 @@ func clientAuditReport(t *testing.T, session string, auditor ed25519.PrivateKey,
 		}
 	}
 	report := linkmeter.AuditReport{
-		Version:   linkmeter.AuditVersion,
-		Session:   session,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Status:    linkmeter.AuditPass,
-		Links:     links,
-		Totals: linkmeter.AuditTotals{
-			Bytes: bytes, Packets: packets, Count: packets, Match: true,
-		},
+		Version:     linkmeter.AuditVersion,
+		Session:     "matrix",
+		Client:      "client-1",
+		Node:        "node-1",
+		Epoch:       1,
+		GrantHash:   grantHash,
+		ClaimHash:   claimHash,
+		Timestamp:   time.Now().UTC().Format(time.RFC3339),
+		Status:      linkmeter.AuditPass,
+		Links:       links,
+		Totals:      linkmeter.AuditTotals{Bytes: bytes, Packets: packets, Count: packets, Match: true},
+		PaidBytes:   bytes,
+		PaidPackets: packets,
 	}
-	if err := report.Sign(auditor); err != nil {
+	if err := report.Sign(auditorPriv); err != nil {
 		t.Fatalf("sign audit report: %v", err)
 	}
 	hash, err := report.Hash()
@@ -58,66 +106,129 @@ func clientAuditReport(t *testing.T, session string, auditor ed25519.PrivateKey,
 	if err := report.CheckConsistency(); err != nil {
 		t.Fatalf("test report inconsistent: %v", err)
 	}
-	return report, hash
-}
-
-func newClientAuditor(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	return &clientFixture{
+		grant: g, claim: c, report: report, hash: hash,
+		auditorPK: auditorPub, auditorSK: auditorPriv,
 	}
-	return pub, priv
 }
 
 func TestVerifyAuditForSettlementAcceptsGoodReport(t *testing.T) {
-	auditorPub, auditorPriv := newClientAuditor(t)
-	report, wantHash := clientAuditReport(t, "matrix", auditorPriv, 2048, 16)
+	f := newClientFixture(t, 2048, 16)
+	hash, err := verifyAuditForSettlement(f.report, f.grant, f.claim, f.auditorPK)
+	if err != nil {
+		t.Fatalf("verify good report: %v", err)
+	}
+	if hash != f.hash || !linkmeter.IsAuditHash(hash) {
+		t.Fatalf("hash=%q, want %q", hash, f.hash)
+	}
+}
 
-	for _, pin := range []ed25519.PublicKey{auditorPub, nil} {
-		hash, err := verifyAuditForSettlement(report, "matrix", 2048, 16, pin)
-		if err != nil {
-			t.Fatalf("pin=%x: %v", pin, err)
-		}
-		if hash != wantHash || !linkmeter.IsAuditHash(hash) {
-			t.Fatalf("hash=%q, want %q", hash, wantHash)
-		}
+// The client must never fall back to the report's embedded auditor key.
+func TestVerifyAuditForSettlementRequiresPin(t *testing.T) {
+	f := newClientFixture(t, 2048, 16)
+	if _, err := verifyAuditForSettlement(f.report, f.grant, f.claim, nil); err == nil {
+		t.Fatal("nil auditor pin accepted")
+	}
+	if _, _, err := loadSettlementAudit("audit.json", "", f.grant, f.claim); err == nil {
+		t.Fatal("loadSettlementAudit accepted an empty pin path")
 	}
 }
 
 func TestVerifyAuditForSettlementRejectsBadReports(t *testing.T) {
-	auditorPub, auditorPriv := newClientAuditor(t)
-	good, _ := clientAuditReport(t, "matrix", auditorPriv, 2048, 16)
-	_, otherPriv := newClientAuditor(t)
+	f := newClientFixture(t, 2048, 16)
+	good := f.report
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("bad signature", func(t *testing.T) {
 		bad := good
 		bad.AuditorSig = append([]byte(nil), good.AuditorSig...)
 		bad.AuditorSig[0] ^= 0xff
-		if _, err := verifyAuditForSettlement(bad, "matrix", 2048, 16, auditorPub); err == nil {
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
 			t.Fatal("tampered signature accepted")
 		}
 	})
 	t.Run("wrong pin", func(t *testing.T) {
-		if _, err := verifyAuditForSettlement(good, "matrix", 2048, 16, otherPriv.Public().(ed25519.PublicKey)); err == nil {
+		if _, err := verifyAuditForSettlement(good, f.grant, f.claim, otherPriv.Public().(ed25519.PublicKey)); err == nil {
 			t.Fatal("report accepted under the wrong auditor pin")
 		}
 	})
 	t.Run("session mismatch", func(t *testing.T) {
-		other, _ := clientAuditReport(t, "another-session", auditorPriv, 2048, 16)
-		if _, err := verifyAuditForSettlement(other, "matrix", 2048, 16, auditorPub); err == nil {
+		other := f.grant
+		other.Session = "another-session"
+		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
 			t.Fatal("report from another session accepted")
+		}
+	})
+	t.Run("client mismatch", func(t *testing.T) {
+		other := f.grant
+		other.Client = "other-client"
+		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report for another client accepted")
+		}
+	})
+	t.Run("node mismatch", func(t *testing.T) {
+		other := f.grant
+		other.Node = "other-node"
+		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report for another node accepted")
+		}
+	})
+	t.Run("epoch mismatch", func(t *testing.T) {
+		other := f.grant
+		other.Epoch = 2
+		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report for another epoch accepted")
+		}
+	})
+	t.Run("grant hash mismatch", func(t *testing.T) {
+		other := f.grant
+		other.Bytes++
+		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report with the wrong grant hash accepted")
 		}
 	})
 	t.Run("link mismatch", func(t *testing.T) {
 		bad := good
 		bad.Links = append([]linkmeter.AuditLink(nil), good.Links...)
 		bad.Links[1].LinkID = linkmeter.LinkID("matrix", 2)
-		if err := bad.Sign(auditorPriv); err != nil {
+		if err := bad.Sign(f.auditorSK); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := verifyAuditForSettlement(bad, "matrix", 2048, 16, auditorPub); err == nil {
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
 			t.Fatal("report with a swapped link id accepted")
+		}
+	})
+	t.Run("disconnected grant anchor", func(t *testing.T) {
+		fresh, err := linkmeter.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := good
+		bad.Links = append([]linkmeter.AuditLink(nil), good.Links...)
+		bad.Links[0].SenderPub = fresh.Pub
+		if err := bad.Sign(f.auditorSK); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report whose L0 sender is not grant.receipt_pub accepted")
+		}
+	})
+	t.Run("disconnected claim anchor", func(t *testing.T) {
+		fresh, err := linkmeter.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := good
+		bad.Links = append([]linkmeter.AuditLink(nil), good.Links...)
+		bad.Links[2].ReceiverPub = fresh.Pub
+		if err := bad.Sign(f.auditorSK); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
+			t.Fatal("report whose L2 receiver is not claim.receipt_pub accepted")
 		}
 	})
 	t.Run("broken sender continuity", func(t *testing.T) {
@@ -128,40 +239,49 @@ func TestVerifyAuditForSettlementRejectsBadReports(t *testing.T) {
 		bad := good
 		bad.Links = append([]linkmeter.AuditLink(nil), good.Links...)
 		bad.Links[1].SenderPub = fresh.Pub
-		if err := bad.Sign(auditorPriv); err != nil {
+		if err := bad.Sign(f.auditorSK); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := verifyAuditForSettlement(bad, "matrix", 2048, 16, auditorPub); err == nil {
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
 			t.Fatal("report with a discontinuous sender accepted")
 		}
 	})
 	t.Run("totals mismatch", func(t *testing.T) {
-		if _, err := verifyAuditForSettlement(good, "matrix", 2047, 16, auditorPub); err == nil {
+		bad := good
+		bad.Totals.Bytes--
+		bad.PaidBytes--
+		if err := bad.Sign(f.auditorSK); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
 			t.Fatal("report with mismatched bytes accepted")
 		}
-		if _, err := verifyAuditForSettlement(good, "matrix", 2048, 15, auditorPub); err == nil {
-			t.Fatal("report with mismatched packets accepted")
+	})
+	t.Run("grant/claim prefix mismatch", func(t *testing.T) {
+		truncated := f.claim
+		truncated.Bytes -= 1
+		if _, err := verifyAuditForSettlement(good, f.grant, truncated, f.auditorPK); err == nil {
+			t.Fatal("report accepted for a claim that is a truncated prefix")
 		}
 	})
 	t.Run("failed report", func(t *testing.T) {
 		bad := good
 		bad.Status = linkmeter.AuditFail
-		if err := bad.Sign(auditorPriv); err != nil {
+		if err := bad.Sign(f.auditorSK); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := verifyAuditForSettlement(bad, "matrix", 2048, 16, auditorPub); err == nil {
+		if _, err := verifyAuditForSettlement(bad, f.grant, f.claim, f.auditorPK); err == nil {
 			t.Fatal("FAIL report accepted")
 		}
 	})
 }
 
 func TestLoadSettlementAuditFromFileAndPin(t *testing.T) {
-	auditorPub, auditorPriv := newClientAuditor(t)
-	report, wantHash := clientAuditReport(t, "matrix", auditorPriv, 2048, 16)
+	f := newClientFixture(t, 2048, 16)
 	dir := t.TempDir()
 
 	reportPath := filepath.Join(dir, "audit.json")
-	b, err := json.MarshalIndent(report, "", "  ")
+	b, err := json.MarshalIndent(f.report, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,31 +289,36 @@ func TestLoadSettlementAuditFromFileAndPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinPath := filepath.Join(dir, "auditor.pub")
-	if err := os.WriteFile(pinPath, []byte(hex.EncodeToString(auditorPub)+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(pinPath, []byte(hex.EncodeToString(f.auditorPK)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	loaded, hash, err := loadSettlementAudit(reportPath, pinPath, "matrix", 2048, 16)
+	loaded, hash, err := loadSettlementAudit(reportPath, pinPath, f.grant, f.claim)
 	if err != nil {
 		t.Fatalf("load audit: %v", err)
 	}
-	if hash != wantHash || loaded.Status != linkmeter.AuditPass {
+	if hash != f.hash || loaded.Status != linkmeter.AuditPass {
 		t.Fatalf("loaded hash=%q status=%q", hash, loaded.Status)
 	}
 
-	_, otherPriv := newClientAuditor(t)
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	otherPinPath := filepath.Join(dir, "other.pub")
 	if err := os.WriteFile(otherPinPath, []byte(hex.EncodeToString(otherPriv.Public().(ed25519.PublicKey))+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := loadSettlementAudit(reportPath, otherPinPath, "matrix", 2048, 16); err == nil {
+	if _, _, err := loadSettlementAudit(reportPath, otherPinPath, f.grant, f.claim); err == nil {
 		t.Fatal("report accepted under a mismatched pin file")
 	}
-	if _, _, err := loadSettlementAudit(filepath.Join(dir, "missing.json"), "", "matrix", 2048, 16); err == nil {
+	if _, _, err := loadSettlementAudit(filepath.Join(dir, "missing.json"), pinPath, f.grant, f.claim); err == nil {
 		t.Fatal("missing report accepted")
 	}
-	if _, _, err := loadSettlementAudit(reportPath, "", "matrix", 1, 1); err == nil {
-		t.Fatal("mismatched totals accepted")
+	truncated := f.claim
+	truncated.Bytes--
+	if _, _, err := loadSettlementAudit(reportPath, pinPath, f.grant, truncated); err == nil {
+		t.Fatal("report accepted for a truncated claim")
 	}
 }
 

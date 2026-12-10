@@ -114,7 +114,7 @@ func relay(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	receiver, err := linkmeter.NewReceiver(*session, r.Position, recvKey, r.PrevReceiptPub)
+	receiver, err := linkmeter.NewReceiver(*session, *usageEpoch, r.Position, recvKey, r.PrevReceiptPub)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -122,6 +122,7 @@ func relay(args []string) {
 	if !r.IsExit() {
 		sender, err = linkmeter.NewSender(linkmeter.Expected{
 			Session:     *session,
+			Epoch:       *usageEpoch,
 			LinkID:      linkmeter.LinkID(*session, r.Position+1),
 			SenderPub:   r.ReceiptPub,
 			ReceiverPub: r.NextReceiptPub,
@@ -168,12 +169,13 @@ func relay(args []string) {
 		claimNode = hex.EncodeToString(exitKey.PublicKey().Bytes())
 		writeClaim = func() error {
 			claim := usage.Claim{
-				Session: *usageSession,
-				Node:    claimNode,
-				Epoch:   *usageEpoch,
-				Bytes:   exitBytes.Load(),
-				Packets: exitPackets.Load(),
-				Pub:     claimPub,
+				Session:    *usageSession,
+				Node:       claimNode,
+				Epoch:      *usageEpoch,
+				Bytes:      exitBytes.Load(),
+				Packets:    exitPackets.Load(),
+				ReceiptPub: r.ReceiptPub,
+				Pub:        claimPub,
 			}
 			usage.SignClaim(&claim, claimPriv)
 			return writeUsageJSON(*claimOut, claim)
@@ -303,7 +305,7 @@ func relay(args []string) {
 		if err != nil {
 			return
 		}
-		inner, typ, tag, seq, metered, err := frame.DecodeMetered(buf[:n])
+		inner, typ, tag, seq, err := frame.Decode(buf[:n])
 		if err != nil {
 			continue
 		}
@@ -312,85 +314,117 @@ func relay(args []string) {
 			if r.Position == 0 && typ == frame.TypeSingle {
 				clientAddr = remote
 			}
-			if metered == 0 || int64(metered) > int64(len(inner)) {
-				log.Printf("relay pos=%d drop data seq=%d: metered=%d inner=%d", r.Position, seq, metered, len(inner))
+			// The receipt metric is the exact received ciphertext length. It
+			// is computed locally from the frame length prefix; there is no
+			// sender-declared metered field to trust.
+			wireBytes := int64(len(inner))
+			if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
+				log.Printf("relay pos=%d drop data seq=%d: inner=%d bytes outside (0,%d]",
+					r.Position, seq, wireBytes, linkmeter.MaxReceiptBytes)
 				continue
 			}
-			if r.IsExit() {
-				if len(inner) < 32+handshake.Overhead {
-					continue
-				}
-				cp := append([]byte(nil), inner[:32]...)
-				payload, err := handshake.Open(r.ExitPriv, inner[32:])
-				if err != nil {
-					log.Printf("open: %v", err)
-					continue
-				}
-				// The exit signs after decryption, using the actual plaintext
-				// length. Position 1 pinned the metered value it forwarded, so
-				// a mismatch is rejected by that sender, not papered over.
-				rec, err := receiver.Receipt(seq, int64(len(payload)), 1)
+			if !r.IsExit() {
+				// Forwarding position: sign the receipt for the link this
+				// relay just received on, then hand the opaque cell to the
+				// next link with that link's own sequence number. A duplicate
+				// seq is answered from the receipt cache and never counted or
+				// forwarded twice.
+				fresh := !receiver.Has(seq)
+				rec, err := receiver.Receipt(seq, wireBytes, 1)
 				if err != nil {
 					log.Printf("relay pos=%d receipt: %v", r.Position, err)
-				} else if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+					continue
+				}
+				if out, err := marshalReceiptFrame(rec, 1200); err != nil {
 					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
 				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
 					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
 				}
-				// Claim the decrypted plaintext, i.e. the bytes the client
-				// put into the exit-bound payload (same count as the grant).
-				exitBytes.Add(int64(len(payload)))
-				exitPackets.Add(1)
-				lastClientPub.Store(&cp)
-				if tunDev != nil {
-					pkt := payload
-					if len(pkt) >= 20 && pkt[0]>>4 == 4 {
-						n := int(binary.BigEndian.Uint16(pkt[2:4]))
-						if n >= 20 && n <= len(pkt) {
-							pkt = pkt[:n]
-						}
-					}
-					tunDev.Write(pkt)
+				if !fresh {
 					continue
 				}
-				// No exit TUN: echo the plaintext so the non-TUN client mode
-				// can still exercise the same single-layer path.
-				enc, err := handshake.Seal(cp, payload)
+				if sender == nil || r.Next == "" {
+					continue
+				}
+				lseq, err := sender.NextSeq(wireBytes)
 				if err != nil {
+					log.Printf("relay pos=%d next seq: %v", r.Position, err)
 					continue
 				}
-				out, err := frame.Encode(enc, 1200, frame.TypeReply, tag, seq)
+				out, err := frame.Encode(inner, 1200, frame.TypeForward, tag, lseq)
 				if err != nil {
+					log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 					continue
 				}
-				send(conn, out, r.Prev)
+				send(conn, out, r.Next)
 				continue
 			}
-			// Forwarding position: sign the receipt for the link this relay
-			// just received on, then hand the opaque cell to the next link
-			// with that link's own sequence number.
-			rec, err := receiver.Receipt(seq, int64(metered), 1)
+			// Exit position. A duplicate is answered from the cache without
+			// opening the payload or counting it a second time.
+			if receiver.Has(seq) {
+				rec, err := receiver.Receipt(seq, wireBytes, 1)
+				if err != nil {
+					log.Printf("relay pos=%d duplicate receipt: %v", r.Position, err)
+					continue
+				}
+				if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
+				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
+					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
+				}
+				continue
+			}
+			if len(inner) < 32+handshake.Overhead {
+				continue
+			}
+			cp := append([]byte(nil), inner[:32]...)
+			payload, err := handshake.Open(r.ExitPriv, inner[32:])
+			if err != nil {
+				log.Printf("open: %v", err)
+				continue
+			}
+			// The exit signs after decryption succeeds, using the exact
+			// received ciphertext length (not the plaintext length). Position
+			// 1 allocated the same wire byte count on L2, so any mismatch is
+			// rejected by that sender.
+			rec, err := receiver.Receipt(seq, wireBytes, 1)
 			if err != nil {
 				log.Printf("relay pos=%d receipt: %v", r.Position, err)
-			} else if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+				continue
+			}
+			if out, err := marshalReceiptFrame(rec, 1200); err != nil {
 				log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
 			} else if _, err := conn.WriteToUDP(out, remote); err != nil {
 				log.Printf("relay pos=%d receipt send: %v", r.Position, err)
 			}
-			if sender == nil || r.Next == "" {
+			// Claim and grant use the same wire-byte metric as all receipts:
+			// one settled byte is one ciphertext byte that traversed a link.
+			exitBytes.Add(wireBytes)
+			exitPackets.Add(1)
+			lastClientPub.Store(&cp)
+			if tunDev != nil {
+				pkt := payload
+				if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+					n := int(binary.BigEndian.Uint16(pkt[2:4]))
+					if n >= 20 && n <= len(pkt) {
+						pkt = pkt[:n]
+					}
+				}
+				tunDev.Write(pkt)
 				continue
 			}
-			lseq, err := sender.NextSeq(int64(metered))
+			// No exit TUN: echo the plaintext so the non-TUN client mode can
+			// still exercise the same single-layer path.
+			enc, err := handshake.Seal(cp, payload)
 			if err != nil {
-				log.Printf("relay pos=%d next seq: %v", r.Position, err)
 				continue
 			}
-			out, err := frame.EncodeMetered(inner, 1200, frame.TypeForward, tag, lseq, metered)
+			out, err := frame.Encode(enc, 1200, frame.TypeReply, tag, seq)
 			if err != nil {
-				log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 				continue
 			}
-			send(conn, out, r.Next)
+			send(conn, out, r.Prev)
+			continue
 		case frame.TypeReply:
 			if r.IsExit() {
 				continue
@@ -605,6 +639,7 @@ func client(args []string) {
 	// until a receipt verifies under exactly that key.
 	sender, err := linkmeter.NewSender(linkmeter.Expected{
 		Session:     *session,
+		Epoch:       *usageEpoch,
 		LinkID:      linkmeter.LinkID(*session, 0),
 		SenderPub:   c.ReceiptPub,
 		ReceiverPub: c.EntryReceiptPub,
@@ -666,13 +701,14 @@ func client(args []string) {
 			node := hex.EncodeToString(c.ExitPub)
 			writeGrant := func() error {
 				grant := usage.Grant{
-					Session: *usageSession,
-					Client:  *usageClient,
-					Node:    node,
-					Epoch:   *usageEpoch,
-					Bytes:   usageBytes.Load(),
-					Packets: usagePackets.Load(),
-					Pub:     grantPub,
+					Session:    *usageSession,
+					Client:     *usageClient,
+					Node:       node,
+					Epoch:      *usageEpoch,
+					Bytes:      usageBytes.Load(),
+					Packets:    usagePackets.Load(),
+					ReceiptPub: c.ReceiptPub,
+					Pub:        grantPub,
 				}
 				usage.SignGrant(&grant, grantPriv)
 				return writeUsageJSON(*usageOut, grant)
@@ -822,21 +858,25 @@ func client(args []string) {
 			if err != nil {
 				continue
 			}
-			seq, err := sender.NextSeq(int64(nn))
+			// All three links meter the same wire ciphertext length. The
+			// client allocates that exact value on L0 and counts the same
+			// value in its grant; it never declares a separate metered field.
+			wireBytes := int64(len(inner))
+			seq, err := sender.NextSeq(wireBytes)
 			if err != nil {
 				log.Printf("matrix client next seq: %v", err)
 				continue
 			}
-			out, err := frame.EncodeMetered(inner, frameSize, frame.TypeSingle, tag, seq, uint32(nn))
+			out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
 			if err != nil {
 				continue
 			}
 			if err := writeFrame(out); err != nil {
 				break
 			}
-			// Count payload read from the client TUN only after the frame
-			// carrying it was fully handed to the transport.
-			usageBytes.Add(int64(nn))
+			// Count the wire ciphertext only after the frame carrying it was
+			// fully handed to the transport.
+			usageBytes.Add(wireBytes)
 			usagePackets.Add(1)
 		}
 		fmt.Printf("matrix client TUN done\n")
@@ -854,11 +894,11 @@ func client(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		seq, err := sender.NextSeq(int64(len(payload)))
+		seq, err := sender.NextSeq(int64(len(inner)))
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.EncodeMetered(inner, frameSize, frame.TypeSingle, tag, seq, uint32(len(payload)))
+		out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -874,12 +914,27 @@ func client(args []string) {
 	}
 	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; per-link receipts)\n", *n, replies.Load(), c.Entry, transportName)
 }
+
+// relayMetaRecord is the plaintext DHT record stored under "meta:<hex pub>".
+// It must carry the public key itself: publish binds the metadata to the
+// decrypted key by comparing Pub, so serializing only RelayMeta would leave the
+// record unbound (and unusable).
+func relayMetaRecord(p *setup.Participant) ([]byte, error) {
+	return json.Marshal(p.Public())
+}
+
 func initParticipant(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	label := fs.String("label", "", "local label used only in local filenames")
 	kind := fs.String("kind", "", "client|relay")
 	ip := fs.String("ip", "", "relay address or client inner IP")
 	tunIP := fs.String("tun-ip", "", "client/exit TUN CIDR")
+	asName := fs.String("as", "AS0", "public relay AS label (relays only; selections require distinct AS within a path)")
+	online := fs.Bool("online", true, "public relay online flag (relays only)")
+	stake := fs.Uint64("stake", 1000, "public relay stake (relays only)")
+	maxPaths := fs.Int("max-paths", 8, "public max concurrent paths per epoch (0 = no path capacity)")
+	maxBytes := fs.Uint64("max-bytes", 0, "public max admitted wire bytes per epoch (0 = no byte capacity)")
+	price := fs.Uint64("price", 0, "public opaque relay price unit (0 = free)")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap; submit under a random token")
 	dkgFile := fs.String("dkg", "", "Scheme C DKG file; encrypt the submitted public key")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist", "output directory")
@@ -887,9 +942,20 @@ func initParticipant(args []string) {
 	if *label == "" {
 		log.Fatal("init: -label required (local only)")
 	}
+	if *maxPaths < 0 {
+		log.Fatal("init: -max-paths must be >= 0")
+	}
 	p, err := setup.New(*label, *kind, *ip, *tunIP)
 	if err != nil {
 		log.Fatal(err)
+	}
+	// Relay metadata is public and plaintext. The DKG submission stays the
+	// fixed 32-byte X25519 key; this metadata is published separately (local
+	// pub-*.json and DHT meta:<pub>) so publish can filter without changing the
+	// threshold ciphertext format.
+	p.Meta = setup.RelayMeta{
+		AS: *asName, Online: *online, Stake: *stake,
+		MaxPaths: *maxPaths, MaxBytes: *maxBytes, Price: *price,
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
 		log.Fatal(err)
@@ -944,9 +1010,20 @@ func initParticipant(args []string) {
 		if err := dhtPut("rcpt:"+hex.EncodeToString(p.Pub()), p.ReceiptPub(), *dhtBootstrap); err != nil {
 			log.Fatalf("dht receipt pub: %v", err)
 		}
-		fmt.Printf("init label=%s kind=%s: submission in DHT under random token; receipt pub is public metadata\n", *label, *kind)
+		// Relay selection metadata is plaintext public metadata for the same
+		// key. It necessarily links the temporary key to an AS/stake/capacity
+		// fingerprint; see setup.RelayMeta.
+		metaJSON, err := relayMetaRecord(p)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := dhtPut("meta:"+hex.EncodeToString(p.Pub()), metaJSON, *dhtBootstrap); err != nil {
+			log.Fatalf("dht relay meta: %v", err)
+		}
+		fmt.Printf("init label=%s kind=%s: submission in DHT under random token; receipt pub and relay metadata are public\n", *label, *kind)
 	}
-	fmt.Printf("init label=%s kind=%s pub=%x receipt_pub=%x\n", *label, *kind, p.Pub(), p.ReceiptPub())
+	fmt.Printf("init label=%s kind=%s pub=%x receipt_pub=%x as=%q online=%v stake=%d max_paths=%d max_bytes=%d price=%d\n",
+		*label, *kind, p.Pub(), p.ReceiptPub(), p.Meta.AS, p.Meta.Online, p.Meta.Stake, p.Meta.MaxPaths, p.Meta.MaxBytes, p.Meta.Price)
 }
 
 func dkgCmd(args []string) {
@@ -1018,8 +1095,13 @@ func publish(args []string) {
 	as1 := fs.String("as1", "http://127.0.0.1:17181", "Scheme C second AS partial-decryption URL")
 	asTimeout := fs.Duration("as-timeout", 10*time.Second, "timeout per AS HTTP request")
 	publication := fs.String("publication", "", "public evidence bundle output (default: <matrix dir>/publication.json)")
+	minStake := fs.Uint64("min-stake", torpath.DefaultMinStake, "minimum public relay stake for selection")
+	reuseCap := fs.Int("reuse-cap", torpath.DefaultReuseCap, "max rows a relay may appear in this epoch")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
+	if *reuseCap <= 0 {
+		log.Fatalf("publish: -reuse-cap must be positive, got %d", *reuseCap)
+	}
 	// The former central path read XOR share files and generated AS nodes in
 	// process. Both are gone: a publisher is only a shuffle prover/combiner and
 	// must take its partial decryptions from real AS HTTP endpoints.
@@ -1032,7 +1114,8 @@ func publish(args []string) {
 	if *tokensArg != "" {
 		log.Printf("publish: -tokens is retired for Scheme C; using token-*.hex in -dir")
 	}
-	if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out, *publication, []string{*as0, *as1}, *asTimeout); err != nil {
+	if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out, *publication, []string{*as0, *as1}, *asTimeout,
+		publishOptions{MinStake: *minStake, ReuseCap: *reuseCap}); err != nil {
 		log.Fatal(err)
 	}
 }

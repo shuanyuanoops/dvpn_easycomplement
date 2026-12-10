@@ -1,12 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"dvpn-sim/internal/setup"
+	"dvpn-sim/internal/torpath"
 	"dvpn-sim/internal/vca"
 )
 
@@ -73,5 +79,157 @@ func TestDialGatewayPinPrecedence(t *testing.T) {
 
 	if _, err := dialGateway(addr, "dvpn.local", true, "not-a-pin", 64, nil); err == nil {
 		t.Fatal("dialGateway accepted a malformed pin")
+	}
+}
+
+func selectionPublic(pub byte, client bool, as string, stake uint64, maxPaths int) setup.Public {
+	return setup.Public{
+		Pub:    bytes.Repeat([]byte{pub}, 32),
+		Client: client,
+		RelayMeta: setup.RelayMeta{
+			AS: as, Online: true, Stake: stake, MaxPaths: maxPaths,
+		},
+	}
+}
+
+func TestBuildConstrainedCoveringMatrixUsesEveryRelay(t *testing.T) {
+	pubs := []setup.Public{
+		selectionPublic(0xc1, true, "", 0, 0),
+		selectionPublic(0xc2, true, "", 0, 0),
+		selectionPublic(0xd1, false, "AS1", 1000, 4),
+		selectionPublic(0xd2, false, "AS2", 1000, 4),
+		selectionPublic(0xd3, false, "AS3", 1000, 4),
+		selectionPublic(0xd4, false, "AS4", 1000, 4),
+	}
+	m, report, err := buildConstrainedCoveringMatrix(pubs, [32]byte{1, 2, 3}, torpath.SelectionConstraints{
+		MinStake: 1000,
+		ReuseCap: 2,
+	})
+	if err != nil {
+		t.Fatalf("buildConstrainedCoveringMatrix: %v", err)
+	}
+	if !matrixCoversPubs(m, pubs) {
+		t.Fatal("matrix does not cover every decrypted pub")
+	}
+	if len(m.Rows) != 2 {
+		t.Fatalf("rows=%d", len(m.Rows))
+	}
+	if report.Eligible != 4 || report.MinStake != 1000 || report.ReuseCap != 2 {
+		t.Fatalf("report=%+v", report)
+	}
+	asByPub := map[string]string{}
+	for _, p := range pubs {
+		if !p.Client {
+			asByPub[string(p.Pub)] = p.AS
+		}
+	}
+	for ri, row := range m.Rows {
+		seenPub := map[string]bool{}
+		seenAS := map[string]bool{}
+		for _, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
+			if seenPub[string(pub)] {
+				t.Fatalf("row %d repeats relay pub %x", ri, pub)
+			}
+			seenPub[string(pub)] = true
+			as := asByPub[string(pub)]
+			if as == "" {
+				t.Fatalf("row %d uses an unknown relay %x", ri, pub)
+			}
+			if seenAS[as] {
+				t.Fatalf("row %d repeats AS %s", ri, as)
+			}
+			seenAS[as] = true
+		}
+	}
+	if len(m.Relays) != 4 || !bytes.Contains(mustJSON(t, m), []byte(`"relay_metadata"`)) {
+		t.Fatalf("matrix evidence missing relay metadata")
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestBuildConstrainedCoveringMatrixRejectsIneligibleRelay(t *testing.T) {
+	pubs := []setup.Public{
+		selectionPublic(0xc1, true, "", 0, 0),
+		selectionPublic(0xd1, false, "AS1", 1000, 4),
+		selectionPublic(0xd2, false, "AS2", 1000, 4),
+		selectionPublic(0xd3, false, "AS3", 1000, 4),
+	}
+	offline := selectionPublic(0xd4, false, "AS4", 1000, 4)
+	offline.Online = false
+	pubs = append(pubs, offline)
+	if err := checkRelayCandidates(pubs, 1000); err == nil {
+		t.Fatal("checkRelayCandidates accepted an offline relay")
+	}
+	low := selectionPublic(0xd5, false, "AS5", 1, 4)
+	if err := checkRelayCandidates([]setup.Public{low}, 1000); err == nil {
+		t.Fatal("checkRelayCandidates accepted a below-min-stake relay")
+	}
+	zero := selectionPublic(0xd6, false, "AS6", 1000, 0)
+	if err := checkRelayCandidates([]setup.Public{zero}, 1000); err == nil {
+		t.Fatal("checkRelayCandidates accepted a no-capacity relay")
+	}
+	noAS := selectionPublic(0xd7, false, "", 1000, 4)
+	if err := checkRelayCandidates([]setup.Public{noAS}, 1000); err == nil {
+		t.Fatal("checkRelayCandidates accepted a relay with no AS")
+	}
+	if err := checkRelayCandidates(pubs[:4], 1000); err != nil {
+		t.Fatalf("checkRelayCandidates rejected eligible relays: %v", err)
+	}
+}
+
+func TestLookupRelayMetaFromPubFile(t *testing.T) {
+	dir := t.TempDir()
+	meta := setup.Public{
+		Pub: bytes.Repeat([]byte{0xe1}, 32),
+		RelayMeta: setup.RelayMeta{
+			AS: "AS9", Online: true, Stake: 1234, MaxPaths: 7, MaxBytes: 1 << 20, Price: 3,
+		},
+	}
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pub-relay-x.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := lookupRelayMeta(meta.Pub, dir, "")
+	if err != nil {
+		t.Fatalf("lookupRelayMeta: %v", err)
+	}
+	if got.AS != "AS9" || got.Stake != 1234 || got.MaxPaths != 7 || got.MaxBytes != 1<<20 || got.Price != 3 {
+		t.Fatalf("metadata mismatch: %+v", got)
+	}
+	if _, err := lookupRelayMeta(bytes.Repeat([]byte{0xe2}, 32), dir, ""); err == nil {
+		t.Fatal("lookupRelayMeta accepted a missing metadata record")
+	}
+}
+
+func TestRelayMetaRecordBindsPublicKey(t *testing.T) {
+	p, err := setup.New("relay-meta-test", "relay", "127.0.0.1:18199", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Meta = setup.RelayMeta{AS: "AS3", Online: true, Stake: 2000, MaxPaths: 3}
+	b, err := relayMetaRecord(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got setup.Public
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Pub, p.Pub()) {
+		t.Fatalf("metadata record does not bind the relay pub: got %x want %x", got.Pub, p.Pub())
+	}
+	if got.AS != "AS3" || got.Stake != 2000 || got.MaxPaths != 3 || !got.Online {
+		t.Fatalf("metadata record lost fields: %+v", got)
 	}
 }

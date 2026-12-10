@@ -26,6 +26,7 @@ func testExpected(t *testing.T, session string, position int, sender, receiver K
 	t.Helper()
 	return Expected{
 		Session:     session,
+		Epoch:       1,
 		LinkID:      LinkID(session, position),
 		SenderPub:   sender.Pub,
 		ReceiverPub: receiver.Pub,
@@ -43,7 +44,7 @@ func mustReceipt(t *testing.T, recv *Receiver, seq uint64, bytes int64) Receipt 
 
 func TestReceiptSignVerify(t *testing.T) {
 	sender, receiver := testKeys(t)
-	recv, err := NewReceiver("matrix", 1, receiver, sender.Pub)
+	recv, err := NewReceiver("matrix", 1, 1, receiver, sender.Pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +89,7 @@ func TestWrongSigner(t *testing.T) {
 	// The receipt claims the correct receiver_pub but is signed by another key.
 	forged := Receipt{
 		Session:     "matrix",
+		Epoch:       1,
 		LinkID:      "matrix/1",
 		Seq:         1,
 		Bytes:       398,
@@ -112,6 +114,7 @@ func TestWrongSigner(t *testing.T) {
 	// receiver_pub does not match the sender's pinned downstream key.
 	wrongReceiver := Receipt{
 		Session:     "matrix",
+		Epoch:       1,
 		LinkID:      "matrix/1",
 		Seq:         1,
 		Bytes:       398,
@@ -132,7 +135,7 @@ func TestWrongSigner(t *testing.T) {
 
 func TestWrongLink(t *testing.T) {
 	sender, receiver := testKeys(t)
-	recv, err := NewReceiver("matrix", 1, receiver, sender.Pub)
+	recv, err := NewReceiver("matrix", 1, 1, receiver, sender.Pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,14 +157,14 @@ func TestWrongLink(t *testing.T) {
 	if err := os.WriteFile(path, mustJSONLine(t, rec), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyReceiptFile(path, FileExpect{Session: "matrix", Position: 0}); err == nil {
+	if _, err := VerifyReceiptFile(path, FileExpect{Session: "matrix", Epoch: 1, Position: 0}); err == nil {
 		t.Fatal("VerifyReceiptFile accepted an L1 receipt in the L0 ledger")
 	}
 }
 
 func TestDuplicateSeq(t *testing.T) {
 	sender, receiver := testKeys(t)
-	recv, err := NewReceiver("matrix", 1, receiver, sender.Pub)
+	recv, err := NewReceiver("matrix", 1, 1, receiver, sender.Pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +207,7 @@ func TestDuplicateSeq(t *testing.T) {
 	if err := os.WriteFile(dup, append(append([]byte(nil), line...), line...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyReceiptFile(dup, FileExpect{Session: "matrix", Position: 1}); err == nil {
+	if _, err := VerifyReceiptFile(dup, FileExpect{Session: "matrix", Epoch: 1, Position: 1}); err == nil {
 		t.Fatal("VerifyReceiptFile accepted a duplicate seq")
 	}
 
@@ -219,14 +222,14 @@ func TestDuplicateSeq(t *testing.T) {
 	if err := os.WriteFile(gap, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyReceiptFile(gap, FileExpect{Session: "matrix", Position: 1}); err == nil {
+	if _, err := VerifyReceiptFile(gap, FileExpect{Session: "matrix", Epoch: 1, Position: 1}); err == nil {
 		t.Fatal("VerifyReceiptFile accepted a sequence gap")
 	}
 }
 
 func TestSenderPinsBytesAndBuffersOutOfOrder(t *testing.T) {
 	senderKey, receiverKey := testKeys(t)
-	recv, err := NewReceiver("matrix", 2, receiverKey, senderKey.Pub)
+	recv, err := NewReceiver("matrix", 1, 2, receiverKey, senderKey.Pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,14 +303,14 @@ func TestIndependentLinkSequences(t *testing.T) {
 	// Two links in one run share keys here only to isolate the counters; in a
 	// real run each position has a different receipt key.
 	link0, err := NewSender(Expected{
-		Session: "matrix", LinkID: LinkID("matrix", 0),
+		Session: "matrix", Epoch: 1, LinkID: LinkID("matrix", 0),
 		SenderPub: senderKey.Pub, ReceiverPub: receiverKey.Pub,
 	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	link1, err := NewSender(Expected{
-		Session: "matrix", LinkID: LinkID("matrix", 1),
+		Session: "matrix", Epoch: 1, LinkID: LinkID("matrix", 1),
 		SenderPub: senderKey.Pub, ReceiverPub: receiverKey.Pub,
 	}, "")
 	if err != nil {
@@ -331,5 +334,105 @@ func TestIndependentLinkSequences(t *testing.T) {
 	}
 	if link0.LinkID() == link1.LinkID() {
 		t.Fatalf("two links share link_id %q", link0.LinkID())
+	}
+}
+
+// A receiver cannot under-report the bytes it received: the sender allocated a
+// specific wire byte count for each seq and rejects any receipt that names a
+// different (smaller or larger) value. There is no sender-declared metered
+// header for the receiver to echo.
+func TestUnderreportedReceiptBytesRejected(t *testing.T) {
+	senderKey, receiverKey := testKeys(t)
+	recv, err := NewReceiver("matrix", 1, 0, receiverKey, senderKey.Pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snd, err := NewSender(testExpected(t, "matrix", 0, senderKey, receiverKey), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const actual = int64(1100)
+	if _, err := snd.NextSeq(actual); err != nil {
+		t.Fatal(err)
+	}
+	under, err := recv.Receipt(1, 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snd.Accept(under); err == nil {
+		t.Fatal("sender accepted an underreported receipt")
+	}
+	if st := snd.Status(); st.Bytes != 0 || st.Confirmed != 0 {
+		t.Fatalf("underreported receipt was counted: %+v", st)
+	}
+	// Exact received bytes are accepted. (A fresh receiver is needed because
+	// the first receiver cached the conflicting underreported value.)
+	recvOK, err := NewReceiver("matrix", 1, 0, receiverKey, senderKey.Pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact, err := recvOK.Receipt(1, actual, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snd.Accept(exact); err != nil {
+		t.Fatalf("exact receipt rejected: %v", err)
+	}
+	if st := snd.Status(); st.Bytes != actual || !st.Complete {
+		t.Fatalf("exact receipt not counted: %+v", st)
+	}
+}
+
+// A single receipt may not name an absurd byte count.
+func TestReceiptByteCap(t *testing.T) {
+	senderKey, receiverKey := testKeys(t)
+	recv, err := NewReceiver("matrix", 1, 0, receiverKey, senderKey.Pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recv.Receipt(1, MaxReceiptBytes+1, 1); err == nil {
+		t.Fatal("receiver signed a receipt above the per-receipt cap")
+	}
+	if _, err := recv.Receipt(1, 0, 1); err == nil {
+		t.Fatal("receiver signed a zero-byte data receipt")
+	}
+}
+
+// A complete epoch-1 ledger cannot be re-verified as an epoch-2 ledger. This
+// is what stops the same delivered bytes from being settled again under a new
+// epoch.
+func TestReceiptEpochBindsLedger(t *testing.T) {
+	senderKey, receiverKey := testKeys(t)
+	recv, err := NewReceiver("matrix", 1, 0, receiverKey, senderKey.Pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := mustReceipt(t, recv, 1, 500)
+	if rec.Epoch != 1 {
+		t.Fatalf("receipt epoch = %d, want 1", rec.Epoch)
+	}
+	path := filepath.Join(t.TempDir(), "l0.jsonl")
+	if err := os.WriteFile(path, mustJSONLine(t, rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyReceiptFile(path, FileExpect{Session: "matrix", Epoch: 1, Position: 0}); err != nil {
+		t.Fatalf("epoch-1 ledger rejected: %v", err)
+	}
+	if _, err := VerifyReceiptFile(path, FileExpect{Session: "matrix", Epoch: 2, Position: 0}); err == nil {
+		t.Fatal("epoch-1 ledger accepted as epoch 2")
+	}
+	// Signing cannot move a receipt to another epoch without the receiver key.
+	moved := rec
+	moved.Epoch = 2
+	if err := VerifyReceipt(moved); err == nil {
+		t.Fatal("receipt with a tampered epoch verified")
+	}
+}
+
+func TestNewReceiverRejectsBadEpoch(t *testing.T) {
+	_, receiverKey := testKeys(t)
+	senderKey, _ := testKeys(t)
+	if _, err := NewReceiver("matrix", 0, 0, receiverKey, senderKey.Pub); err == nil {
+		t.Fatal("receiver accepted epoch 0")
 	}
 }

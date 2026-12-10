@@ -100,7 +100,8 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 func writeStoreError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, chainstore.ErrDuplicateNode), errors.Is(err, chainstore.ErrDuplicateEpoch):
+	case errors.Is(err, chainstore.ErrDuplicateNode), errors.Is(err, chainstore.ErrDuplicateEpoch),
+		errors.Is(err, chainstore.ErrAuditReused):
 		status = http.StatusConflict
 	case errors.Is(err, chainstore.ErrUnknownNode):
 		status = http.StatusNotFound
@@ -112,6 +113,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		errors.Is(err, chainstore.ErrNegativeValue),
 		errors.Is(err, chainstore.ErrAuditRequired),
 		errors.Is(err, chainstore.ErrAuditMismatch),
+		errors.Is(err, chainstore.ErrInvalidEpoch),
+		errors.Is(err, chainstore.ErrAmountMismatch),
 		errors.Is(err, chainstore.ErrOverflow):
 		status = http.StatusBadRequest
 	}

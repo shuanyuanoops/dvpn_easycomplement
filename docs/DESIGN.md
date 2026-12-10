@@ -70,7 +70,15 @@ client TUN
 - `Commits[0]` 是门限公钥 Y；
 - 任意 2 份 share 可解密，1 份不行。
 
-当前 `dkg.json` 是**进程内模拟**，包含全部 share；生产必须每个 AS 只拿自己的一份。
+`matrixlab dkg` 现在输出：
+
+- `dkg.json`：public DKG（threshold/commits/public key/nodes，不含私钥）；
+- `as-shares/as0-share.json` 等：每份只含一个 AS 的 share；
+- setup 命令本身仍在进程内跑 DKG（短暂看到全部 share），这是剩余限制；
+- **publish 不再读取任何 share 文件**；它只拿 public DKG，通过两个 `asnode` 的
+  HTTP `/partial` 取带 DLEQ 的 partial decryption。
+- 独立 `cmd/verifier` 验证 DKG shape、2-of-3、Neff proof、DLEQ、partial combine、
+  矩阵；不是 publish 自证。
 
 ### 3.3 提交加密
 
@@ -108,7 +116,34 @@ DHT key 不含 id/label。
 - `M.Data()` 还原 16 B 段，拼回 32 B 公钥；
 - 1 份 share 解不出。
 
-### 3.6 矩阵和 path lookup
+### 3.6 矩阵选择约束
+
+`matrixlab init` 现在带公开 relay 元数据：
+
+```text
+AS, online, stake, max_paths, max_bytes, price
+```
+
+`BuildMatrixConstrained` 过滤：
+
+- online；
+- stake >= min-stake；
+- capacity > 0；
+- 同一行 AS 两两不同；
+- 行内 pub 不重复；
+- 每 relay 全矩阵出现次数 <= reuse-cap。
+
+无法满足时返回错误，不静默复用/超 cap。矩阵 JSON 带
+`relay_metadata`、`relay_selection` 证据。
+
+限制：
+
+- 元数据是明文自述，未和 chaind registry 绑定，可被 DHT 写入者替换；
+- AS/stake/capacity 和临时 pub 并列发布，可跨 epoch 关联运营者；
+- `max_paths/max_bytes` 的运行时准入 helper 已有，但 relay 运行时拒绝/reroute
+  还没接；当前是 fail-closed 选路，不是运行时拒绝。
+
+### 3.7 矩阵和 path lookup
 
 - 解密后的 pub 分 client/relay 池；
 - `setup.BuildMatrixSeeded` 生成矩阵行：
@@ -123,7 +158,7 @@ DHT key 不含 id/label。
 - runtime 文件只存整数 position，不存 id/role。
 
 
-### 3.7 当前矩阵的隐私缺口（重要）
+### 3.8 当前矩阵的隐私缺口（重要）
 
 当前 `matrix` 是**公开**放在 DHT 的，`Matrix.MarshalJSON` 会写完整行：
 
@@ -140,7 +175,7 @@ client_pub | pos0_pub | pos1_pub | pos2_pub
 
 当前实现**没有**做到“每个人只能读自己的邻接信息”。这是隐私部分的主要未完成项。
 
-### 3.8 矩阵构建没有实现的约束
+### 3.9 矩阵构建没有实现的约束
 
 `BuildBlindSeeded` 目前只做：
 
@@ -253,17 +288,21 @@ paid = min(grant, claim)
 - 签名只证明“签了某个数”，不证明数是真的；
 - 逐链路 ID/摘要不能用全局 cell hash，否则跨跳可关联；
 - 2-of-3 门限解密 ≠ 2-of-3 匿名性；
-- 当前 publish 进程持有全部 DKG share，因此它本身就能解密并知道映射；生产必须把 share 分到独立 AS 进程/机器，并且 publish 不能持有全部 share。
+- publish 不再持有 share；2-of-3 partial 由独立 AS HTTP 提供，DLEQ 由 verifier 检查。
+- 但 DKG 生成命令仍在进程内短暂持有全部 share；生产需要网络 DKG。
+- 2 个 AS 合谋仍可解密，这是 2-of-3 的信任假设。
 
 优先级：逐链路 seq + ACK > 每跳独立计数 > Merkle/随机挑战 > 争议规则 > TEE/ZK。
 
 
-### 5.5 已实现的最小闭环
+### 5.5 已实现的最小闭环（wire bytes + 审计绑定）
 
 当前已经实现并验证：
 
 - 三条链路独立：`matrix/0` client→pos0，`matrix/1` pos0→pos1，`matrix/2` pos1→pos2；
 - 每条链路独立 seq，不使用全局 cell hash；
+- 计的是 `len(inner)` 的实际 wire bytes，不是 sender 声明的 metered；
+- client grant/exit claim 与 L0/L1/L2 receipt 用同一 wire bytes 口径；
 - 每个 client/relay 一把独立 Ed25519 receipt key；
 - 每收到一个数据帧，接收方签一条 receipt：
   `session, link_id, seq, bytes, packets, sender_pub, receiver_pub, sig`；
@@ -271,13 +310,20 @@ paid = min(grant, claim)
 - receipt 丢失时，sender 发 `TypeReceiptQuery`，receiver 从缓存重发；
 - `cmd/metercheck` 独立校验三条 ledger：签名、重复、序号、跨链路 pub 衔接、
   总 bytes/packets；
-- `scripts/run_matrix_dist.sh` 实测 L0/L1/L2 都是 6 包 / 398 B。
+- `cmd/auditor` 读 grant/claim，验证两者的 Ed25519 签名和 totals，
+  并要求 `L0.sender == grant.receipt_pub`、`L2.receiver == claim.receipt_pub`；
+- chaind 要求 auditor 签名、grant/claim hash、node/epoch/session、
+  amount == bytes * price、audit hash 单次使用；
+- `scripts/run_matrix_dist.sh` 实测 L0/L1/L2 都是 6 包 / 950 wire bytes，
+  grant/claim/audit/settlement 950。
 
 限制：
 
 - 这是**每帧一条 receipt**，不是 batch/Merkle；
 - 只计量去程，回程不计量；
-- 没有用 receipt 做链上逐跳付款；链上仍只结算 exit 的 grant/claim；
+- 计费口径是 wire bytes（内部密文 cell），不是 IP payload；
+- 没有用 receipt 做链上逐跳付款；链上只结算 exit 的 grant/claim；
+- frame header 没有逐跳 MAC；伪造帧导致 receipt/claim 缺失和审计失败，但不能归因到具体 hop；
 - receipt 公钥作为公开 metadata 发布，会把 X25519 临时公钥和 receipt 公钥关联；
 - sender 只能证明“我收到下游签名确认”，不能证明 exit 真的交付给 dest；
 - 没有可信第三方观察者时，仍无法在所有情况下区分网络丢包和接收方故意不确认。
@@ -331,6 +377,10 @@ registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 | `internal/tun` | TUN 设备 |
 | `internal/usage` | grant/claim/settle |
 | `internal/linkmeter` | 逐链路 receipt 签名/校验/ledger |
+| `internal/torpath/selection.go` | AS/质押/在线/容量/reuseCap 约束 |
+| `cmd/asnode` | 单 share AS HTTP partial + DLEQ |
+| `cmd/verifier` | 独立 DKG/Neff/DLEQ/矩阵验证 |
+| `cmd/auditor` | grant/claim 锚定的链路审计 |
 | `cmd/metercheck` | 独立验证三条链路 ledger |
 | `internal/vca` | 虚拟 CA |
 | `internal/chainstore` | chaind 状态/校验/持久化 |
@@ -338,6 +388,9 @@ registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 | `internal/frame` | 1200 B 偏移/固定帧 |
 | `internal/handshake` | X25519 seal/open |
 | `cmd/matrixlab` | init/publish/tuple/resolve/dkg/relay/client |
+| `cmd/asnode` | AS share HTTP |
+| `cmd/verifier` | 独立验证 |
+| `cmd/auditor` | 独立审计 |
 | `cmd/matrixgate` | TLS 1.3 + ECH 网关 |
 | `cmd/dhtnode` | DHT 节点 |
 | `cmd/chaind` | 模拟链服务 |
@@ -371,8 +424,10 @@ go test ./...
 
 ## 9. 明确没做
 
-- DKG 是进程内模拟，`dkg.json` 含全部 share；
-- publish 是单进程组合者，不是三个独立 AS 服务；
+- DKG 生成仍是进程内模拟（setup 短暂持有全部 share）；
+- publish 不再持有 share；但 AS `/partial` 无认证/TLS/限流；
+- 2-of-3 的 DLEQ 已校验；2 个 AS 合谋仍可解密；
+- 选路元数据未认证，relay 运行时拒绝/reroute 未接；
 - chaind 不是共识链；
 - TLS 只保护 client↔gateway；
 - relay 之间 UDP；

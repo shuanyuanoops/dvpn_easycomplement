@@ -9,11 +9,12 @@
 //
 // What is stored: relay registration (public key, endpoint, region, price,
 // stake), usage settlements (client/node ids, epoch, paid bytes/packets, amount,
-// grant/claim hashes, optional auditor report hash) and aggregate counters.
+// grant/claim hashes, mandatory auditor report hash) and aggregate counters.
 // What is never accepted or stored: payload, target addresses, raw grant/claim
 // documents, raw audit reports or per-link ledgers, per-packet logs or
-// temporary keys. The audit report is verified before a gated settlement is
-// accepted and then reduced to its hash.
+// temporary keys. Every settlement must carry an auditor report; it is
+// verified against the provisioned trust anchor before acceptance and then
+// reduced to its single-use hash.
 package chainstore
 
 import (
@@ -44,8 +45,16 @@ var (
 	ErrUnknownNode = errors.New("unknown node")
 	// ErrInactiveNode means the node is inactive or has no positive stake.
 	ErrInactiveNode = errors.New("node inactive or stake not positive")
-	// ErrDuplicateEpoch means (node, epoch) was already settled.
-	ErrDuplicateEpoch = errors.New("node epoch already settled")
+	// ErrDuplicateEpoch means (session, node, epoch) was already settled.
+	ErrDuplicateEpoch = errors.New("session/node/epoch already settled")
+	// ErrInvalidEpoch means a settlement epoch is not positive.
+	ErrInvalidEpoch = errors.New("epoch must be positive")
+	// ErrAmountMismatch means the settlement amount is not exactly
+	// bytes * node_price.
+	ErrAmountMismatch = errors.New("amount does not match bytes * node price")
+	// ErrAuditReused means an audit report hash was already consumed by a
+	// previous settlement. An audit report is single-use.
+	ErrAuditReused = errors.New("auditor report already used")
 	// ErrNegativeValue means a numeric field was negative.
 	ErrNegativeValue = errors.New("negative value")
 	// ErrOverflow means a counter would overflow int64.
@@ -61,14 +70,16 @@ var (
 	ErrAuditMismatch = errors.New("auditor report mismatch")
 )
 
-// Options configures a Store. The zero value keeps the historic behavior:
-// settlements are authenticated by the client signature only.
+// Options configures a Store.
+//
+// Settlements always fail closed: no auditor trust anchor means no settlement,
+// and a settlement without a signed PASS audit report is rejected. There is no
+// "trust the key embedded in the report" mode.
 type Options struct {
-	// AuditorPub, when non-empty, makes a signed PASS audit report mandatory
-	// for every new settlement. The report must be signed by this key, cover
-	// the settlement session, and carry totals equal to the settled bytes and
-	// packets. This is the audit trust anchor; it must be provisioned out of
-	// band, never learned from the request.
+	// AuditorPub is the audit trust anchor. It must be provisioned out of
+	// band, never learned from the request. An empty value is legal for
+	// register-only stores, but every Settle call is then rejected with
+	// ErrAuditRequired.
 	AuditorPub ed25519.PublicKey
 }
 
@@ -192,8 +203,9 @@ type Store struct {
 }
 
 // AuditRequired reports whether new settlements must carry a valid auditor
-// report. It is configured before the store serves requests and never changes.
-func (s *Store) AuditRequired() bool { return len(s.auditorPub) != 0 }
+// report. Settlements always require one; a store without a configured trust
+// anchor cannot verify any report and rejects every settlement.
+func (s *Store) AuditRequired() bool { return true }
 
 // RegisterMessage returns the exact canonical byte string signed by a relay
 // for POST /register:
@@ -277,22 +289,20 @@ func (s *Store) Register(req RegisterRequest) (Node, error) {
 	return node, nil
 }
 
-// Settle validates and accepts one settlement for (node, epoch). The node must
-// be registered, active and have positive stake; (node, epoch) must be unique;
-// all numeric fields must be non-negative; and the client signature must
-// verify. When the store has an auditor pin, a valid signed PASS audit report
-// whose session and totals match this settlement is also required. The report
-// itself is discarded; only its hash is stored in the Settlement. The amount is
+// Settle validates and accepts one settlement for (session, node, epoch). The
+// node must be registered, active and have positive stake; the epoch must be
+// positive; (session, node, epoch) must be unique; an audit report must be
+// present, signed by the provisioned auditor, single-use, and must bind the
+// same client/node/epoch/session/grant_hash/claim_hash and paid totals as this
+// request; the amount must be exactly bytes * node.Price; all numeric fields
+// must be non-negative; and the client signature must verify. The report itself
+// is discarded; only its hash is stored in the Settlement. The amount is
 // credited to the node's Earned counter.
 func (s *Store) Settle(req SettleRequest) (Settlement, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if err := validateSettle(req); err != nil {
-		return Settlement{}, err
-	}
-	auditHash, err := s.checkAudit(req)
-	if err != nil {
 		return Settlement{}, err
 	}
 
@@ -304,11 +314,26 @@ func (s *Store) Settle(req SettleRequest) (Settlement, error) {
 	if !node.Active || node.Stake <= 0 {
 		return Settlement{}, fmt.Errorf("%w: %q", ErrInactiveNode, req.Node)
 	}
+	auditHash, err := s.checkAudit(req)
+	if err != nil {
+		return Settlement{}, err
+	}
+
 	for _, existing := range next.Settlements {
-		if existing.Node == req.Node && existing.Epoch == req.Epoch {
-			return Settlement{}, fmt.Errorf("%w: node=%s epoch=%d",
-				ErrDuplicateEpoch, req.Node, req.Epoch)
+		if existing.Session == req.Session && existing.Node == req.Node && existing.Epoch == req.Epoch {
+			return Settlement{}, fmt.Errorf("%w: session=%s node=%s epoch=%d",
+				ErrDuplicateEpoch, req.Session, req.Node, req.Epoch)
 		}
+	}
+
+	// The chain, not the client or the auditor, owns the price relation.
+	if req.Bytes != 0 && node.Price > maxInt64/req.Bytes {
+		return Settlement{}, fmt.Errorf("%w: amount multiplication", ErrOverflow)
+	}
+	wantAmount := req.Bytes * node.Price
+	if req.Amount != wantAmount {
+		return Settlement{}, fmt.Errorf("%w: amount=%d bytes=%d price=%d want=%d",
+			ErrAmountMismatch, req.Amount, req.Bytes, node.Price, wantAmount)
 	}
 	if req.Amount > maxInt64-node.Earned {
 		return Settlement{}, fmt.Errorf("%w: node earned", ErrOverflow)
@@ -349,69 +374,68 @@ func (s *Store) Snapshot() State {
 	return s.state.clone()
 }
 
-// checkAudit authenticates the optional audit reference attached to a
+// checkAudit authenticates the mandatory audit report attached to a
 // settlement and returns the audit hash to persist. It is called with the
 // store lock held.
 //
-// Rules:
-//   - auditor pinned: a full report is required; it must verify under the pin,
-//     pass the report consistency checks, name this settlement's session, and
-//     carry exactly the settled bytes/packets. The client must also have signed
-//     the matching AuditHash.
-//   - no auditor pinned (historic mode): a settlement without audit remains
-//     valid. If a report is supplied it must still be self-consistent, but its
-//     key is only the embedded one, not an authenticated trust anchor. A bare
-//     AuditHash is accepted as an opaque client-signed reference.
+// Rules (all fail closed):
+//   - an auditor trust anchor must be configured;
+//   - a full report is required;
+//   - it must verify under the pinned key and pass the report consistency
+//     checks;
+//   - it must name exactly this settlement's session, client, node and epoch;
+//   - it must carry exactly this settlement's grant_hash and claim_hash;
+//   - its paid bytes/packets and report totals must equal the settled
+//     bytes/packets;
+//   - the client must have signed the matching AuditHash;
+//   - the report hash must not have been used by any earlier settlement.
 func (s *Store) checkAudit(req SettleRequest) (string, error) {
+	if len(s.auditorPub) == 0 {
+		return "", fmt.Errorf("%w: no auditor trust anchor configured; settlement fails closed",
+			ErrAuditRequired)
+	}
 	if req.Audit == nil {
-		if len(s.auditorPub) != 0 {
-			return "", fmt.Errorf("%w: an auditor public key is configured", ErrAuditRequired)
-		}
-		if req.AuditHash == "" {
-			return "", nil
-		}
-		if !linkmeter.IsAuditHash(req.AuditHash) {
-			return "", fmt.Errorf("%w: audit_hash must be %d lowercase hex characters",
-				ErrInvalidRequest, 64)
-		}
-		return req.AuditHash, nil
+		return "", fmt.Errorf("%w: a signed auditor report is mandatory", ErrAuditRequired)
 	}
 
 	report := *req.Audit
-	pub := s.auditorPub
-	if len(pub) == 0 {
-		// No provisioned trust anchor: the report can be checked for internal
-		// consistency, but chaind cannot prove who the auditor is. Do not
-		// pretend this is the authoritative mode.
-		if len(report.AuditorPub) != ed25519.PublicKeySize {
-			return "", fmt.Errorf("%w: auditor_pub must be %d bytes", ErrBadAudit, ed25519.PublicKeySize)
-		}
-		pub = ed25519.PublicKey(report.AuditorPub)
-	}
-	if err := report.Verify(pub); err != nil {
+	if err := report.Verify(s.auditorPub); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBadAudit, err)
 	}
 	if err := report.CheckConsistency(); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBadAudit, err)
 	}
-	if report.Session != req.Session {
-		return "", fmt.Errorf("%w: report session %q, settlement session %q",
-			ErrAuditMismatch, report.Session, req.Session)
+	if report.Session != req.Session || report.Client != req.Client ||
+		report.Node != req.Node || report.Epoch != req.Epoch {
+		return "", fmt.Errorf("%w: report session=%q client=%q node=%q epoch=%d, settlement session=%q client=%q node=%q epoch=%d",
+			ErrAuditMismatch,
+			report.Session, report.Client, report.Node, report.Epoch,
+			req.Session, req.Client, req.Node, req.Epoch)
 	}
-	if report.Totals.Bytes != req.Bytes || report.Totals.Packets != req.Packets {
-		return "", fmt.Errorf("%w: report totals bytes=%d packets=%d, settlement bytes=%d packets=%d",
-			ErrAuditMismatch, report.Totals.Bytes, report.Totals.Packets, req.Bytes, req.Packets)
+	if report.GrantHash != req.GrantHash || report.ClaimHash != req.ClaimHash {
+		return "", fmt.Errorf("%w: report grant_hash=%q claim_hash=%q, settlement grant_hash=%q claim_hash=%q",
+			ErrAuditMismatch, report.GrantHash, report.ClaimHash, req.GrantHash, req.ClaimHash)
+	}
+	if report.PaidBytes != req.Bytes || report.PaidPackets != req.Packets ||
+		report.Totals.Bytes != req.Bytes || report.Totals.Packets != req.Packets {
+		return "", fmt.Errorf("%w: report paid bytes=%d packets=%d totals bytes=%d packets=%d, settlement bytes=%d packets=%d",
+			ErrAuditMismatch, report.PaidBytes, report.PaidPackets,
+			report.Totals.Bytes, report.Totals.Packets, req.Bytes, req.Packets)
 	}
 	hash, err := report.Hash()
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBadAudit, err)
 	}
 	if req.AuditHash == "" {
-		if len(s.auditorPub) != 0 {
-			return "", fmt.Errorf("%w: audit_hash is required with an audit report", ErrAuditMismatch)
-		}
-	} else if req.AuditHash != hash {
+		return "", fmt.Errorf("%w: audit_hash is required with an audit report", ErrAuditMismatch)
+	}
+	if req.AuditHash != hash {
 		return "", fmt.Errorf("%w: audit_hash %q, report hash %q", ErrAuditMismatch, req.AuditHash, hash)
+	}
+	for _, existing := range s.state.Settlements {
+		if existing.AuditHash != "" && existing.AuditHash == hash {
+			return "", fmt.Errorf("%w: audit_hash %s", ErrAuditReused, hash)
+		}
 	}
 	return hash, nil
 }
@@ -442,9 +466,16 @@ func validateSettle(req SettleRequest) error {
 	if req.Session == "" || req.Client == "" || req.Node == "" {
 		return fmt.Errorf("%w: session, client and node are required", ErrInvalidRequest)
 	}
-	if req.Epoch < 0 || req.Bytes < 0 || req.Packets < 0 || req.Amount < 0 {
-		return fmt.Errorf("%w: epoch=%d bytes=%d packets=%d amount=%d",
-			ErrNegativeValue, req.Epoch, req.Bytes, req.Packets, req.Amount)
+	if req.Epoch <= 0 {
+		return fmt.Errorf("%w: epoch=%d", ErrInvalidEpoch, req.Epoch)
+	}
+	if req.Bytes < 0 || req.Packets < 0 || req.Amount < 0 {
+		return fmt.Errorf("%w: bytes=%d packets=%d amount=%d",
+			ErrNegativeValue, req.Bytes, req.Packets, req.Amount)
+	}
+	if !linkmeter.IsAuditHash(req.GrantHash) || !linkmeter.IsAuditHash(req.ClaimHash) {
+		return fmt.Errorf("%w: grant_hash and claim_hash must be %d lowercase hex characters",
+			ErrInvalidRequest, 64)
 	}
 	if len(req.Pub) != ed25519.PublicKeySize || len(req.Sig) != ed25519.SignatureSize {
 		return fmt.Errorf("%w: bad key or signature size", ErrBadSignature)

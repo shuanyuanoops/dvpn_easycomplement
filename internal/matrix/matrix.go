@@ -1,6 +1,8 @@
 package matrix
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -102,8 +104,15 @@ func ReadRelay(path string) (RelayFile, error) {
 	if !r.IsExit() && len(r.ExitPriv) != 0 {
 		return r, errors.New("matrix: non-exit relay carries a payload key")
 	}
-	if len(r.ReceiptPriv) != 32 || len(r.ReceiptPub) != 32 {
+	if len(r.ReceiptPriv) != ed25519.SeedSize || len(r.ReceiptPub) != ed25519.PublicKeySize {
 		return r, errors.New("matrix: relay file lacks its Ed25519 receipt key")
+	}
+	// The published receipt public key must be the one derived from the local
+	// seed. Otherwise the claim (which names ReceiptPub) and the receipts
+	// (signed with the seed's key) would disagree and the audit would fail.
+	derived := ed25519.NewKeyFromSeed(r.ReceiptPriv).Public().(ed25519.PublicKey)
+	if !bytes.Equal(derived, r.ReceiptPub) {
+		return r, errors.New("matrix: relay receipt_pub does not match receipt_priv")
 	}
 	if len(r.PrevReceiptPub) != 32 {
 		return r, errors.New("matrix: relay file lacks the upstream receipt public key")

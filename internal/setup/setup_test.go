@@ -290,3 +290,132 @@ func TestReceiptKeysInPublicMetadataAndRuntimeViews(t *testing.T) {
 		}
 	}
 }
+
+func relayPublic(pub byte, as string, stake uint64, maxPaths int) Public {
+	return Public{
+		Pub: bytes.Repeat([]byte{pub}, 32),
+		RelayMeta: RelayMeta{
+			AS: as, Online: true, Stake: stake, MaxPaths: maxPaths,
+		},
+	}
+}
+
+func clientPublic(pub byte) Public {
+	return Public{Pub: bytes.Repeat([]byte{pub}, 32), Client: true}
+}
+
+func TestPublicRelayMetadataJSONRoundTrip(t *testing.T) {
+	in := relayPublic(0xa1, "AS7", 1234, 5)
+	in.MaxBytes = 4096
+	in.Price = 9
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The metadata must be plaintext at the top level, next to the pub, not
+	// nested or encrypted.
+	for _, want := range []string{`"as":"AS7"`, `"online":true`, `"stake":1234`, `"max_paths":5`, `"max_bytes":4096`, `"price":9`} {
+		if !bytes.Contains(b, []byte(want)) {
+			t.Fatalf("public metadata JSON %s lacks %s", b, want)
+		}
+	}
+	var out Public
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.AS != in.AS || out.Online != in.Online || out.Stake != in.Stake ||
+		out.MaxPaths != in.MaxPaths || out.MaxBytes != in.MaxBytes || out.Price != in.Price {
+		t.Fatalf("metadata round trip: got %+v want %+v", out, in)
+	}
+	if !out.RelayInfo().Eligible(1000) {
+		t.Fatal("round-tripped relay metadata is not eligible")
+	}
+}
+
+func TestBuildMatrixConstrainedFiltersAndPublishesEvidence(t *testing.T) {
+	offline := relayPublic(0xb1, "AS4", 1000, 4)
+	offline.Online = false
+	lowStake := relayPublic(0xb2, "AS5", 10, 4)
+	pubs := []Public{
+		clientPublic(0xc1),
+		relayPublic(0xd1, "AS1", 1000, 4),
+		relayPublic(0xd2, "AS2", 1000, 4),
+		relayPublic(0xd3, "AS3", 1000, 4),
+		offline,
+		lowStake,
+	}
+	m, report, err := BuildMatrixConstrained(pubs, [32]byte{1, 2, 3}, torpath.SelectionConstraints{
+		MinStake: 1000,
+		ReuseCap: 1,
+	})
+	if err != nil {
+		t.Fatalf("BuildMatrixConstrained: %v", err)
+	}
+	if report.Offline != 1 || report.LowStake != 1 || report.Eligible != 3 {
+		t.Fatalf("report=%+v", report)
+	}
+	if len(m.Rows) != 1 {
+		t.Fatalf("rows=%d", len(m.Rows))
+	}
+	row := m.Rows[0]
+	allowed := map[string]string{
+		string(pubs[1].Pub): "AS1",
+		string(pubs[2].Pub): "AS2",
+		string(pubs[3].Pub): "AS3",
+	}
+	seenAS := map[string]bool{}
+	for _, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
+		as, ok := allowed[string(pub)]
+		if !ok {
+			t.Fatalf("ineligible relay %x selected", pub)
+		}
+		if seenAS[as] {
+			t.Fatalf("AS %s repeated", as)
+		}
+		seenAS[as] = true
+	}
+	if len(m.Relays) != 5 {
+		t.Fatalf("matrix evidence keeps %d relay records, want all 5 candidates", len(m.Relays))
+	}
+
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"relay_metadata"`)) || !bytes.Contains(b, []byte(`"relay_selection"`)) {
+		t.Fatalf("published matrix lacks selection evidence: %s", b)
+	}
+	var got Matrix
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Relays) != 5 {
+		t.Fatalf("unmarshalled matrix has %d relay records", len(got.Relays))
+	}
+	if got.Selection == nil || got.Selection.ReuseCap != 1 || got.Selection.Eligible != 3 {
+		t.Fatalf("unmarshalled selection evidence: %+v", got.Selection)
+	}
+	foundOnline := false
+	for _, r := range got.Relays {
+		if !r.Client && r.AS == "AS4" && !r.Online {
+			foundOnline = true
+		}
+	}
+	if !foundOnline {
+		t.Fatal("matrix evidence lost the offline relay flag")
+	}
+}
+
+func TestBuildMatrixConstrainedInsufficientCandidates(t *testing.T) {
+	pubs := []Public{
+		clientPublic(0xe1),
+		relayPublic(0xe2, "AS1", 1000, 4),
+		relayPublic(0xe3, "AS2", 1000, 4),
+	}
+	if _, _, err := BuildMatrixConstrained(pubs, [32]byte{1}, torpath.SelectionConstraints{
+		MinStake: 1000,
+		ReuseCap: 2,
+	}); err == nil {
+		t.Fatal("BuildMatrixConstrained accepted only two eligible relays")
+	}
+}

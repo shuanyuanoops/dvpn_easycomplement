@@ -54,11 +54,23 @@ func settleRequest(clientPriv ed25519.PrivateKey, node string, epoch int64) chai
 	return req
 }
 
-// auditReport builds a validly signed auditor report with three continuous
-// links and the requested totals. It is a report constructor, not a ledger
-// verifier: the chain tests exercise the chain's audit gate, while
-// internal/linkmeter tests cover real ledger verification.
-func auditReport(t *testing.T, session string, auditor ed25519.PrivateKey, bytes, packets int64) (*linkmeter.AuditReport, string) {
+// auditedStore creates a store with a provisioned auditor trust anchor. Every
+// settlement now needs a report signed by the returned private key.
+func auditedStore(t *testing.T, path string) (*chainstore.Store, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv := newKey(t)
+	store, err := chainstore.OpenWithOptions(path, chainstore.Options{AuditorPub: pub})
+	if err != nil {
+		t.Fatalf("open audited store: %v", err)
+	}
+	return store, priv
+}
+
+// reportFor builds a validly signed auditor report with three continuous links
+// and exactly the requested identity and totals. It is a report constructor,
+// not a ledger verifier: chainstore tests exercise the chain's audit gate,
+// while internal/linkmeter tests cover real ledger verification.
+func reportFor(t *testing.T, session, client, node string, epoch int64, grantHash, claimHash string, bytes, packets int64, auditor ed25519.PrivateKey) (*linkmeter.AuditReport, string) {
 	t.Helper()
 	var keys [4]linkmeter.Key
 	for i := range keys {
@@ -84,14 +96,19 @@ func auditReport(t *testing.T, session string, auditor ed25519.PrivateKey, bytes
 		}
 	}
 	report := &linkmeter.AuditReport{
-		Version:   linkmeter.AuditVersion,
-		Session:   session,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Status:    linkmeter.AuditPass,
-		Links:     links,
-		Totals: linkmeter.AuditTotals{
-			Bytes: bytes, Packets: packets, Count: packets, Match: true,
-		},
+		Version:     linkmeter.AuditVersion,
+		Session:     session,
+		Client:      client,
+		Node:        node,
+		Epoch:       epoch,
+		GrantHash:   grantHash,
+		ClaimHash:   claimHash,
+		Timestamp:   time.Now().UTC().Format(time.RFC3339),
+		Status:      linkmeter.AuditPass,
+		Links:       links,
+		Totals:      linkmeter.AuditTotals{Bytes: bytes, Packets: packets, Count: packets, Match: true},
+		PaidBytes:   bytes,
+		PaidPackets: packets,
 	}
 	if err := report.Sign(auditor); err != nil {
 		t.Fatalf("sign audit report: %v", err)
@@ -104,6 +121,19 @@ func auditReport(t *testing.T, session string, auditor ed25519.PrivateKey, bytes
 		t.Fatalf("test audit report is inconsistent: %v", err)
 	}
 	return report, hash
+}
+
+func reportForRequest(t *testing.T, req chainstore.SettleRequest, auditor ed25519.PrivateKey) (*linkmeter.AuditReport, string) {
+	t.Helper()
+	return reportFor(t, req.Session, req.Client, req.Node, req.Epoch,
+		req.GrantHash, req.ClaimHash, req.Bytes, req.Packets, auditor)
+}
+
+func attachAudit(t *testing.T, req *chainstore.SettleRequest, clientPriv, auditor ed25519.PrivateKey) {
+	t.Helper()
+	report, hash := reportForRequest(t, *req, auditor)
+	req.Audit, req.AuditHash = report, hash
+	chainstore.SignSettle(req, clientPriv)
 }
 
 func TestRegisterValid(t *testing.T) {
@@ -193,10 +223,7 @@ func TestRegisterStakeTooLow(t *testing.T) {
 }
 
 func TestSettleValid(t *testing.T) {
-	store, err := chainstore.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, auditorPriv := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatalf("register: %v", err)
@@ -204,6 +231,7 @@ func TestSettleValid(t *testing.T) {
 
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &req, clientPriv, auditorPriv)
 	settlement, err := store.Settle(req)
 	if err != nil {
 		t.Fatalf("settle: %v", err)
@@ -212,7 +240,7 @@ func TestSettleValid(t *testing.T) {
 		settlement.Node != req.Node || settlement.Epoch != req.Epoch ||
 		settlement.Bytes != req.Bytes || settlement.Packets != req.Packets ||
 		settlement.Amount != req.Amount || settlement.GrantHash != req.GrantHash ||
-		settlement.ClaimHash != req.ClaimHash {
+		settlement.ClaimHash != req.ClaimHash || settlement.AuditHash != req.AuditHash {
 		t.Fatalf("unexpected settlement: %+v", settlement)
 	}
 
@@ -231,23 +259,46 @@ func TestSettleValid(t *testing.T) {
 	}
 }
 
-func TestSettleDuplicateEpoch(t *testing.T) {
-	store, err := chainstore.Open("")
-	if err != nil {
+// The same audit report hash is single-use. Replaying the exact request must
+// fail even before the (session,node,epoch) uniqueness check is considered.
+func TestSettleRejectsAuditReplay(t *testing.T) {
+	store, auditorPriv := auditedStore(t, "")
+	_, nodePriv := newKey(t)
+	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatal(err)
 	}
+	_, clientPriv := newKey(t)
+	req := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &req, clientPriv, auditorPriv)
+	if _, err := store.Settle(req); err != nil {
+		t.Fatalf("first settle: %v", err)
+	}
+	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAuditReused) {
+		t.Fatalf("replayed audit error = %v, want ErrAuditReused", err)
+	}
+	state := store.Snapshot()
+	if len(state.Settlements) != 1 || state.Paid != 4096 {
+		t.Fatalf("replay changed state: %+v", state)
+	}
+}
+
+// (session,node,epoch) is unique. A second settlement with the same triple but
+// a freshly signed report is rejected as a duplicate epoch.
+func TestSettleDuplicateEpoch(t *testing.T) {
+	store, auditorPriv := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	_, clientPriv := newKey(t)
-	if _, err := store.Settle(settleRequest(clientPriv, "exit-0", 7)); err != nil {
+	first := settleRequest(clientPriv, "exit-0", 7)
+	attachAudit(t, &first, clientPriv, auditorPriv)
+	if _, err := store.Settle(first); err != nil {
 		t.Fatalf("first settle: %v", err)
 	}
 
 	again := settleRequest(clientPriv, "exit-0", 7)
-	again.Session = "another-session"
-	chainstore.SignSettle(&again, clientPriv)
+	attachAudit(t, &again, clientPriv, auditorPriv)
 	if _, err := store.Settle(again); !errors.Is(err, chainstore.ErrDuplicateEpoch) {
 		t.Fatalf("duplicate epoch error = %v, want ErrDuplicateEpoch", err)
 	}
@@ -255,6 +306,31 @@ func TestSettleDuplicateEpoch(t *testing.T) {
 	state := store.Snapshot()
 	if len(state.Settlements) != 1 || state.Nodes["exit-0"].Earned != 4096 || state.Paid != 4096 {
 		t.Fatalf("duplicate epoch changed state: %+v", state)
+	}
+}
+
+// A fresh epoch/session is a different uniqueness key and is accepted only
+// with its own fresh audit report.
+func TestSettleDifferentSessionIsDistinct(t *testing.T) {
+	store, auditorPriv := auditedStore(t, "")
+	_, nodePriv := newKey(t)
+	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv := newKey(t)
+	first := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &first, clientPriv, auditorPriv)
+	if _, err := store.Settle(first); err != nil {
+		t.Fatalf("first settle: %v", err)
+	}
+	second := settleRequest(clientPriv, "exit-0", 1)
+	second.Session = "another-session"
+	attachAudit(t, &second, clientPriv, auditorPriv)
+	if _, err := store.Settle(second); err != nil {
+		t.Fatalf("distinct session rejected: %v", err)
+	}
+	if state := store.Snapshot(); len(state.Settlements) != 2 {
+		t.Fatalf("settlements = %d, want 2", len(state.Settlements))
 	}
 }
 
@@ -270,10 +346,7 @@ func TestSettleUnknownNode(t *testing.T) {
 }
 
 func TestSettleBadClientSignature(t *testing.T) {
-	store, err := chainstore.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, _ := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatalf("register: %v", err)
@@ -289,12 +362,51 @@ func TestSettleBadClientSignature(t *testing.T) {
 	}
 }
 
-func TestSettleRequiresValidAuditReport(t *testing.T) {
-	auditorPub, auditorPriv := newKey(t)
-	store, err := chainstore.OpenWithOptions("", chainstore.Options{AuditorPub: auditorPub})
-	if err != nil {
+func TestSettleAmountPriceMismatch(t *testing.T) {
+	store, auditorPriv := auditedStore(t, "")
+	_, nodePriv := newKey(t)
+	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatal(err)
 	}
+	_, clientPriv := newKey(t)
+	for _, amount := range []int64{4095, 4097, 0} {
+		req := settleRequest(clientPriv, "exit-0", 1)
+		req.Amount = amount
+		attachAudit(t, &req, clientPriv, auditorPriv)
+		if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAmountMismatch) {
+			t.Fatalf("amount=%d error = %v, want ErrAmountMismatch", amount, err)
+		}
+	}
+	if state := store.Snapshot(); len(state.Settlements) != 0 || state.Paid != 0 {
+		t.Fatalf("amount mismatch changed state: %+v", state)
+	}
+}
+
+func TestSettleEpochMustBePositive(t *testing.T) {
+	store, _ := auditedStore(t, "")
+	_, nodePriv := newKey(t)
+	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv := newKey(t)
+	for _, epoch := range []int64{0, -1} {
+		// validateSettle rejects the epoch before the audit check, so no
+		// report is needed here.
+		req := chainstore.SettleRequest{
+			Session: "session-exit-0", Client: "client-1", Node: "exit-0",
+			Epoch: epoch, Bytes: 2048, Packets: 16, Amount: 4096,
+			GrantHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ClaimHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		}
+		chainstore.SignSettle(&req, clientPriv)
+		if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrInvalidEpoch) {
+			t.Fatalf("epoch=%d error = %v, want ErrInvalidEpoch", epoch, err)
+		}
+	}
+}
+
+func TestSettleRequiresValidAuditReport(t *testing.T) {
+	store, auditorPriv := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatal(err)
@@ -302,7 +414,7 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 	_, clientPriv := newKey(t)
 	session := "session-exit-0"
 
-	// No report at all: rejected because the store has a provisioned auditor.
+	// No report at all: rejected because every settlement is audit-gated.
 	missing := settleRequest(clientPriv, "exit-0", 1)
 	if _, err := store.Settle(missing); !errors.Is(err, chainstore.ErrAuditRequired) {
 		t.Fatalf("missing audit error = %v, want ErrAuditRequired", err)
@@ -310,7 +422,9 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 
 	// Report signed by a different key must not pass the pinned auditor.
 	_, otherPriv := newKey(t)
-	wrongSigner, wrongHash := auditReport(t, session, otherPriv, 2048, 16)
+	wrongSigner, wrongHash := reportFor(t, session, "client-1", "exit-0", 1,
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2048, 16, otherPriv)
 	req := settleRequest(clientPriv, "exit-0", 1)
 	req.Audit, req.AuditHash = wrongSigner, wrongHash
 	chainstore.SignSettle(&req, clientPriv)
@@ -319,7 +433,9 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 	}
 
 	// Right auditor, wrong session.
-	wrongSession, wrongSessionHash := auditReport(t, "another-session", auditorPriv, 2048, 16)
+	wrongSession, wrongSessionHash := reportFor(t, "another-session", "client-1", "exit-0", 1,
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2048, 16, auditorPriv)
 	req = settleRequest(clientPriv, "exit-0", 1)
 	req.Audit, req.AuditHash = wrongSession, wrongSessionHash
 	chainstore.SignSettle(&req, clientPriv)
@@ -327,8 +443,44 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 		t.Fatalf("wrong session error = %v, want ErrAuditMismatch", err)
 	}
 
+	// Right auditor and session, but wrong client/node/epoch.
+	for name, mutate := range map[string]func(*linkmeter.AuditReport){
+		"client": func(r *linkmeter.AuditReport) { r.Client = "other" },
+		"node":   func(r *linkmeter.AuditReport) { r.Node = "other" },
+		"epoch":  func(r *linkmeter.AuditReport) { r.Epoch = 2 },
+	} {
+		rep, h := reportForRequest(t, settleRequest(clientPriv, "exit-0", 1), auditorPriv)
+		mutate(rep)
+		if err := rep.Sign(auditorPriv); err != nil {
+			t.Fatal(err)
+		}
+		h, err := rep.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = settleRequest(clientPriv, "exit-0", 1)
+		req.Audit, req.AuditHash = rep, h
+		chainstore.SignSettle(&req, clientPriv)
+		if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAuditMismatch) {
+			t.Fatalf("%s mismatch error = %v, want ErrAuditMismatch", name, err)
+		}
+	}
+
+	// Right auditor and identity, wrong grant/claim hash.
+	wrongHashes, wrongHashesHash := reportFor(t, session, "client-1", "exit-0", 1,
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", 2048, 16, auditorPriv)
+	req = settleRequest(clientPriv, "exit-0", 1)
+	req.Audit, req.AuditHash = wrongHashes, wrongHashesHash
+	chainstore.SignSettle(&req, clientPriv)
+	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAuditMismatch) {
+		t.Fatalf("wrong hashes error = %v, want ErrAuditMismatch", err)
+	}
+
 	// Right auditor and session, but its totals do not match the settlement.
-	wrongTotals, wrongTotalsHash := auditReport(t, session, auditorPriv, 2047, 16)
+	wrongTotals, wrongTotalsHash := reportFor(t, session, "client-1", "exit-0", 1,
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2047, 16, auditorPriv)
 	req = settleRequest(clientPriv, "exit-0", 1)
 	req.Audit, req.AuditHash = wrongTotals, wrongTotalsHash
 	chainstore.SignSettle(&req, clientPriv)
@@ -337,7 +489,7 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 	}
 
 	// A valid report with the wrong hash reference is rejected.
-	good, goodHash := auditReport(t, session, auditorPriv, 2048, 16)
+	good, goodHash := reportForRequest(t, settleRequest(clientPriv, "exit-0", 1), auditorPriv)
 	req = settleRequest(clientPriv, "exit-0", 1)
 	req.Audit = good
 	req.AuditHash = strings.Repeat("a", 64)
@@ -396,21 +548,41 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 		t.Fatalf("rejected settlements changed state: %+v", state)
 	}
 
-	// A valid report with matching session, totals and hash is accepted.
+	// A valid report with matching identity, hashes, totals and audit hash is
+	// accepted.
 	req = settleRequest(clientPriv, "exit-0", 1)
-	req.Audit, req.AuditHash = good, goodHash
-	chainstore.SignSettle(&req, clientPriv)
+	attachAudit(t, &req, clientPriv, auditorPriv)
 	settlement, err := store.Settle(req)
 	if err != nil {
 		t.Fatalf("settle with valid audit: %v", err)
 	}
-	if settlement.AuditHash != goodHash {
-		t.Fatalf("settlement audit hash = %q, want %q", settlement.AuditHash, goodHash)
+	if settlement.AuditHash != req.AuditHash {
+		t.Fatalf("settlement audit hash = %q, want %q", settlement.AuditHash, req.AuditHash)
 	}
 	state := store.Snapshot()
-	if len(state.Settlements) != 1 || state.Settlements[0].AuditHash != goodHash ||
+	if len(state.Settlements) != 1 || state.Settlements[0].AuditHash != req.AuditHash ||
 		state.Paid != 4096 || state.Nodes["exit-0"].Earned != 4096 {
 		t.Fatalf("unexpected state after audited settle: %+v", state)
+	}
+}
+
+// A store without an auditor pin must refuse every settlement rather than fall
+// back to the embedded report key.
+func TestSettleFailsClosedWithoutAuditor(t *testing.T) {
+	store, err := chainstore.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, nodePriv := newKey(t)
+	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv := newKey(t)
+	_, auditorPriv := newKey(t)
+	req := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &req, clientPriv, auditorPriv)
+	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAuditRequired) {
+		t.Fatalf("no-anchor store error = %v, want ErrAuditRequired", err)
 	}
 }
 
@@ -428,13 +600,12 @@ func TestAuditGatedSettlementPersistsOnlyHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, clientPriv := newKey(t)
-	report, hash := auditReport(t, "session-exit-0", auditorPriv, 2048, 16)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	req.Audit, req.AuditHash = report, hash
-	chainstore.SignSettle(&req, clientPriv)
+	attachAudit(t, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
+	hash := req.AuditHash
 
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -467,42 +638,39 @@ func TestAuditGatedSettlementPersistsOnlyHash(t *testing.T) {
 	if _, err := reloaded.Settle(noAudit); !errors.Is(err, chainstore.ErrAuditRequired) {
 		t.Fatalf("reloaded store accepted missing audit: %v", err)
 	}
-}
 
-func TestSettleWithoutAuditStillWorksWhenNotConfigured(t *testing.T) {
-	store, err := chainstore.Open("")
+	// The same audit hash cannot be consumed twice; a state file with a
+	// duplicate audit hash is rejected at load time.
+	var state chainstore.State
+	if err := json.Unmarshal(b, &state); err != nil {
+		t.Fatal(err)
+	}
+	state.Settlements = append(state.Settlements, state.Settlements[0])
+	state.Settlements[1].Session = "state-file-replay"
+	dup, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, nodePriv := newKey(t)
-	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
+	dupPath := filepath.Join(dir, "dup-state.json")
+	if err := os.WriteFile(dupPath, dup, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, clientPriv := newKey(t)
-	settlement, err := store.Settle(settleRequest(clientPriv, "exit-0", 1))
-	if err != nil {
-		t.Fatalf("historic settle without audit: %v", err)
-	}
-	if settlement.AuditHash != "" {
-		t.Fatalf("unexpected audit hash without audit: %q", settlement.AuditHash)
+	if _, err := chainstore.OpenWithOptions(dupPath, opts); err == nil {
+		t.Fatal("state file with a reused audit hash loaded")
 	}
 }
 
 func TestSettleNegativeValues(t *testing.T) {
-	store, err := chainstore.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, _ := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
-		t.Fatalf("register: %v", err)
+		t.Fatal(err)
 	}
 	_, clientPriv := newKey(t)
 	for _, mutate := range []func(*chainstore.SettleRequest){
 		func(r *chainstore.SettleRequest) { r.Bytes = -1 },
 		func(r *chainstore.SettleRequest) { r.Packets = -1 },
 		func(r *chainstore.SettleRequest) { r.Amount = -1 },
-		func(r *chainstore.SettleRequest) { r.Epoch = -1 },
 	} {
 		req := settleRequest(clientPriv, "exit-0", 1)
 		mutate(&req)
@@ -547,8 +715,10 @@ func TestSettleInactiveOrZeroStakeNode(t *testing.T) {
 func TestPersistenceReload(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
+	auditorPub, auditorPriv := newKey(t)
+	opts := chainstore.Options{AuditorPub: auditorPub}
 
-	store, err := chainstore.Open(path)
+	store, err := chainstore.OpenWithOptions(path, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -557,13 +727,15 @@ func TestPersistenceReload(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	_, clientPriv := newKey(t)
-	if _, err := store.Settle(settleRequest(clientPriv, "exit-0", 1)); err != nil {
+	first := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &first, clientPriv, auditorPriv)
+	if _, err := store.Settle(first); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
 	before := store.Snapshot()
 
 	// A restart is just reopening the same file in a fresh Store.
-	reloaded, err := chainstore.Open(path)
+	reloaded, err := chainstore.OpenWithOptions(path, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -587,8 +759,10 @@ func TestPersistenceReload(t *testing.T) {
 		t.Fatalf("unexpected reloaded totals: %+v", after)
 	}
 
-	// The reloaded store must still accept new writes.
-	if _, err := reloaded.Settle(settleRequest(clientPriv, "exit-0", 2)); err != nil {
+	// The reloaded store must still accept new audited writes.
+	second := settleRequest(clientPriv, "exit-0", 2)
+	attachAudit(t, &second, clientPriv, auditorPriv)
+	if _, err := reloaded.Settle(second); err != nil {
 		t.Fatalf("settle after reload: %v", err)
 	}
 
@@ -607,16 +781,15 @@ func TestPersistenceReload(t *testing.T) {
 // Ensure the public state JSON cannot contain request signatures or raw
 // grant/claim bodies; only the documented aggregate fields may appear.
 func TestSnapshotHasNoRawGrantOrSignatures(t *testing.T) {
-	store, err := chainstore.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, auditorPriv := auditedStore(t, "")
 	_, nodePriv := newKey(t)
 	if _, err := store.Register(registerRequest(t, nodePriv, "exit-0", 500)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	_, clientPriv := newKey(t)
-	if _, err := store.Settle(settleRequest(clientPriv, "exit-0", 1)); err != nil {
+	req := settleRequest(clientPriv, "exit-0", 1)
+	attachAudit(t, &req, clientPriv, auditorPriv)
+	if _, err := store.Settle(req); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
 	b, err := json.Marshal(store.Snapshot())
@@ -630,6 +803,11 @@ func TestSnapshotHasNoRawGrantOrSignatures(t *testing.T) {
 	for _, forbidden := range []string{"sig", "payload", "grant", "claim"} {
 		if _, ok := decoded[forbidden]; ok {
 			t.Fatalf("state exposes forbidden top-level field %q: %s", forbidden, b)
+		}
+	}
+	for _, forbidden := range []string{"auditor_sig", "sender_pub", "receiver_pub", `"audit":`} {
+		if strings.Contains(string(b), forbidden) {
+			t.Fatalf("state exposes raw audit field %q: %s", forbidden, b)
 		}
 	}
 	if _, ok := decoded["settlements"]; !ok {

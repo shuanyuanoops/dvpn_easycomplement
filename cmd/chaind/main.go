@@ -4,9 +4,10 @@
 // production. It exposes POST /register, POST /settle, GET /state and
 // GET /health, and optionally persists every accepted write to a JSON file.
 //
-// With -auditor-pub set to an Ed25519 auditor public key, POST /settle also
-// requires a signed PASS audit report whose session and totals match the
-// settlement. The report is verified and discarded; only its hash is stored.
+// -auditor-pub is mandatory: POST /settle always requires a signed PASS audit
+// report anchored to the client grant and exit claim. The report is verified
+// and discarded; only its hash is stored. Without a trust anchor chaind refuses
+// to start rather than silently accepting client-signature-only settlements.
 package main
 
 import (
@@ -29,17 +30,17 @@ import (
 func main() {
 	listen := flag.String("listen", "127.0.0.1:18080", "HTTP listen address")
 	statePath := flag.String("state", "", "JSON state file (empty = memory only)")
-	auditorPubPath := flag.String("auditor-pub", "", "hex Ed25519 auditor public key file; when set, POST /settle requires a signed PASS audit report")
+	auditorPubPath := flag.String("auditor-pub", "", "hex Ed25519 auditor public key file (required); POST /settle requires a signed PASS audit report")
 	flag.Parse()
 
-	opts := chainstore.Options{}
-	if *auditorPubPath != "" {
-		pub, err := loadAuditorPub(*auditorPubPath)
-		if err != nil {
-			log.Fatalf("chaind: %v", err)
-		}
-		opts.AuditorPub = pub
+	if *auditorPubPath == "" {
+		log.Fatalf("chaind: -auditor-pub is required; settlement fails closed without a provisioned audit trust anchor")
 	}
+	pub, err := loadAuditorPub(*auditorPubPath)
+	if err != nil {
+		log.Fatalf("chaind: %v", err)
+	}
+	opts := chainstore.Options{AuditorPub: pub}
 	store, err := chainstore.OpenWithOptions(*statePath, opts)
 	if err != nil {
 		log.Fatalf("chaind: %v", err)
@@ -52,11 +53,7 @@ func main() {
 			*statePath, len(snapshot.Nodes), len(snapshot.Settlements),
 			snapshot.Paid, snapshot.Treasury)
 	}
-	if store.AuditRequired() {
-		log.Printf("chaind: settlement audit required (auditor_pub=%x)", opts.AuditorPub)
-	} else {
-		log.Printf("chaind: settlement audit not configured; client signature only (backward-compatible mode)")
-	}
+	log.Printf("chaind: settlement audit required (auditor_pub=%x)", opts.AuditorPub)
 
 	srv := &http.Server{
 		Addr:              *listen,

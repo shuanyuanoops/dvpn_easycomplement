@@ -30,7 +30,7 @@ go test ./...
 
 ## 当前实现
 
-- **DKG**：3 个 AS，Pedersen DKG，threshold=2（`internal/threshold`，kyber）。
+- **DKG**：3 个独立 `asnode`，Pedersen DKG 2-of-3；`publish` 只拿 public DKG，通过两个 AS 的 HTTP partial + DLEQ 解密；独立 `verifier` 验 DLEQ/Neff/矩阵。
 - **提交加密**：participant 把临时 X25519 公钥拆成两段，用门限公钥做
   ElGamal 加密；DHT 里只有随机 token 和密文，没有 id。
 - **Neff shuffle**：`SequencesShuffle` 对两段做同一置换，prover/verifier
@@ -64,10 +64,12 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 ## 已知限制
 
 - DKG 是**进程内模拟**：`dkg.json` 里包含全部 share；生产必须每个 AS 只拿自己的一份。
-- `publish` 仍在单进程里做 shuffle/解密/矩阵组装；证明已校验，但没有独立的公开 verifier 服务。
+- DKG 生成仍是进程内模拟；publish 不再读 share，但 AS `/partial` 无认证/TLS。
+- `verifier` 是独立进程，但 AS partial 的 2-of-3 信任假设仍是“最多一个 AS 合谋”。
 - TLS 只保护 client↔gateway；gateway→位置0、relay 之间仍是 UDP，payload 只有到 exit 的单层加密。
 - VCA 是虚拟 CA；client 用 leaf pin，不是公共 PKI；无 CRL/OCSP/轮换。
-- usage 只计 exit 方向 payload；SIGKILL 时最后一个 grant 可能晚一个周期。
+- usage 计 wire bytes（内部密文 cell），不是 IP payload；per-frame receipt，未批量。
+- 选路元数据未认证，relay 运行时拒绝/reroute 未接。
 - `chaind` 是单进程模拟账本，没有共识/出块/重组；不是真链。
 - DHT 不是完整 Kademlia；提交 token 仍可能按网络层关联。
 - `cmd/torpathsim` 是早期矩阵模拟，不是当前主路径。

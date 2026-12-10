@@ -18,6 +18,7 @@ import (
 
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
+	"dvpn-sim/internal/torpath"
 
 	"go.dedis.ch/kyber/v4"
 )
@@ -43,13 +44,28 @@ type decryptedBatch struct {
 	partials []threshold.ASPartialSet
 }
 
+// publishOptions carries the per-epoch relay selection rules. They are public
+// and are echoed by the matrix relay_metadata evidence (the metadata itself is
+// carried on each relay entry).
+type publishOptions struct {
+	MinStake uint64
+	ReuseCap int
+}
+
 // publishSchemeC is the Scheme C publisher. It loads only a public DKG file,
 // shuffles and proves the submission batches, fetches and verifies each AS's
 // /pub binding, and asks exactly two AS HTTP endpoints for partial decryptions
 // whose per-chunk DLEQ proofs it verifies before combining. It has no
 // share-file argument or fallback: the only DKG artifact it opens is the public
 // one via LoadPublicDKG.
-func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []string, asTimeout time.Duration) error {
+func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []string, asTimeout time.Duration, opts ...publishOptions) error {
+	opt := publishOptions{MinStake: torpath.DefaultMinStake, ReuseCap: torpath.DefaultReuseCap}
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.ReuseCap <= 0 {
+		return fmt.Errorf("scheme C: reuse cap must be positive, got %d", opt.ReuseCap)
+	}
 	suite := threshold.NewSuite()
 	pubDKG, err := threshold.LoadPublicDKG(dkgFile, suite)
 	if err != nil {
@@ -140,7 +156,18 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 				return nil, err
 			}
 			result.records = append(result.records, threshold.OutputRecord{Pub: raw, Client: clientClass})
-			result.pubs = append(result.pubs, setup.Public{Pub: raw, ReceiptPub: receiptPub, Client: clientClass})
+			pub := setup.Public{Pub: raw, ReceiptPub: receiptPub, Client: clientClass}
+			if !clientClass {
+				// Relay selection metadata is plaintext public metadata.
+				// Publish fails closed if it is missing or does not bind to
+				// the decrypted key.
+				meta, err := lookupRelayMeta(raw, dir, dht)
+				if err != nil {
+					return nil, err
+				}
+				pub.RelayMeta = meta.RelayMeta
+			}
+			result.pubs = append(result.pubs, pub)
 		}
 		return result, nil
 	}
@@ -165,7 +192,11 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 	h.Write(clientBatch.proof)
 	h.Write(relayBatch.proof)
 	copy(seed[:], h.Sum(nil))
-	m, err := buildCoveringMatrix(pubs, seed)
+	if err := checkRelayCandidates(relays.pubs, opt.MinStake); err != nil {
+		return err
+	}
+	constraints := torpath.SelectionConstraints{MinStake: opt.MinStake, ReuseCap: opt.ReuseCap}
+	m, selection, err := buildConstrainedCoveringMatrix(pubs, seed, constraints)
 	if err != nil {
 		return err
 	}
@@ -226,6 +257,9 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 		len(clients.records), len(relays.records), len(m.Rows))
 	fmt.Printf("scheme C publish: partial decryptions from AS %d and AS %d over HTTP; no share file read\n",
 		clients.partials[0].Index, clients.partials[1].Index)
+	fmt.Printf("scheme C publish: selection min_stake=%d reuse_cap=%d candidates=%d eligible=%d rejected(offline=%d low_stake=%d no_capacity=%d no_as=%d)\n",
+		selection.MinStake, selection.ReuseCap, selection.Candidates, selection.Eligible,
+		selection.Offline, selection.LowStake, selection.NoCapacity, selection.NoAS)
 	fmt.Printf("scheme C publish: evidence -> %s\n", publicationPath)
 	return nil
 }
@@ -254,6 +288,132 @@ func buildCoveringMatrix(pubs []setup.Public, base [32]byte) (*setup.Matrix, err
 		}
 	}
 	return nil, fmt.Errorf("scheme C: matrix builder did not use every decrypted pub after 256 seeds (too few clients for the relay count)")
+}
+
+// buildConstrainedCoveringMatrix applies the per-epoch selection rules and
+// then searches deterministic follow-up seeds until every decrypted pub appears
+// in the matrix. The verifier requires the matrix pub set to equal the decrypted
+// pub set, so coverage is mandatory; a constraints-only builder may leave an
+// eligible relay unused when there are fewer rows than relays. Failure is an
+// error, never a matrix with an omitted or duplicated relay.
+func buildConstrainedCoveringMatrix(pubs []setup.Public, base [32]byte, constraints torpath.SelectionConstraints) (*setup.Matrix, *torpath.SelectionReport, error) {
+	clients := 0
+	for _, p := range pubs {
+		if p.Client {
+			clients++
+		}
+	}
+	relays := len(pubs) - clients
+	if 3*clients < relays {
+		return nil, nil, fmt.Errorf("scheme C: %d clients give %d relay slots, cannot cover %d decrypted relays without dropping one",
+			clients, 3*clients, relays)
+	}
+	var lastReport *torpath.SelectionReport
+	for attempt := 0; attempt < 256; attempt++ {
+		seed := base
+		if attempt > 0 {
+			h := sha256.New()
+			h.Write(base[:])
+			h.Write([]byte{byte(attempt)})
+			copy(seed[:], h.Sum(nil))
+		}
+		m, report, err := setup.BuildMatrixConstrained(pubs, seed, constraints)
+		if err != nil {
+			return nil, nil, err
+		}
+		lastReport = report
+		if matrixCoversPubs(m, pubs) {
+			return m, report, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("scheme C: constrained matrix did not cover every decrypted pub after 256 seeds (eligible=%d, reuse_cap=%d; raise -reuse-cap or add clients)",
+		lastReport.Eligible, lastReport.ReuseCap)
+}
+
+// checkRelayCandidates fails the publish if any decrypted relay fails the
+// selection filter. The independent verifier (which this task must not modify)
+// requires every decrypted relay to appear in the matrix, so filtering an
+// ineligible relay out of the rows would produce a matrix the verifier rejects.
+// Fail closed here instead of silently using an offline/low-stake relay.
+func checkRelayCandidates(pubs []setup.Public, minStake uint64) error {
+	for _, p := range pubs {
+		if p.Client {
+			continue
+		}
+		switch {
+		case p.AS == "":
+			return fmt.Errorf("scheme C: relay %x has no AS metadata", p.Pub)
+		case !p.Online:
+			return fmt.Errorf("scheme C: relay %x is offline; the matrix verifier requires every decrypted relay, so publish cannot silently drop it", p.Pub)
+		case p.Stake < minStake:
+			return fmt.Errorf("scheme C: relay %x stake %d is below min-stake %d; publish cannot silently drop it because the verifier requires every decrypted relay",
+				p.Pub, p.Stake, minStake)
+		case !p.RelayInfo().HasCapacity():
+			return fmt.Errorf("scheme C: relay %x advertises no capacity (max_paths=0, max_bytes=0); publish cannot silently drop it because the verifier requires every decrypted relay", p.Pub)
+		}
+	}
+	return nil
+}
+
+// lookupRelayMeta finds the plaintext relay metadata for a decrypted X25519
+// key. It prefers the DHT "meta:<pub>" record and falls back to the local
+// pub-*.json files written by init. A record that exists but binds to a
+// different pub, or is malformed, is an error; only absence falls through.
+//
+// AUTHENTICITY LIMITATION: the record is self-asserted. Binding it to the
+// decrypted key only proves "this plaintext claims this key"; it does not prove
+// the AS, stake or capacity. Any DHT writer can replace meta:<pub> and any local
+// writer can edit pub-*.json. There is no chain registry integration in this
+// task, so publish is fail-closed on missing/malformed metadata but cannot
+// detect a well-formed lie.
+func lookupRelayMeta(pub []byte, dir, dht string) (setup.Public, error) {
+	if len(pub) != 32 {
+		return setup.Public{}, fmt.Errorf("scheme C: relay metadata key is %d bytes, want 32", len(pub))
+	}
+	if dht != "" {
+		if b, err := dhtGet("meta:"+hex.EncodeToString(pub), dht); err == nil {
+			var p setup.Public
+			if err := json.Unmarshal(b, &p); err != nil {
+				return setup.Public{}, fmt.Errorf("scheme C: relay metadata for %x: %w", pub, err)
+			}
+			if !bytes.Equal(p.Pub, pub) {
+				return setup.Public{}, fmt.Errorf("scheme C: relay metadata record names pub %x, want %x", p.Pub, pub)
+			}
+			if err := validateRelayMeta(p); err != nil {
+				return setup.Public{}, fmt.Errorf("scheme C: relay metadata for %x: %w", pub, err)
+			}
+			return p, nil
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "pub-*.json"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var p setup.Public
+		if err := json.Unmarshal(b, &p); err != nil {
+			continue
+		}
+		if !bytes.Equal(p.Pub, pub) {
+			continue
+		}
+		if err := validateRelayMeta(p); err != nil {
+			return setup.Public{}, fmt.Errorf("scheme C: relay metadata in %s: %w", filepath.Base(f), err)
+		}
+		return p, nil
+	}
+	return setup.Public{}, fmt.Errorf("scheme C: no public relay metadata for X25519 key %x (init publishes pub-*.json and DHT meta:<pub>)", pub)
+}
+
+func validateRelayMeta(p setup.Public) error {
+	if p.AS == "" {
+		return fmt.Errorf("empty AS")
+	}
+	if p.MaxPaths < 0 {
+		return fmt.Errorf("negative max_paths %d", p.MaxPaths)
+	}
+	return nil
 }
 
 func matrixCoversPubs(m *setup.Matrix, pubs []setup.Public) bool {

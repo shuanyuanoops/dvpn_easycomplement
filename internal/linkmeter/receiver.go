@@ -11,6 +11,7 @@ import (
 // lost ACK with a Query.
 type Receiver struct {
 	session   string
+	epoch     int64
 	position  int
 	linkID    string
 	key       Key
@@ -21,11 +22,16 @@ type Receiver struct {
 	order []uint64
 }
 
-// NewReceiver builds the receiver side of link session/position. senderPub is
-// the upstream sender's receipt public key, which is named inside each receipt.
-func NewReceiver(session string, position int, key Key, senderPub []byte) (*Receiver, error) {
+// NewReceiver builds the receiver side of link session/position for a
+// settlement epoch. senderPub is the upstream sender's receipt public key,
+// which is named inside each receipt. The epoch is signed into every receipt,
+// so a ledger cannot be replayed under a different settlement epoch.
+func NewReceiver(session string, epoch int64, position int, key Key, senderPub []byte) (*Receiver, error) {
 	if session == "" {
 		return nil, fmt.Errorf("linkmeter: receiver needs a session")
+	}
+	if epoch <= 0 {
+		return nil, fmt.Errorf("linkmeter: receiver epoch %d must be positive", epoch)
 	}
 	if position < 0 || position > 2 {
 		return nil, fmt.Errorf("linkmeter: receiver position %d out of range", position)
@@ -38,6 +44,7 @@ func NewReceiver(session string, position int, key Key, senderPub []byte) (*Rece
 	}
 	return &Receiver{
 		session:   session,
+		epoch:     epoch,
 		position:  position,
 		linkID:    LinkID(session, position),
 		key:       key,
@@ -49,10 +56,13 @@ func NewReceiver(session string, position int, key Key, senderPub []byte) (*Rece
 // LinkID is the receiver's link identity (session + "/" + position).
 func (r *Receiver) LinkID() string { return r.linkID }
 
-// Receipt returns a signed receipt for one delivered data frame. Re-delivery of
-// the same seq with the same byte count returns the previously signed receipt
-// instead of signing a second, conflicting one. A same-seq frame with a
-// different byte count is rejected.
+// Receipt returns a signed receipt for one delivered data frame. The caller
+// must pass the exact number of ciphertext bytes it received for this frame
+// (len(inner) from the frame's length prefix), so the signature attests the
+// bytes that actually arrived rather than a value copied from the sender's
+// header. Re-delivery of the same seq with the same byte count returns the
+// previously signed receipt instead of signing a second, conflicting one. A
+// same-seq frame with a different byte count is rejected.
 func (r *Receiver) Receipt(seq uint64, bytes, packets int64) (Receipt, error) {
 	if seq == 0 {
 		return Receipt{}, fmt.Errorf("linkmeter: receiver got seq 0")
@@ -72,6 +82,7 @@ func (r *Receiver) Receipt(seq uint64, bytes, packets int64) (Receipt, error) {
 	}
 	rec := Receipt{
 		Session:     r.session,
+		Epoch:       r.epoch,
 		LinkID:      r.linkID,
 		Seq:         seq,
 		Bytes:       bytes,

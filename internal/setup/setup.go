@@ -29,6 +29,10 @@ type Participant struct {
 	TUN   string
 	MTU   int
 
+	// Meta is the relay selection metadata published next to the temporary
+	// public key. It is public, not a secret, and is ignored for clients.
+	Meta RelayMeta
+
 	priv *ecdh.PrivateKey
 	pub  []byte
 
@@ -69,10 +73,29 @@ func (p *Participant) ReceiptPub() []byte {
 	return append([]byte(nil), p.receiptPub...)
 }
 
+// RelayMeta is the plaintext public selection metadata of a relay. It is not
+// part of the Scheme C encrypted submission (that ciphertext stays the fixed
+// 32-byte X25519 key); it travels as public metadata next to the key.
+//
+// LINKABILITY: the metadata is published next to the temporary payload key, so
+// anyone can link a hop to an AS, a stake, a capacity and (optionally) a price.
+// A stable operator can also be re-identified across epochs by its metadata
+// fingerprint. This is accepted for the prototype; production must authenticate
+// the fields through a chain registry and should aggregate/price them in a way
+// that does not re-identify small operators.
+type RelayMeta struct {
+	AS       string `json:"as,omitempty"`
+	Online   bool   `json:"online"`
+	Stake    uint64 `json:"stake,omitempty"`
+	MaxPaths int    `json:"max_paths,omitempty"` // max concurrent paths this epoch
+	MaxBytes uint64 `json:"max_bytes,omitempty"` // max wire bytes this epoch
+	Price    uint64 `json:"price,omitempty"`     // opaque deployment price unit
+}
+
 // Public is the only part of a participant that leaves its process. It has no
 // ID, label, address, or fixed position: the temporary X25519 public key, the
-// Ed25519 receipt public key, and the functional client/relay class needed to
-// build rows.
+// Ed25519 receipt public key, the functional client/relay class needed to build
+// rows, and the plaintext relay selection metadata.
 //
 // LEAK: the receipt public key is public metadata, not an anonymity-preserving
 // key. Publishing it next to the X25519 key links "this temporary payload key"
@@ -82,27 +105,42 @@ type Public struct {
 	Pub        []byte `json:"pub"`
 	ReceiptPub []byte `json:"receipt_pub,omitempty"`
 	Client     bool   `json:"client,omitempty"`
+	RelayMeta
 }
 
 func (p *Participant) Public() Public {
-	return Public{Pub: p.pub, ReceiptPub: p.ReceiptPub(), Client: p.Kind == "client"}
+	return Public{Pub: p.pub, ReceiptPub: p.ReceiptPub(), Client: p.Kind == "client", RelayMeta: p.Meta}
+}
+
+// RelayInfo converts the public metadata into the torpath selection type.
+func (p Public) RelayInfo() torpath.RelayInfo {
+	return torpath.RelayInfo{
+		Pub:      p.Pub,
+		AS:       p.AS,
+		Online:   p.Online,
+		Stake:    p.Stake,
+		MaxPaths: p.MaxPaths,
+		MaxBytes: p.MaxBytes,
+		Price:    p.Price,
+	}
 }
 
 type privateJSON struct {
-	Label       string `json:"label,omitempty"`
-	Kind        string `json:"kind"`
-	IP          string `json:"ip"`
-	TUNIP       string `json:"tun_ip,omitempty"`
-	TUN         string `json:"tun,omitempty"`
-	MTU         int    `json:"mtu,omitempty"`
-	Priv        []byte `json:"priv"`
-	ReceiptPriv []byte `json:"receipt_priv,omitempty"` // 32-byte Ed25519 seed
+	Label       string    `json:"label,omitempty"`
+	Kind        string    `json:"kind"`
+	IP          string    `json:"ip"`
+	TUNIP       string    `json:"tun_ip,omitempty"`
+	TUN         string    `json:"tun,omitempty"`
+	MTU         int       `json:"mtu,omitempty"`
+	Priv        []byte    `json:"priv"`
+	ReceiptPriv []byte    `json:"receipt_priv,omitempty"` // 32-byte Ed25519 seed
+	Meta        RelayMeta `json:"meta,omitempty"`         // public relay metadata, kept for re-publication
 }
 
 func (p *Participant) Save(path string) error {
 	b, err := json.MarshalIndent(privateJSON{
 		Label: p.Label, Kind: p.Kind, IP: p.IP, TUNIP: p.TUNIP, TUN: p.TUN, MTU: p.MTU,
-		Priv: p.priv.Bytes(), ReceiptPriv: p.receiptPriv.Seed(),
+		Priv: p.priv.Bytes(), ReceiptPriv: p.receiptPriv.Seed(), Meta: p.Meta,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -137,6 +175,7 @@ func Load(path string) (*Participant, error) {
 	}
 	return &Participant{
 		Label: f.Label, Kind: f.Kind, IP: f.IP, TUNIP: f.TUNIP, TUN: f.TUN, MTU: f.MTU,
+		Meta: f.Meta,
 		priv: priv, pub: priv.PublicKey().Bytes(),
 		receiptPriv: rk.Priv, receiptPub: rk.Pub,
 	}, nil
@@ -148,6 +187,18 @@ func Load(path string) (*Participant, error) {
 // published matrix links a temporary payload key to a receipt key; see Public.
 type Matrix struct {
 	Rows []torpath.Row
+
+	// Relays is the public selection metadata of the relay submissions used to
+	// build this matrix. It is evidence for the filter applied by
+	// BuildMatrixConstrained and carries no secret. It is empty for matrices
+	// built by the legacy seed-only path.
+	Relays []Public
+
+	// Selection is the public selection report: seed, constraints, filter
+	// counts and per-relay use counts. It is evidence that the reuse cap,
+	// AS-distinctness and eligibility rules were applied. Nil for legacy
+	// matrices.
+	Selection *torpath.SelectionReport
 
 	// receipts maps string(X25519 public key) -> Ed25519 receipt public key.
 	// It is kept out of the row type (torpath.Row cannot be changed here) and
@@ -174,8 +225,10 @@ type publicReceipt struct {
 // (documented linkability leak), not hidden.
 func (m Matrix) MarshalJSON() ([]byte, error) {
 	out := struct {
-		Rows        []publicRow     `json:"Rows"`
-		ReceiptPubs []publicReceipt `json:"receipt_pubs,omitempty"`
+		Rows           []publicRow              `json:"Rows"`
+		ReceiptPubs    []publicReceipt          `json:"receipt_pubs,omitempty"`
+		RelayMetadata  []Public                 `json:"relay_metadata,omitempty"`
+		RelaySelection *torpath.SelectionReport `json:"relay_selection,omitempty"`
 	}{Rows: make([]publicRow, 0, len(m.Rows))}
 	for _, r := range m.Rows {
 		out.Rows = append(out.Rows, publicRow{ClientPub: r.ClientPub, EntryPub: r.EntryPub, MiddlePub: r.MiddlePub, ExitPub: r.ExitPub})
@@ -190,14 +243,24 @@ func (m Matrix) MarshalJSON() ([]byte, error) {
 	sort.Slice(out.ReceiptPubs, func(i, j int) bool {
 		return bytes.Compare(out.ReceiptPubs[i].Pub, out.ReceiptPubs[j].Pub) < 0
 	})
+	if len(m.Relays) > 0 {
+		out.RelayMetadata = append([]Public(nil), m.Relays...)
+		sort.Slice(out.RelayMetadata, func(i, j int) bool {
+			return bytes.Compare(out.RelayMetadata[i].Pub, out.RelayMetadata[j].Pub) < 0
+		})
+	}
+	out.RelaySelection = m.Selection
 	return json.Marshal(out)
 }
 
-// UnmarshalJSON restores both the rows and the public receipt-key map.
+// UnmarshalJSON restores the rows, the public receipt-key map and the public
+// relay selection metadata.
 func (m *Matrix) UnmarshalJSON(b []byte) error {
 	var in struct {
-		Rows        []publicRow     `json:"Rows"`
-		ReceiptPubs []publicReceipt `json:"receipt_pubs"`
+		Rows           []publicRow              `json:"Rows"`
+		ReceiptPubs    []publicReceipt          `json:"receipt_pubs"`
+		RelayMetadata  []Public                 `json:"relay_metadata"`
+		RelaySelection *torpath.SelectionReport `json:"relay_selection"`
 	}
 	if err := json.Unmarshal(b, &in); err != nil {
 		return err
@@ -209,6 +272,8 @@ func (m *Matrix) UnmarshalJSON(b []byte) error {
 			MiddlePub: r.MiddlePub, ExitPub: r.ExitPub,
 		})
 	}
+	m.Relays = append([]Public(nil), in.RelayMetadata...)
+	m.Selection = in.RelaySelection
 	m.receipts = make(map[string][]byte, len(in.ReceiptPubs))
 	for _, e := range in.ReceiptPubs {
 		if len(e.Pub) == 0 || len(e.ReceiptPub) == 0 {
@@ -270,6 +335,35 @@ func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
 	m := &Matrix{Rows: n.Rows}
 	attachReceipts(m, pubs)
 	return m, nil
+}
+
+// BuildMatrixConstrained builds the matrix with the per-epoch selection rules
+// from torpath: online, minimum stake, positive capacity, three distinct AS
+// values per row, no duplicate relay public key in a row, and a per-relay reuse
+// cap across all rows. The seed is the deterministic input; the AS quorum
+// supplies it in the Scheme C publish path. The returned report is public
+// evidence of the filter and of each eligible relay's use count.
+//
+// The legacy BuildMatrix/BuildMatrixSeeded/BuildMatrixPublic functions are kept
+// unchanged for old tests and old artifacts. They do not apply these rules.
+func BuildMatrixConstrained(pubs []Public, seed [32]byte, constraints torpath.SelectionConstraints) (*Matrix, *torpath.SelectionReport, error) {
+	clients, _ := splitPubs(pubs)
+	var relayPubs []Public
+	infos := make([]torpath.RelayInfo, 0, len(pubs))
+	for _, p := range pubs {
+		if p.Client {
+			continue
+		}
+		relayPubs = append(relayPubs, p)
+		infos = append(infos, p.RelayInfo())
+	}
+	n, report, err := torpath.BuildMatrixConstrained(clients, infos, seed, constraints)
+	if err != nil {
+		return nil, nil, err
+	}
+	m := &Matrix{Rows: n.Rows, Relays: append([]Public(nil), relayPubs...), Selection: report}
+	attachReceipts(m, pubs)
+	return m, report, nil
 }
 
 func splitPubs(pubs []Public) (clients, relays [][]byte) {

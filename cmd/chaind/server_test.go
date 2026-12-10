@@ -60,7 +60,10 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "chaind-state.json")
 
-	store, err := chainstore.Open(statePath)
+	auditorPriv := newKey(t)
+	auditorPub := auditorPriv.Public().(ed25519.PublicKey)
+	opts := chainstore.Options{AuditorPub: auditorPub}
+	store, err := chainstore.OpenWithOptions(statePath, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -100,6 +103,8 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 		GrantHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		ClaimHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 	}
+	report, auditHash := httpAuditReport(t, settle, auditorPriv)
+	settle.Audit, settle.AuditHash = report, auditHash
 	chainstore.SignSettle(&settle, clientPriv)
 	if status, body := postJSON(t, srv.URL+"/settle", settle); status != http.StatusOK {
 		t.Fatalf("settle: status=%d body=%s", status, body)
@@ -140,7 +145,7 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 	// Simulate a process restart: close the listener, reopen the same state
 	// file in a fresh store, and serve again.
 	srv.Close()
-	reloaded, err := chainstore.Open(statePath)
+	reloaded, err := chainstore.OpenWithOptions(statePath, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -165,8 +170,10 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 			before.Settlements[0], after.Settlements[0])
 	}
 
-	// New writes still work after reload.
+	// New writes still work after reload, with a fresh audit report.
 	settle.Epoch = 2
+	report2, auditHash2 := httpAuditReport(t, settle, auditorPriv)
+	settle.Audit, settle.AuditHash = report2, auditHash2
 	chainstore.SignSettle(&settle, clientPriv)
 	if status, body := postJSON(t, srv2.URL+"/settle", settle); status != http.StatusOK {
 		t.Fatalf("settle after restart: status=%d body=%s", status, body)

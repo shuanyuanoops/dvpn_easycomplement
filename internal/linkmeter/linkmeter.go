@@ -11,9 +11,17 @@
 // seq = 1, 2, 3, ... on that link only; a relay never reuses the upstream
 // sequence when it forwards the same cell on the next link. The receiver of
 // the frame signs a RECEIPT with its own Ed25519 receipt key, naming the link,
-// the sequence, the payload byte/packet count, and both receipt public keys.
-// The sender verifies that receipt with the downstream key it learned from its
-// runtime view before it counts any byte.
+// the settlement epoch, the sequence, the exact number of received ciphertext
+// bytes (len(inner) from the frame length prefix), the packet count, and both
+// receipt public keys. The sender verifies that receipt with the downstream
+// key it learned from its runtime view before it counts any byte. The epoch in
+// the signed receipt prevents a complete ledger from being re-audited and
+// re-settled under a different epoch.
+//
+// The metered value is the received wire ciphertext size, never a
+// sender-declared header field. All three links of this closed loop carry the
+// same inner cell, so the three ledgers, the client grant and the exit claim
+// all count the same wire bytes.
 //
 // The receipt key is deliberately separate from the X25519 payload key. It is
 // published as public metadata (same matrix document) so a sender can verify
@@ -82,10 +90,22 @@ func LinkID(session string, position int) string {
 	return session + "/" + strconv.Itoa(position)
 }
 
+// MaxReceiptBytes is the hard cap on the byte count of a single per-frame
+// receipt. Frames in this system are 1200 bytes (inner <= 1181), so 64 KiB is
+// already far above any legitimate frame. The cap stops a fabricated ledger
+// from hiding a common-prefix truncation behind one absurd "receipt" that
+// claims all missing bytes at once.
+const MaxReceiptBytes int64 = 64 * 1024
+
 // Receipt is the signed statement produced by the receiver of one data frame.
-// The JSON field names are part of the on-wire and on-disk format.
+// Bytes is the exact number of received ciphertext bytes (never a value taken
+// from a sender-controlled frame header). Epoch binds the receipt to the
+// settlement epoch so a complete ledger from one epoch cannot be re-audited
+// and re-settled under a different epoch. The JSON field names are part of the
+// on-wire and on-disk format.
 type Receipt struct {
 	Session     string `json:"session"`
+	Epoch       int64  `json:"epoch"`
 	LinkID      string `json:"link_id"`
 	Seq         uint64 `json:"seq"`
 	Bytes       int64  `json:"bytes"`
@@ -103,6 +123,7 @@ func (r Receipt) message() []byte {
 	b.WriteString(receiptDomain)
 	b.WriteByte(0)
 	writeBytes(&b, []byte(r.Session))
+	writeUint64(&b, uint64(r.Epoch))
 	writeBytes(&b, []byte(r.LinkID))
 	writeUint64(&b, r.Seq)
 	writeUint64(&b, uint64(r.Bytes))
@@ -129,14 +150,21 @@ func (r Receipt) validate() error {
 	if r.Session == "" {
 		return errors.New("linkmeter: receipt has no session")
 	}
+	if r.Epoch <= 0 {
+		return errors.New("linkmeter: receipt epoch must be positive")
+	}
 	if r.LinkID == "" {
 		return errors.New("linkmeter: receipt has no link_id")
 	}
 	if r.Seq == 0 {
 		return errors.New("linkmeter: receipt seq must start at 1")
 	}
-	if r.Bytes < 0 || r.Packets < 0 {
-		return errors.New("linkmeter: receipt has negative bytes/packets")
+	if r.Bytes <= 0 || r.Packets <= 0 {
+		return errors.New("linkmeter: receipt has non-positive bytes/packets")
+	}
+	if r.Bytes > MaxReceiptBytes {
+		return fmt.Errorf("linkmeter: receipt bytes %d exceeds per-receipt maximum %d",
+			r.Bytes, MaxReceiptBytes)
 	}
 	if len(r.SenderPub) != ed25519.PublicKeySize {
 		return fmt.Errorf("linkmeter: receipt sender_pub is %d bytes, want %d",
@@ -187,6 +215,7 @@ func VerifyReceipt(r Receipt) error {
 // sends on, its own receipt key, and the downstream receiver's receipt key.
 type Expected struct {
 	Session     string
+	Epoch       int64
 	LinkID      string
 	SenderPub   []byte
 	ReceiverPub []byte
@@ -196,6 +225,9 @@ type Expected struct {
 func (e Expected) Validate() error {
 	if e.Session == "" {
 		return errors.New("linkmeter: expected session is empty")
+	}
+	if e.Epoch <= 0 {
+		return errors.New("linkmeter: expected epoch must be positive")
 	}
 	if e.LinkID == "" {
 		return errors.New("linkmeter: expected link_id is empty")
@@ -224,6 +256,9 @@ func (e Expected) Check(r Receipt) error {
 	}
 	if r.LinkID != e.LinkID {
 		return fmt.Errorf("linkmeter: receipt link_id %q, want %q", r.LinkID, e.LinkID)
+	}
+	if r.Epoch != e.Epoch {
+		return fmt.Errorf("linkmeter: receipt epoch %d, want %d", r.Epoch, e.Epoch)
 	}
 	if !bytes.Equal(r.SenderPub, e.SenderPub) {
 		return fmt.Errorf("linkmeter: receipt sender_pub %x, want %x", r.SenderPub, e.SenderPub)
@@ -282,6 +317,7 @@ func UnmarshalQuery(b []byte) (Query, error) {
 
 func receiptsEqual(a, b Receipt) bool {
 	return a.Session == b.Session &&
+		a.Epoch == b.Epoch &&
 		a.LinkID == b.LinkID &&
 		a.Seq == b.Seq &&
 		a.Bytes == b.Bytes &&
