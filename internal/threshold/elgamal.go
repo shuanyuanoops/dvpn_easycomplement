@@ -55,29 +55,57 @@ func EncryptSubmission(suite *edwards25519.SuiteEd25519, thresholdKey kyber.Poin
 	return &sub, nil
 }
 
-// SubmissionShare is one AS's partial decryption of both pairs of a submission.
+// SubmissionShare is one AS's partial decryption of both pairs of a submission,
+// together with one Chaum-Pedersen DLEQ proof per chunk.
 type SubmissionShare struct {
 	// Index is the AS index as assigned by the DKG.
 	Index uint32
 
 	// Parts[j] is s_i*C1_j.
 	Parts [numChunks]kyber.Point
+
+	// DLEQ[j] proves log_G(V_i) = log_{C1_j}(Parts[j]), where V_i is this AS's
+	// Feldman public share. A combiner MUST verify every proof before using
+	// Parts; see VerifySubmissionShareDLEQ.
+	DLEQ [numChunks]*DLEQProof
 }
 
-// PartialDecryptSubmission computes s_i*C1_j for both chunk pairs.
+// PartialDecryptSubmission computes s_i*C1_j and a DLEQ proof for both chunk
+// pairs. The proof statement uses the AS public share derived from the DKG
+// Feldman commitments in keyShare.Commits, so any verifier holding the public
+// DKG can check it without ever seeing s_i.
 func PartialDecryptSubmission(suite *edwards25519.SuiteEd25519, keyShare *dkg.DistKeyShare, sub *Submission) (*SubmissionShare, error) {
 	if suite == nil || keyShare == nil || keyShare.Share == nil || keyShare.Share.V == nil {
 		return nil, errors.New("threshold: invalid key share")
 	}
+	if len(keyShare.Commits) == 0 {
+		return nil, errors.New("threshold: key share has no Feldman commitments")
+	}
 	if sub == nil {
 		return nil, ErrInvalidCiphertext
 	}
-	share := &SubmissionShare{Index: keyShare.Share.I}
+	digest, err := submissionDigest(sub)
+	if err != nil {
+		return nil, err
+	}
+	index := keyShare.Share.I
+	// V_i is the Feldman public share g^{f(i+1)}, equivalent to
+	// share.NewPubPoly(suite, base, commits).Eval(index).V.
+	pubShare, err := PublicShare(suite, keyShare.Commits, index)
+	if err != nil {
+		return nil, err
+	}
+	share := &SubmissionShare{Index: index}
 	for j := 0; j < numChunks; j++ {
 		if sub.Pairs[j].C1 == nil || sub.Pairs[j].C2 == nil {
 			return nil, ErrInvalidCiphertext
 		}
 		share.Parts[j] = suite.Point().Mul(keyShare.Share.V, sub.Pairs[j].C1)
+		proof, err := proveDLEQChunk(suite, index, j, digest, sub.Pairs[j].C1, pubShare, share.Parts[j], keyShare.Share.V)
+		if err != nil {
+			return nil, fmt.Errorf("threshold: DLEQ for AS %d chunk %d: %w", index, j, err)
+		}
+		share.DLEQ[j] = proof
 	}
 	return share, nil
 }

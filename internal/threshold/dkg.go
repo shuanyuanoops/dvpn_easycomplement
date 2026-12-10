@@ -14,8 +14,11 @@ import (
 // Nodes: Shares[i] belongs to Nodes[i] and its PriShare().I equals Nodes[i].Index.
 //
 // DKGResult contains every AS's private share because RunDKG is the in-process
-// simulator/test driver. A production deployment must deliver only one share to
-// each AS and must never assemble all shares in one place.
+// simulator/test driver: a setup command may briefly hold all shares so it can
+// split them. It must immediately write a public-only artifact (SavePublic) and
+// one file per AS (SaveShare); the publish path loads only PublicDKG and has no
+// share-file input. A production deployment would replace RunDKG with a
+// network DKG so that no single process ever assembles all shares.
 type DKGResult struct {
 	// Threshold is the number of shares needed for decryption.
 	Threshold uint32

@@ -1,16 +1,32 @@
 package chainstore
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"dvpn-sim/internal/linkmeter"
 )
 
 // Open loads a store from path. A missing state file starts an empty ledger; a
 // malformed or inconsistent file is an error rather than silently losing data.
-// An empty path means memory-only operation (no persistence).
+// An empty path means memory-only operation (no persistence). Open uses the
+// historic client-signature-only settlement policy; use OpenWithOptions with
+// Options.AuditorPub to require a signed auditor report.
 func Open(path string) (*Store, error) {
+	return OpenWithOptions(path, Options{})
+}
+
+// OpenWithOptions is Open with an explicit audit policy. The auditor public key
+// is copied into the store and cannot be changed afterwards, so a request can
+// never supply its own trust anchor.
+func OpenWithOptions(path string, opts Options) (*Store, error) {
+	if len(opts.AuditorPub) != 0 && len(opts.AuditorPub) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("chainstore: auditor public key is %d bytes, want %d",
+			len(opts.AuditorPub), ed25519.PublicKeySize)
+	}
 	st := emptyState()
 	if path != "" {
 		b, err := os.ReadFile(path)
@@ -28,7 +44,11 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("chainstore: read %s: %w", path, err)
 		}
 	}
-	return &Store{path: path, state: st}, nil
+	return &Store{
+		path:       path,
+		state:      st,
+		auditorPub: append(ed25519.PublicKey(nil), opts.AuditorPub...),
+	}, nil
 }
 
 // normalize upgrades defaults and derives aggregate counters from the primary
@@ -74,6 +94,9 @@ func normalize(st *State) error {
 		if settlement.Epoch < 0 || settlement.Bytes < 0 ||
 			settlement.Packets < 0 || settlement.Amount < 0 {
 			return fmt.Errorf("settlement %d has a negative field", i)
+		}
+		if settlement.AuditHash != "" && !linkmeter.IsAuditHash(settlement.AuditHash) {
+			return fmt.Errorf("settlement %d has a malformed audit hash", i)
 		}
 		node, ok := st.Nodes[settlement.Node]
 		if !ok {

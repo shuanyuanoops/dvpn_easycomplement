@@ -16,9 +16,9 @@ const maxBodyBytes = 1 << 20 // 1 MiB is far more than any request needs.
 // networking logic: the store is a single-process simulated ledger.
 //
 // Success responses are 200 with {"ok":true,...}. Errors are
-// {"ok":false,"error":"..."} with 400 (invalid/low stake/inactive/negative),
-// 401 (bad signature), 404 (unknown node), 409 (duplicate node/epoch) or
-// 405 (wrong method).
+// {"ok":false,"error":"..."} with 400 (invalid/low stake/inactive/negative/
+// missing or mismatched audit), 401 (bad settlement or auditor signature),
+// 404 (unknown node), 409 (duplicate node/epoch) or 405 (wrong method).
 func newMux(store *chainstore.Store) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
@@ -64,11 +64,12 @@ func newMux(store *chainstore.Store) *http.ServeMux {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"status":  "ok",
-			"service": "chaind",
-			"mode":    "simulated-ledger",
-			"version": chainstore.StateVersion,
+			"ok":             true,
+			"status":         "ok",
+			"service":        "chaind",
+			"mode":           "simulated-ledger",
+			"version":        chainstore.StateVersion,
+			"audit_required": store.AuditRequired(),
 		})
 	})
 	return mux
@@ -103,12 +104,14 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	case errors.Is(err, chainstore.ErrUnknownNode):
 		status = http.StatusNotFound
-	case errors.Is(err, chainstore.ErrBadSignature):
+	case errors.Is(err, chainstore.ErrBadSignature), errors.Is(err, chainstore.ErrBadAudit):
 		status = http.StatusUnauthorized
 	case errors.Is(err, chainstore.ErrInvalidRequest),
 		errors.Is(err, chainstore.ErrLowStake),
 		errors.Is(err, chainstore.ErrInactiveNode),
 		errors.Is(err, chainstore.ErrNegativeValue),
+		errors.Is(err, chainstore.ErrAuditRequired),
+		errors.Is(err, chainstore.ErrAuditMismatch),
 		errors.Is(err, chainstore.ErrOverflow):
 		status = http.StatusBadRequest
 	}

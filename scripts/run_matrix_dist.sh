@@ -27,8 +27,13 @@ go build -o bin/dhtnode ./cmd/dhtnode
 go build -o bin/vca ./cmd/vca
 go build -o bin/chaind ./cmd/chaind
 go build -o bin/chainclient ./cmd/chainclient
-echo '== local simulated chain =='
-bin/chaind -listen 127.0.0.1:18080 -state "$TMP/chain-state.json" > "$TMP/chaind.log" 2>&1 & PIDS+=($!)
+go build -o bin/asnode ./cmd/asnode
+go build -o bin/verifier ./cmd/verifier
+go build -o bin/auditor ./cmd/auditor
+echo '== local simulated chain + auditor key =='
+bin/chainclient -cmd keygen -out "$TMP/auditor.key" >/dev/null
+bin/chaind -listen 127.0.0.1:18080 -state "$TMP/chain-state.json" \
+  -auditor-pub "$TMP/auditor.key.pub" > "$TMP/chaind.log" 2>&1 & PIDS+=($!)
 sleep .6
 
 echo '== virtual CA =='
@@ -53,15 +58,22 @@ sleep .3
 bin/dhtnode -addr 127.0.0.1:19302 -join 127.0.0.1:19301 > "$TMP/dht-2.log" 2>&1 & PIDS+=($!)
 bin/dhtnode -addr 127.0.0.1:19303 -join 127.0.0.1:19301 > "$TMP/dht-3.log" 2>&1 & PIDS+=($!)
 sleep .5
-echo '== Scheme C DKG (3 AS, threshold 2) =='
-bin/matrixlab dkg -out "$TMP/dkg.json"
+echo '== Scheme C DKG (3 AS, threshold 2; split shares) =='
+bin/matrixlab dkg -out "$TMP/dkg.json" -shares-dir "$TMP/as-shares"
+for i in 0 1 2; do
+  bin/asnode -share "$TMP/as-shares/as$i-share.json" -dkg "$TMP/dkg.json" -listen "127.0.0.1:1738$i" > "$TMP/as$i.log" 2>&1 & PIDS+=($!)
+done
+sleep .5
 echo '== participant init (private local; pub submitted under random token) =='
 bin/matrixlab init -label client  -kind client -ip 10.99.0.2       -tun-ip 10.99.0.2/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 bin/matrixlab init -label relay-a -kind relay  -ip 10.200.0.1:18101 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 bin/matrixlab init -label relay-b -kind relay  -ip 10.200.0.1:18102 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 bin/matrixlab init -label relay-c -kind relay  -ip 10.200.0.1:18103 -tun-ip 10.99.0.1/24 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 echo '== Scheme C publish: shuffle + verify + 2-of-3 decrypt =='
-bin/matrixlab publish -dkg "$TMP/dkg.json" -dir "$TMP" -dht 127.0.0.1:19301 -out "$TMP/matrix.json"
+bin/matrixlab publish -dkg "$TMP/dkg.json" -dir "$TMP" -dht 127.0.0.1:19301 \
+  -as0 http://127.0.0.1:17380 -as1 http://127.0.0.1:17381 \
+  -out "$TMP/matrix.json" -publication "$TMP/publication.json"
+bin/verifier -dkg "$TMP/dkg.json" -matrix "$TMP/matrix.json" -publication "$TMP/publication.json"
 echo '== assign addresses by position (entry 18101, middle 18102, exit 18103) =='
 POSITIONS=$(python3 - "$TMP" <<'PY'
 import glob, json, os, sys
@@ -314,8 +326,12 @@ NODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node"])'
 bin/chainclient -url http://127.0.0.1:18080 -cmd keygen -out "$TMP/exit-chain.key" >/dev/null
 bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.key" \
   -node "$NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
+bin/auditor -session "$USAGE_SESSION" \
+  -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
+  -key "$TMP/auditor.key" -out "$TMP/audit.json"
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
+  -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub"
 bin/chainclient -url http://127.0.0.1:18080 -cmd state > "$TMP/chain-state.json"
 python3 - "$TMP/chain-state.json" "$NODE" <<'PY'
 import json,sys

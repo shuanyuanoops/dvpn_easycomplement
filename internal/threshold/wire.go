@@ -12,12 +12,15 @@ import (
 	"go.dedis.ch/kyber/v4/share/dkg/pedersen"
 )
 
-// DKGFile is a serialized DKG result for the in-process prototype. In a real
-// deployment each AS writes only its own share; this file is test/setup-only.
+// DKGFile is the legacy all-shares serialization used by the in-process
+// prototype before the AS split. matrixlab dkg no longer writes it: it writes a
+// public-only file plus one file per AS. The type is kept so LoadDKG can still
+// read old setup files and so public-only DKG files can be consumed by commands
+// that only need the public key (matrixlab init).
 type DKGFile struct {
 	Threshold uint32     `json:"threshold"`
 	Commits   [][]byte   `json:"commits"`
-	Shares    []ShareRec `json:"shares"`
+	Shares    []ShareRec `json:"shares,omitempty"`
 }
 
 type ShareRec struct {
@@ -25,6 +28,9 @@ type ShareRec struct {
 	V     []byte `json:"v"`
 }
 
+// Save writes every AS share. This is a legacy setup/test helper;
+// cmd/matrixlab dkg now uses SavePublic + SaveShare instead. Deprecated: there
+// is deliberately no caller on the publish path.
 func (d *DKGResult) Save(path string) error {
 	if d == nil {
 		return errors.New("threshold: nil DKG result")
@@ -63,7 +69,7 @@ func LoadDKG(path string, suite *edwards25519.SuiteEd25519) (*DKGResult, error) 
 	if err := json.Unmarshal(b, &f); err != nil {
 		return nil, err
 	}
-	if len(f.Commits) == 0 || len(f.Shares) == 0 {
+	if len(f.Commits) == 0 {
 		return nil, errors.New("threshold: empty DKG file")
 	}
 	var commits []kyber.Point

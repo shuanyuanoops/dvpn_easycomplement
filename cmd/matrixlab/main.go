@@ -5,8 +5,6 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,7 +36,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matrixlab init|publish|tuple|resolve|as-share|relay|client ...")
+		log.Fatal("usage: matrixlab init|dkg|publish|tuple|resolve|as-share|relay|client ...")
 	}
 	switch os.Args[1] {
 	case "relay":
@@ -954,16 +951,44 @@ func initParticipant(args []string) {
 
 func dkgCmd(args []string) {
 	fs := flag.NewFlagSet("dkg", flag.ExitOnError)
-	out := fs.String("out", "/tmp/dvpn-matrix-dist/dkg.json", "DKG output")
+	out := fs.String("out", "/tmp/dvpn-matrix-dist/dkg.json", "public DKG output (threshold, commitments, public key; no private shares)")
+	sharesDir := fs.String("shares-dir", "", "directory for per-AS share files (default: <dir of -out>/as-shares)")
+	n := fs.Int("n", threshold.NumNodes, "number of AS nodes")
+	t := fs.Uint("threshold", threshold.DefaultThreshold, "decryption threshold")
 	fs.Parse(args)
-	d, err := threshold.RunDKG(threshold.NewSuite(), 3, 2)
+	if *n < 2 || *t < 2 || *t > uint(*n) {
+		log.Fatalf("dkg: invalid n=%d threshold=%d", *n, *t)
+	}
+	d, err := threshold.RunDKG(threshold.NewSuite(), *n, uint32(*t))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := d.Save(*out); err != nil {
+	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("dkg: 3 AS, threshold 2 -> %s\n", *out)
+	if err := d.SavePublic(*out); err != nil {
+		log.Fatal(err)
+	}
+	dir := *sharesDir
+	if dir == "" {
+		dir = filepath.Join(filepath.Dir(*out), "as-shares")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("dkg: %d AS, threshold %d\n", *n, *t)
+	fmt.Printf("dkg: public DKG -> %s (threshold/commits/public key; NO private shares)\n", *out)
+	// LIMITATION: RunDKG is still an in-process DKG, so this setup command
+	// briefly holds every share before splitting them into per-AS files. The
+	// publish path never loads these files or any share.
+	fmt.Printf("dkg: NOTE: this setup process briefly sees all shares (in-process DKG); publish does not.\n")
+	for i := range d.Shares {
+		sharePath := filepath.Join(dir, fmt.Sprintf("as%d-share.json", i))
+		if err := d.SaveShare(sharePath, i); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("dkg: AS %d share -> %s (mode 0600; contains only this share)\n", i, sharePath)
+	}
 }
 
 func asShare(args []string) {
@@ -984,109 +1009,32 @@ func asShare(args []string) {
 
 func publish(args []string) {
 	fs := flag.NewFlagSet("publish", flag.ExitOnError)
-	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with pub-*.json or token-*.hex")
-	tokensArg := fs.String("tokens", "", "comma-separated anonymous submission tokens; empty = auto-discover token-*.hex in -dir")
-	sharesArg := fs.String("shares", "", "comma-separated AS XOR share files")
+	dir := fs.String("dir", "/tmp/dvpn-matrix-dist", "directory with token-*.hex and pub-*.json")
+	tokensArg := fs.String("tokens", "", "retired for Scheme C; submissions are discovered from token-*.hex in -dir")
+	sharesArg := fs.String("shares", "", "RETIRED: the publisher never reads share files; use -dkg with -as0/-as1")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap address; publish matrix there")
-	dkgFile := fs.String("dkg", "", "Scheme C DKG file")
+	dkgFile := fs.String("dkg", "", "Scheme C public DKG file (never a share file)")
+	as0 := fs.String("as0", "http://127.0.0.1:17180", "Scheme C first AS partial-decryption URL")
+	as1 := fs.String("as1", "http://127.0.0.1:17181", "Scheme C second AS partial-decryption URL")
+	asTimeout := fs.Duration("as-timeout", 10*time.Second, "timeout per AS HTTP request")
+	publication := fs.String("publication", "", "public evidence bundle output (default: <matrix dir>/publication.json)")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
-	if *dkgFile != "" {
-		if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
-	tokens := splitCSV(*tokensArg)
-	if len(tokens) == 0 && *dhtBootstrap != "" {
-		files, _ := filepath.Glob(filepath.Join(*dir, "token-*.hex"))
-		sort.Strings(files)
-		for _, f := range files {
-			b, err := os.ReadFile(f)
-			if err != nil {
-				continue
-			}
-			if tok := strings.TrimSpace(string(b)); tok != "" {
-				tokens = append(tokens, tok)
-			}
-		}
-	}
-
-	var pubs []setup.Public
-	if len(tokens) > 0 {
-		if *dhtBootstrap == "" {
-			log.Fatal("publish: -tokens requires -dht")
-		}
-		for _, tok := range tokens {
-			b, err := dhtGet("sub:"+tok, *dhtBootstrap)
-			if err != nil {
-				log.Fatalf("dht sub: %v", err)
-			}
-			var p setup.Public
-			if err := json.Unmarshal(b, &p); err != nil {
-				log.Fatal(err)
-			}
-			pubs = append(pubs, p)
-		}
-	} else {
-		files, _ := filepath.Glob(filepath.Join(*dir, "pub-*.json"))
-		sort.Strings(files)
-		for _, f := range files {
-			b, err := os.ReadFile(f)
-			if err != nil {
-				log.Fatal(err)
-			}
-			var p setup.Public
-			if err := json.Unmarshal(b, &p); err != nil {
-				log.Fatal(err)
-			}
-			pubs = append(pubs, p)
-		}
-	}
-	var m *setup.Matrix
+	// The former central path read XOR share files and generated AS nodes in
+	// process. Both are gone: a publisher is only a shuffle prover/combiner and
+	// must take its partial decryptions from real AS HTTP endpoints.
 	if *sharesArg != "" {
-		var shares []torpath.XORShare
-		for _, f := range strings.Split(*sharesArg, ",") {
-			b, err := os.ReadFile(f)
-			if err != nil {
-				log.Fatal(err)
-			}
-			var sh torpath.XORShare
-			if err := json.Unmarshal(b, &sh); err != nil {
-				log.Fatal(err)
-			}
-			shares = append(shares, sh)
-		}
-		seed, err := torpath.CombineXOR(shares)
-		if err != nil {
-			log.Fatal(err)
-		}
-		m, err = setup.BuildMatrixSeeded(pubs, seed)
-		if err != nil {
-			log.Fatal(err)
-		}
-	} else {
-		as, err := torpath.NewASNodes(3, 2)
-		if err != nil {
-			log.Fatal(err)
-		}
-		m, err = setup.BuildMatrixPublic(pubs, as[:2])
-		if err != nil {
-			log.Fatal(err)
-		}
+		log.Fatal("publish: -shares is retired; publish has no API that reads share files (use -dkg with -as0/-as1)")
 	}
-	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := os.WriteFile(*out, b, 0o644); err != nil {
+	if *dkgFile == "" {
+		log.Fatal("publish: -dkg <public DKG> is required; central publish no longer generates AS nodes itself")
+	}
+	if *tokensArg != "" {
+		log.Printf("publish: -tokens is retired for Scheme C; using token-*.hex in -dir")
+	}
+	if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out, *publication, []string{*as0, *as1}, *asTimeout); err != nil {
 		log.Fatal(err)
 	}
-	if *dhtBootstrap != "" {
-		if err := dhtPut("matrix", b, *dhtBootstrap); err != nil {
-			log.Fatalf("dht publish: %v", err)
-		}
-		fmt.Printf("publish: matrix also in DHT via %s\n", *dhtBootstrap)
-	}
-	fmt.Printf("publish: %d submissions -> %d rows\n", len(pubs), len(m.Rows))
 }
 
 func splitCSV(s string) []string {
@@ -1251,119 +1199,4 @@ func loadMatrix(path, bootstrap string) ([]byte, error) {
 		return dhtGet("matrix", bootstrap)
 	}
 	return os.ReadFile(path)
-}
-
-func publishSchemeC(dir, dht, dkgFile, out string) error {
-	suite := threshold.NewSuite()
-	d, err := threshold.LoadDKG(dkgFile, suite)
-	if err != nil {
-		return err
-	}
-	readBatch := func(prefix, tag string) ([]*threshold.Submission, []byte, error) {
-		files, _ := filepath.Glob(filepath.Join(dir, "token-"+tag+"-*.hex"))
-		sort.Strings(files)
-		var subs []*threshold.Submission
-		for _, f := range files {
-			tb, err := os.ReadFile(f)
-			if err != nil {
-				continue
-			}
-			tok := strings.TrimSpace(string(tb))
-			raw, err := dhtGet(prefix+tok, dht)
-			if err != nil {
-				return nil, nil, err
-			}
-			sub, err := threshold.UnmarshalSubmission(suite, raw)
-			if err != nil {
-				return nil, nil, err
-			}
-			subs = append(subs, sub)
-		}
-		if len(subs) == 0 {
-			return nil, nil, fmt.Errorf("scheme C: no %s submissions", tag)
-		}
-		var proof []byte
-		if len(subs) >= 2 {
-			res, err := threshold.ShuffleSubmissions(suite, d.PublicKey, subs, nil)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := threshold.VerifyShuffle(suite, d.PublicKey, subs, res); err != nil {
-				return nil, nil, fmt.Errorf("scheme C: shuffle verify: %w", err)
-			}
-			subs, proof = res.Submissions, res.Proof
-		}
-		return subs, proof, nil
-	}
-	clientSubs, cproof, err := readBatch("subc:", "c")
-	if err != nil {
-		return err
-	}
-	relaySubs, rproof, err := readBatch("subr:", "r")
-	if err != nil {
-		return err
-	}
-	decrypt := func(subs []*threshold.Submission, client bool) ([]setup.Public, error) {
-		var out []setup.Public
-		for _, sub := range subs {
-			var shares []*threshold.SubmissionShare
-			for i := 0; i < 2; i++ {
-				sh, err := threshold.PartialDecryptSubmission(suite, d.Shares[i], sub)
-				if err != nil {
-					return nil, err
-				}
-				shares = append(shares, sh)
-			}
-			pub, err := threshold.CombineSubmissionShares(suite, sub, shares, 2)
-			if err != nil {
-				return nil, err
-			}
-			// The Scheme C ciphertext still carries exactly the 32-byte
-			// X25519 key. The receipt public key is public metadata fetched
-			// separately and attached to that key.
-			receiptPub, err := lookupReceiptPub(pub, dir, dht)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, setup.Public{Pub: pub, ReceiptPub: receiptPub, Client: client})
-		}
-		return out, nil
-	}
-	clients, err := decrypt(clientSubs, true)
-	if err != nil {
-		return err
-	}
-	relays, err := decrypt(relaySubs, false)
-	if err != nil {
-		return err
-	}
-	pubs := append(clients, relays...)
-	var seed [32]byte
-	h := sha256.New()
-	kb, _ := d.PublicKey.MarshalBinary()
-	h.Write(kb)
-	h.Write(cproof)
-	h.Write(rproof)
-	copy(seed[:], h.Sum(nil))
-	m, err := setup.BuildMatrixSeeded(pubs, seed)
-	if err != nil {
-		return err
-	}
-	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := os.WriteFile(out, b, 0o644); err != nil {
-		return err
-	}
-	if dht != "" {
-		if err := dhtPut("matrix", b, dht); err != nil {
-			return err
-		}
-	}
-	proofDoc := map[string]string{
-		"client": base64.StdEncoding.EncodeToString(cproof),
-		"relay":  base64.StdEncoding.EncodeToString(rproof),
-	}
-	pb, _ := json.MarshalIndent(proofDoc, "", "  ")
-	_ = os.WriteFile(filepath.Join(filepath.Dir(out), "shuffle-proofs.json"), pb, 0o644)
-	fmt.Printf("scheme C publish: %d clients + %d relays -> %d rows; shuffle proofs verified\n", len(clients), len(relays), len(m.Rows))
-	return nil
 }

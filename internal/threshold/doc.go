@@ -61,4 +61,29 @@
 // either keying the AEAD to the recovered ElGamal message point M (a different
 // KEM) or a zero-knowledge proof of correct AES re-encryption, neither of which
 // is provided by kyber's shuffle package.
+// # Split setup artifacts
+//
+// RunDKG is still an in-process DKG: the setup process briefly holds every AS
+// share. It immediately splits the result into a public-only DKG document
+// (SavePublic: threshold, Feldman commitments, public key, public node keys) and
+// one file per AS (SaveShare: that AS's index, scalar and the canonical
+// dkg_hash of the public DKG). LoadPublicDKG rejects any document containing a
+// private field; matrixlab publish uses only that loader; cmd/asnode loads the
+// public DKG from -dkg plus exactly one share file and refuses to start unless
+// the share's dkg_hash, index, commitments and scalar match that DKG. A
+// production deployment would replace RunDKG with a network DKG so no process
+// ever assembles all shares.
+//
+// # AS partial decryptions and DLEQ
+//
+// cmd/asnode attaches one Chaum-Pedersen DLEQ proof per chunk to every
+// SubmissionShare. For AS index i, chunk ciphertext C1 and partial P_i = s_i*C1,
+// the proof shows log_G(V_i) = log_{C1}(P_i), where V_i is the AS's Feldman
+// public share PublicShare(commits, i). The challenge is domain-separated and
+// bound to the AS index, chunk number and the whole submission. Both
+// matrixlab publish and cmd/verifier verify every proof before combining; a
+// forged partial is rejected even if its points would make the Lagrange
+// combination equal an attacker-chosen plaintext. The DKG must be exactly
+// 2-of-3 (threshold 2, three unique nodes), and a batch must contain exactly two
+// distinct partial indices that are DKG nodes.
 package threshold
