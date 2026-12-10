@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"dvpn-sim/internal/handshake"
+	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/torpath"
 )
@@ -204,5 +205,88 @@ func TestSingleLayerPayloadToExitOnly(t *testing.T) {
 	}
 	if !bytes.Equal(got, reply) {
 		t.Fatalf("client reply mismatch: %q", got)
+	}
+}
+
+func TestReceiptKeysInPublicMetadataAndRuntimeViews(t *testing.T) {
+	v := buildTestView(t)
+
+	// Every runtime view carries a receipt public key; the client also pins
+	// the entry's key, and each relay pins its prev/next receipt keys.
+	row := v.m.Rows[0]
+	if len(v.cf.ReceiptPub) != 32 || len(v.cf.EntryReceiptPub) != 32 {
+		t.Fatalf("client receipt pins: pub=%d entry=%d",
+			len(v.cf.ReceiptPub), len(v.cf.EntryReceiptPub))
+	}
+	for _, rf := range v.rf {
+		key, err := linkmeter.KeyFromSeed(rf.ReceiptPriv)
+		if err != nil {
+			t.Fatalf("relay position %d receipt seed: %v", rf.Position, err)
+		}
+		if !bytes.Equal(key.Pub, rf.ReceiptPub) {
+			t.Fatalf("position %d receipt seed does not match its public key", rf.Position)
+		}
+		if len(rf.PrevReceiptPub) != 32 {
+			t.Fatalf("position %d lacks prev receipt pub", rf.Position)
+		}
+		if rf.Position < 2 && len(rf.NextReceiptPub) != 32 {
+			t.Fatalf("position %d lacks next receipt pub", rf.Position)
+		}
+		if rf.Position == 2 && len(rf.NextReceiptPub) != 0 {
+			t.Fatalf("exit has a next receipt pub")
+		}
+	}
+
+	// The published matrix carries the receipt public keys as public
+	// metadata, visible without any private key.
+	b, err := json.Marshal(v.m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		ReceiptPubs []struct {
+			Pub        []byte `json:"pub"`
+			ReceiptPub []byte `json:"receipt_pub"`
+		} `json:"receipt_pubs"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.ReceiptPubs) != 4 {
+		t.Fatalf("matrix publishes %d receipt keys, want 4: %s", len(doc.ReceiptPubs), b)
+	}
+	got := map[string][]byte{}
+	for _, e := range doc.ReceiptPubs {
+		got[string(e.Pub)] = e.ReceiptPub
+		if len(e.ReceiptPub) != 32 {
+			t.Fatalf("receipt pub %x is %d bytes", e.Pub, len(e.ReceiptPub))
+		}
+	}
+	if !bytes.Equal(v.cf.EntryReceiptPub, got[string(row.EntryPub)]) {
+		t.Fatal("client did not pin the entry receipt key from public metadata")
+	}
+	for _, rf := range v.rf {
+		var prevPub, nextPub []byte
+		switch rf.Position {
+		case 0:
+			prevPub, nextPub = row.ClientPub, row.MiddlePub
+		case 1:
+			prevPub, nextPub = row.EntryPub, row.ExitPub
+		case 2:
+			prevPub = row.MiddlePub
+		}
+		if !bytes.Equal(rf.PrevReceiptPub, got[string(prevPub)]) {
+			t.Fatalf("position %d prev receipt key does not come from the matrix", rf.Position)
+		}
+		if rf.Position < 2 && !bytes.Equal(rf.NextReceiptPub, got[string(nextPub)]) {
+			t.Fatalf("position %d next receipt key does not come from the matrix", rf.Position)
+		}
+	}
+
+	// The receipt key is not the X25519 payload key.
+	for _, e := range doc.ReceiptPubs {
+		if bytes.Equal(e.Pub, e.ReceiptPub) {
+			t.Fatalf("receipt key equals X25519 key for %x", e.Pub)
+		}
 	}
 }

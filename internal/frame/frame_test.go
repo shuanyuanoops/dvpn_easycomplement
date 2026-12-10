@@ -39,3 +39,32 @@ func TestReplyType(t *testing.T) {
 		t.Fatalf("typ=%d tag=%d seq=%d", typ, tag, seq)
 	}
 }
+
+func TestMeteredRoundTrip(t *testing.T) {
+	inner := []byte("hello")
+	b, err := EncodeMetered(inner, 64, TypeSingle, 0xdeadbeef, 42, 398)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, typ, tag, seq, metered, err := DecodeMetered(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ != TypeSingle || tag != 0xdeadbeef || seq != 42 || metered != 398 || string(got) != string(inner) {
+		t.Fatalf("typ=%d tag=%x seq=%d metered=%d got=%q", typ, tag, seq, metered, got)
+	}
+	// The legacy four-value Decode still ignores metered but must see the same
+	// sequence and inner cell.
+	got, typ, tag, seq, err = Decode(b)
+	if err != nil || typ != TypeSingle || tag != 0xdeadbeef || seq != 42 || string(got) != string(inner) {
+		t.Fatalf("legacy Decode: typ=%d tag=%x seq=%d got=%q err=%v", typ, tag, seq, got, err)
+	}
+	// Encode leaves metered at zero.
+	b, err = Encode(inner, 64, TypeSingle, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, metered, err = DecodeMetered(b); err != nil || metered != 0 {
+		t.Fatalf("Encode metered=%d err=%v", metered, err)
+	}
+}

@@ -22,6 +22,7 @@ trap cleanup EXIT
 echo '== build =='
 go build -o bin/matrixlab ./cmd/matrixlab
 go build -o bin/matrixgate ./cmd/matrixgate
+go build -o bin/metercheck ./cmd/metercheck
 go build -o bin/dhtnode ./cmd/dhtnode
 go build -o bin/vca ./cmd/vca
 go build -o bin/chaind ./cmd/chaind
@@ -83,11 +84,16 @@ for p, pub in pos_pub.items():
     d["ip"] = addrs[p]
     with open(path, "w") as fh:
         json.dump(d, fh, indent=2)
+with open(tmp + "/positions.env", "w") as fh:
+    for p in sorted(assigned):
+        fh.write("POS%d_LABEL=%s\n" % (p, assigned[p]))
 print("positions: " + ", ".join("pos%d=%s@%s" % (p, assigned[p], addrs[p]) for p in sorted(assigned)))
 PY
 )
 echo "$POSITIONS"
-EXIT_LABEL="$(sed -n 's/.*pos2=\([^@]*\)@.*/\1/p' <<<"$POSITIONS")"
+# shellcheck disable=SC1090
+source "$TMP/positions.env"
+EXIT_LABEL="$POS2_LABEL"
 [[ -n "$EXIT_LABEL" ]] || { echo "could not determine which relay is position 2"; exit 1; }
 echo '== each participant publishes its encrypted-IP tuples =='
 for lbl in client relay-a relay-b relay-c; do
@@ -110,32 +116,49 @@ assert cf.get("entry"), cf
 assert cf["entry"] == "10.200.0.1:18101", cf
 assert len(raw(cf.get("exit_pub", ""))) == 32, cf
 assert len(raw(cf.get("client_priv", ""))) == 32, cf
+assert len(raw(cf.get("receipt_pub", ""))) == 32, cf
+assert len(raw(cf.get("entry_receipt_pub", ""))) == 32, cf
 assert "keys" not in cf and "role" not in cf and "id" not in cf, cf
+# The public matrix publishes the Ed25519 receipt public keys next to the
+# temporary X25519 keys. This is the documented public-metadata leak.
+m = json.load(open(tmp + "/matrix.json"))
+assert len(m.get("receipt_pubs", [])) == 4, m.keys()
+for e in m["receipt_pubs"]:
+    assert len(raw(e.get("pub", ""))) == 32, e
+    assert len(raw(e.get("receipt_pub", ""))) == 32, e
 positions = []
 for f in sorted(glob.glob(tmp + "/runtime-relay-*.json")):
     r = json.load(open(f))
     assert "id" not in r and "role" not in r, r
     assert r["position"] in (0, 1, 2), r
+    assert len(raw(r.get("receipt_pub", ""))) == 32, r
+    assert len(raw(r.get("receipt_priv", ""))) == 32, r
+    assert len(raw(r.get("prev_receipt_pub", ""))) == 32, r
     positions.append(r["position"])
     if r["position"] == 2:
         assert len(raw(r.get("exit_priv", ""))) == 32, r
         assert r.get("tun_ip"), r
+        assert not r.get("next_receipt_pub"), r
     else:
         assert not r.get("exit_priv"), r
         assert r.get("next") and r.get("prev"), r
+        assert len(raw(r.get("next_receipt_pub", ""))) == 32, r
 assert sorted(positions) == [0, 1, 2], positions
-print("views OK: positions=%s; only exit has a payload key" % positions)
+print("views OK: positions=%s; only exit has a payload key; each relay has a receipt key" % positions)
 PY
 echo '== relays (all start with -tun; only position 2 creates the exit TUN and claims usage) =='
 declare -A RELAY_PID=()
 for lbl in relay-a relay-b relay-c; do
   if [[ "$lbl" == "$EXIT_LABEL" ]]; then
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
+      -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
       -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
       -usage-epoch "$USAGE_EPOCH" -usage-interval "$USAGE_INTERVAL" \
       > "$TMP/$lbl.log" 2>&1 &
   else
-    bin/matrixlab relay -file "$TMP/$lbl.json" -tun > "$TMP/$lbl.log" 2>&1 &
+    bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
+      -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
+      > "$TMP/$lbl.log" 2>&1 &
   fi
   RELAY_PID[$lbl]=$!
   PIDS+=($!)
@@ -169,6 +192,7 @@ USAGE_KEY=$(cat "$TMP/usage.key")
 nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun \
   -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-pin "$LEAF_SHA" \
   -ech-config "$ECH" -usage-key "$USAGE_KEY" \
+  -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-client.jsonl" \
   -usage-out "$TMP/grant.json" -usage-session "$USAGE_SESSION" \
   -usage-epoch "$USAGE_EPOCH" -usage-client client -usage-interval "$USAGE_INTERVAL" \
   > "$TMP/client.log" 2>&1 & CPID=$!
@@ -209,11 +233,63 @@ fi
 wait "$CPID" 2>/dev/null || true
 CPID=""
 grep -q 'usage final grant' "$TMP/client.log" || { echo 'client did not write a final grant on SIGTERM'; cat "$TMP/client.log"; exit 1; }
+# The client drains L0 receipts before it exits. Assert the sender-side final
+# state, not just that a ledger file exists.
+grep -Eq 'matrix client receipts link=matrix/0 sent=[1-9][0-9]* confirmed=[1-9][0-9]* bytes=[1-9][0-9]* packets=[1-9][0-9]* pending=0 complete=true' "$TMP/client.log" \
+  || { echo 'L0 receipts incomplete on the client'; grep 'matrix client receipts' "$TMP/client.log"; exit 1; }
+# L1/L2 are verified by the relays. Wait while the exit is still alive to answer
+# L2 receipt queries, then stop the exit and the two forwarding relays.
+relay_link_complete() {
+  local log="$1" link="$2"
+  grep -Eq "receipts link=${link} sent=[1-9][0-9]* confirmed=[1-9][0-9]* bytes=[1-9][0-9]* packets=[1-9][0-9]* pending=0 complete=true" "$log" 2>/dev/null
+}
+for _ in $(seq 1 100); do
+  if relay_link_complete "$TMP/$POS0_LABEL.log" matrix/1 && relay_link_complete "$TMP/$POS1_LABEL.log" matrix/2; then
+    break
+  fi
+  sleep .05
+done
+relay_link_complete "$TMP/$POS0_LABEL.log" matrix/1 \
+  || { echo 'L1 receipts incomplete at position 0'; grep 'receipts link=' "$TMP/$POS0_LABEL.log"; exit 1; }
+relay_link_complete "$TMP/$POS1_LABEL.log" matrix/2 \
+  || { echo 'L2 receipts incomplete at position 1'; grep 'receipts link=' "$TMP/$POS1_LABEL.log"; exit 1; }
 # The exit position also flushes a final claim on SIGTERM.
 EXIT_PID="${RELAY_PID[$EXIT_LABEL]}"
 kill -TERM "$EXIT_PID" 2>/dev/null || true
 wait "$EXIT_PID" 2>/dev/null || true
 grep -q 'usage final claim' "$TMP/$EXIT_LABEL.log" || { echo 'exit did not write a final claim on SIGTERM'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
+# Stop the two forwarding relays after their downstream receipt work is done.
+for lbl in "$POS0_LABEL" "$POS1_LABEL"; do
+  pid="${RELAY_PID[$lbl]:-}"
+  if [[ -n "$pid" ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+done
+echo '== per-link receipts: L0 client->pos0, L1 pos0->pos1, L2 pos1->pos2 =='
+# Record the final sender-side status after the relays stopped.
+grep -E 'receipts link=' "$TMP/client.log" | tail -1
+grep -E 'receipts link=' "$TMP/$POS0_LABEL.log" | tail -1
+grep -E 'receipts link=' "$TMP/$POS1_LABEL.log" | tail -1
+bin/metercheck -session "$USAGE_SESSION" \
+  -l0 "$TMP/receipts-client.jsonl" \
+  -l1 "$TMP/receipts-$POS0_LABEL.jsonl" \
+  -l2 "$TMP/receipts-$POS1_LABEL.jsonl" | tee "$TMP/metercheck.out"
+python3 - "$TMP/metercheck.out" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+vals = {}
+for line in text.splitlines():
+    m = re.match(r'link=(matrix/\d) packets=(\d+) bytes=(\d+)', line)
+    if m:
+        vals[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+assert sorted(vals) == ["matrix/0", "matrix/1", "matrix/2"], vals
+assert all(p > 0 and b > 0 for p, b in vals.values()), vals
+assert vals["matrix/0"][0] == vals["matrix/1"][0] == vals["matrix/2"][0], vals
+assert vals["matrix/0"][1] == vals["matrix/1"][1] == vals["matrix/2"][1], vals
+assert "metercheck: 3 links OK" in text, text
+print("metercheck: all three links have confirmed bytes/packets >0: %s" % vals)
+PY
 python3 - "$TMP" <<'PY'
 import json, sys
 tmp = sys.argv[1]
@@ -252,3 +328,4 @@ PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
 echo "OK: chaind registered exit and recorded settlement"
+echo "OK: per-link metering: metercheck confirmed >0 bytes and packets on L0, L1 and L2"

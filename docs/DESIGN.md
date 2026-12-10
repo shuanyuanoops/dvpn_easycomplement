@@ -258,6 +258,32 @@ paid = min(grant, claim)
 优先级：逐链路 seq + ACK > 每跳独立计数 > Merkle/随机挑战 > 争议规则 > TEE/ZK。
 
 
+### 5.5 已实现的最小闭环
+
+当前已经实现并验证：
+
+- 三条链路独立：`matrix/0` client→pos0，`matrix/1` pos0→pos1，`matrix/2` pos1→pos2；
+- 每条链路独立 seq，不使用全局 cell hash；
+- 每个 client/relay 一把独立 Ed25519 receipt key；
+- 每收到一个数据帧，接收方签一条 receipt：
+  `session, link_id, seq, bytes, packets, sender_pub, receiver_pub, sig`；
+- 发送方验证签名、link_id、seq、bytes 后写 JSONL；
+- receipt 丢失时，sender 发 `TypeReceiptQuery`，receiver 从缓存重发；
+- `cmd/metercheck` 独立校验三条 ledger：签名、重复、序号、跨链路 pub 衔接、
+  总 bytes/packets；
+- `scripts/run_matrix_dist.sh` 实测 L0/L1/L2 都是 6 包 / 398 B。
+
+限制：
+
+- 这是**每帧一条 receipt**，不是 batch/Merkle；
+- 只计量去程，回程不计量；
+- 没有用 receipt 做链上逐跳付款；链上仍只结算 exit 的 grant/claim；
+- receipt 公钥作为公开 metadata 发布，会把 X25519 临时公钥和 receipt 公钥关联；
+- sender 只能证明“我收到下游签名确认”，不能证明 exit 真的交付给 dest；
+- 没有可信第三方观察者时，仍无法在所有情况下区分网络丢包和接收方故意不确认。
+
+
+
 ## 6. 链
 
 `chaind` 是**单进程模拟账本**，不是共识链：
@@ -304,6 +330,8 @@ registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 | `internal/transport` | UDP/TLS FrameConn、ECH、pin |
 | `internal/tun` | TUN 设备 |
 | `internal/usage` | grant/claim/settle |
+| `internal/linkmeter` | 逐链路 receipt 签名/校验/ledger |
+| `cmd/metercheck` | 独立验证三条链路 ledger |
 | `internal/vca` | 虚拟 CA |
 | `internal/chainstore` | chaind 状态/校验/持久化 |
 | `internal/ech` | ECHConfig 生成 |
@@ -348,7 +376,8 @@ go test ./...
 - chaind 不是共识链；
 - TLS 只保护 client↔gateway；
 - relay 之间 UDP；
-- usage 只结算 exit，没有逐跳 claim/逐包证明；
+- usage 结算仍只到 exit；逐链路 receipt 已有，但还没有用于逐跳付款；
+- 逐链路 receipt 是每帧一条，不是 batch/Merkle；
 - 没有 cover traffic/抗流量分析；
 - 没有真链、没有真 USDC 结算；
 - 没有 CA 撤销/轮换（CA 视为完全安全）。

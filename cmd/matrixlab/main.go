@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -26,6 +27,7 @@ import (
 	"dvpn-sim/internal/dhtnet"
 	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
+	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
@@ -61,9 +63,41 @@ func main() {
 	}
 }
 
+// marshalReceiptFrame puts one signed receipt into a fixed-size frame. The
+// receipt is JSON (~500 bytes for Ed25519 keys), comfortably inside the
+// 1200-byte frame; if it ever did not fit, Encode returns an error instead of
+// silently dropping the ACK.
+func marshalReceiptFrame(rec linkmeter.Receipt, size int) ([]byte, error) {
+	b, err := linkmeter.MarshalReceipt(rec)
+	if err != nil {
+		return nil, err
+	}
+	return frame.Encode(b, size, frame.TypeReceipt, 0, 0)
+}
+
+// marshalQueryFrame asks the downstream receiver to retransmit receipts after
+// the sender's last contiguous seq. It is a separate control frame, not a
+// modification of the data frame, so the 1200-byte data path is unchanged.
+func marshalQueryFrame(q linkmeter.Query, size int) ([]byte, error) {
+	b, err := linkmeter.MarshalQuery(q)
+	if err != nil {
+		return nil, err
+	}
+	return frame.Encode(b, size, frame.TypeReceiptQuery, 0, 0)
+}
+
 // relay is a generic forwarding node. It learns its position (0/1/2) from its
 // runtime file. Position 0/1 forwards the opaque inner cell; only position 2
 // (exit) opens the single-layer payload with its temporary private key.
+//
+// Metering is per link:
+//
+//	position 0 receives L0 (session/0) and signs L0 receipts for the client;
+//	position 1 receives L1 (session/1) and signs L1 receipts for position 0;
+//	position 2 receives L2 (session/2) and signs L2 receipts for position 1.
+//
+// A relay also sends on its downstream link (position p sends session/"p+1")
+// and verifies each receipt against NextReceiptPub before recording it.
 func relay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	file := fs.String("file", "", "relay json")
@@ -72,11 +106,34 @@ func relay(args []string) {
 	usageSession := fs.String("usage-session", "matrix", "usage session id")
 	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "claim refresh interval")
+	session := fs.String("session", "matrix", "metering session shared by all links")
+	receiptOut := fs.String("receipt-out", "", "verified per-link receipt ledger (JSONL)")
 	fs.Parse(args)
 	r, err := matrix.ReadRelay(*file)
 	if err != nil {
 		log.Fatal(err)
 	}
+	recvKey, err := linkmeter.KeyFromSeed(r.ReceiptPriv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	receiver, err := linkmeter.NewReceiver(*session, r.Position, recvKey, r.PrevReceiptPub)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var sender *linkmeter.Sender
+	if !r.IsExit() {
+		sender, err = linkmeter.NewSender(linkmeter.Expected{
+			Session:     *session,
+			LinkID:      linkmeter.LinkID(*session, r.Position+1),
+			SenderPub:   r.ReceiptPub,
+			ReceiverPub: r.NextReceiptPub,
+		}, *receiptOut)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	addr, err := net.ResolveUDPAddr("udp", r.Listen)
 	if err != nil {
 		log.Fatal(err)
@@ -86,13 +143,22 @@ func relay(args []string) {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q\n", r.Position, r.Listen, r.Next, r.Prev)
+	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q receipt_recv_link=%s\n",
+		r.Position, r.Listen, r.Next, r.Prev, receiver.LinkID())
+	if sender != nil {
+		fmt.Printf("relay pos=%d receipt_send_link=%s receipt_out=%q\n", r.Position, sender.LinkID(), *receiptOut)
+	} else {
+		fmt.Printf("relay pos=%d is the exit: it signs %s receipts and has no downstream link\n",
+			r.Position, receiver.LinkID())
+	}
 
 	// Only the exit position decrypts payload and can claim usage. Its claim
 	// key is fresh Ed25519; the Node field is the X25519 public key derived
 	// from ExitPriv, i.e. exactly the hex(ExitPub) the client signs against.
 	var exitBytes, exitPackets atomic.Int64
 	var claimWriter *usageWriter
+	var writeClaim func() error
+	var claimNode string
 	if r.IsExit() && *claimOut != "" {
 		claimPub, claimPriv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -102,11 +168,11 @@ func relay(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		node := hex.EncodeToString(exitKey.PublicKey().Bytes())
-		writeClaim := func() error {
+		claimNode = hex.EncodeToString(exitKey.PublicKey().Bytes())
+		writeClaim = func() error {
 			claim := usage.Claim{
 				Session: *usageSession,
-				Node:    node,
+				Node:    claimNode,
 				Epoch:   *usageEpoch,
 				Bytes:   exitBytes.Load(),
 				Packets: exitPackets.Load(),
@@ -119,19 +185,77 @@ func relay(args []string) {
 			log.Fatalf("usage claim: %v", err)
 		}
 		claimWriter = startUsageWriter(*usageInterval, writeClaim)
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	}
+
+	// Periodically ask the downstream receiver for missing receipts. This is
+	// what lets a sender require a gap-free sequence even though receipts ride
+	// on UDP/TLS: the receiver caches signed receipts and answers queries.
+	stopQueries := make(chan struct{})
+	var stopQueryOnce sync.Once
+	stopQueryLoop := func() { stopQueryOnce.Do(func() { close(stopQueries) }) }
+	if sender != nil {
 		go func() {
-			<-sig
-			claimWriter.stop()
-			if err := writeClaim(); err != nil {
-				log.Printf("usage final claim: %v", err)
+			t := time.NewTicker(100 * time.Millisecond)
+			defer t.Stop()
+			lastLog := time.Now()
+			for {
+				select {
+				case <-stopQueries:
+					return
+				case now := <-t.C:
+					st := sender.Status()
+					if now.Sub(lastLog) >= 500*time.Millisecond {
+						fmt.Printf("relay pos=%d receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
+							r.Position, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
+						lastLog = now
+					}
+					if st.Complete {
+						continue
+					}
+					out, err := marshalQueryFrame(linkmeter.Query{
+						Session:  *session,
+						LinkID:   sender.LinkID(),
+						AfterSeq: sender.QueryAfter(),
+					}, 1200)
+					if err != nil {
+						log.Printf("relay pos=%d query encode: %v", r.Position, err)
+						continue
+					}
+					send(conn, out, r.Next)
+				}
 			}
-			fmt.Printf("relay pos=%d usage final claim bytes=%d packets=%d node=%s\n",
-				r.Position, exitBytes.Load(), exitPackets.Load(), node)
-			os.Exit(0)
 		}()
 	}
+
+	// One signal handler for every relay: flush the exit claim if any, log the
+	// final per-link receipt state, and exit. The script SIGTERMs relays so the
+	// final status is deterministic.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		stopQueryLoop()
+		if claimWriter != nil {
+			claimWriter.stop()
+		}
+		if writeClaim != nil {
+			if err := writeClaim(); err != nil {
+				log.Printf("usage final claim: %v", err)
+			} else {
+				fmt.Printf("relay pos=%d usage final claim bytes=%d packets=%d node=%s\n",
+					r.Position, exitBytes.Load(), exitPackets.Load(), claimNode)
+			}
+		}
+		if sender != nil {
+			st := sender.Status()
+			fmt.Printf("relay pos=%d receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
+				r.Position, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
+			if err := sender.Close(); err != nil {
+				log.Printf("relay pos=%d receipt close: %v", r.Position, err)
+			}
+		}
+		os.Exit(0)
+	}()
 
 	var lastClientPub atomic.Pointer[[]byte]
 	var tunDev *tun.Native
@@ -182,14 +306,18 @@ func relay(args []string) {
 		if err != nil {
 			return
 		}
-		inner, typ, tag, seq, err := frame.Decode(buf[:n])
+		inner, typ, tag, seq, metered, err := frame.DecodeMetered(buf[:n])
 		if err != nil {
 			continue
 		}
 		switch typ {
 		case frame.TypeSingle, frame.TypeForward:
-			if r.Position == 0 {
+			if r.Position == 0 && typ == frame.TypeSingle {
 				clientAddr = remote
+			}
+			if metered == 0 || int64(metered) > int64(len(inner)) {
+				log.Printf("relay pos=%d drop data seq=%d: metered=%d inner=%d", r.Position, seq, metered, len(inner))
+				continue
 			}
 			if r.IsExit() {
 				if len(inner) < 32+handshake.Overhead {
@@ -200,6 +328,17 @@ func relay(args []string) {
 				if err != nil {
 					log.Printf("open: %v", err)
 					continue
+				}
+				// The exit signs after decryption, using the actual plaintext
+				// length. Position 1 pinned the metered value it forwarded, so
+				// a mismatch is rejected by that sender, not papered over.
+				rec, err := receiver.Receipt(seq, int64(len(payload)), 1)
+				if err != nil {
+					log.Printf("relay pos=%d receipt: %v", r.Position, err)
+				} else if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
+				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
+					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
 				}
 				// Claim the decrypted plaintext, i.e. the bytes the client
 				// put into the exit-bound payload (same count as the grant).
@@ -230,11 +369,28 @@ func relay(args []string) {
 				send(conn, out, r.Prev)
 				continue
 			}
-			if r.Next == "" {
+			// Forwarding position: sign the receipt for the link this relay
+			// just received on, then hand the opaque cell to the next link
+			// with that link's own sequence number.
+			rec, err := receiver.Receipt(seq, int64(metered), 1)
+			if err != nil {
+				log.Printf("relay pos=%d receipt: %v", r.Position, err)
+			} else if out, err := marshalReceiptFrame(rec, 1200); err != nil {
+				log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
+			} else if _, err := conn.WriteToUDP(out, remote); err != nil {
+				log.Printf("relay pos=%d receipt send: %v", r.Position, err)
+			}
+			if sender == nil || r.Next == "" {
 				continue
 			}
-			out, err := frame.Encode(inner, 1200, frame.TypeForward, tag, seq)
+			lseq, err := sender.NextSeq(int64(metered))
 			if err != nil {
+				log.Printf("relay pos=%d next seq: %v", r.Position, err)
+				continue
+			}
+			out, err := frame.EncodeMetered(inner, 1200, frame.TypeForward, tag, lseq, metered)
+			if err != nil {
+				log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 				continue
 			}
 			send(conn, out, r.Next)
@@ -248,6 +404,41 @@ func relay(args []string) {
 				}
 			} else if r.Prev != "" {
 				send(conn, buf[:n], r.Prev)
+			}
+		case frame.TypeReceipt:
+			if sender == nil {
+				continue
+			}
+			rec, err := linkmeter.UnmarshalReceipt(inner)
+			if err != nil {
+				log.Printf("relay pos=%d bad receipt: %v", r.Position, err)
+				continue
+			}
+			if err := sender.Accept(rec); err != nil {
+				log.Printf("relay pos=%d receipt rejected: %v", r.Position, err)
+				continue
+			}
+		case frame.TypeReceiptQuery:
+			q, err := linkmeter.UnmarshalQuery(inner)
+			if err != nil {
+				log.Printf("relay pos=%d bad receipt query: %v", r.Position, err)
+				continue
+			}
+			if q.Session != *session || q.LinkID != receiver.LinkID() {
+				log.Printf("relay pos=%d receipt query for %q/%q, want %q/%q",
+					r.Position, q.Session, q.LinkID, *session, receiver.LinkID())
+				continue
+			}
+			for _, rec := range receiver.CachedAfter(q.AfterSeq, 256) {
+				out, err := marshalReceiptFrame(rec, 1200)
+				if err != nil {
+					log.Printf("relay pos=%d retransmit encode: %v", r.Position, err)
+					continue
+				}
+				if _, err := conn.WriteToUDP(out, remote); err != nil {
+					log.Printf("relay pos=%d retransmit: %v", r.Position, err)
+					break
+				}
 			}
 		}
 	}
@@ -380,6 +571,8 @@ func client(args []string) {
 	usageClient := fs.String("usage-client", "client", "client label in grants")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "grant refresh interval")
 	usageKeyHex := fs.String("usage-key", "", "optional Ed25519 usage private key (hex seed or private key)")
+	session := fs.String("session", "matrix", "metering session shared by all links")
+	receiptOut := fs.String("receipt-out", "", "verified L0 receipt ledger (JSONL)")
 	fs.Parse(args)
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
@@ -409,6 +602,30 @@ func client(args []string) {
 		log.Fatal(err)
 	}
 	defer conn.Close()
+
+	// The client is the sender of L0 (session/0). It pins position 0's
+	// Ed25519 receipt key from its runtime view and will not count a byte
+	// until a receipt verifies under exactly that key.
+	sender, err := linkmeter.NewSender(linkmeter.Expected{
+		Session:     *session,
+		LinkID:      linkmeter.LinkID(*session, 0),
+		SenderPub:   c.ReceiptPub,
+		ReceiverPub: c.EntryReceiptPub,
+	}, *receiptOut)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("matrix client receipt_send_link=%s receipt_out=%q\n", sender.LinkID(), *receiptOut)
+
+	// TLS allows one reader and one writer at a time. Queries and data frames
+	// are both writes, so serialize them here rather than interleaving bytes
+	// in the TLS stream.
+	var writeMu sync.Mutex
+	writeFrame := func(b []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteFrame(b)
+	}
 
 	clientKey, err := ecdh.X25519().NewPrivateKey(c.ClientPriv)
 	if err != nil {
@@ -490,38 +707,112 @@ func client(args []string) {
 				return
 			}
 			inner, typ, _, _, err := frame.Decode(frameBytes)
-			if err != nil || typ != frame.TypeReply {
-				continue
-			}
-			plain, err := handshake.Open(c.ClientPriv, inner)
 			if err != nil {
 				continue
 			}
-			if tunDev != nil {
-				tunDev.Write(plain)
-			} else {
-				replies.Add(1)
+			switch typ {
+			case frame.TypeReceipt:
+				rec, err := linkmeter.UnmarshalReceipt(inner)
+				if err != nil {
+					log.Printf("matrix client bad receipt: %v", err)
+					continue
+				}
+				if err := sender.Accept(rec); err != nil {
+					log.Printf("matrix client receipt rejected: %v", err)
+					continue
+				}
+			case frame.TypeReply:
+				plain, err := handshake.Open(c.ClientPriv, inner)
+				if err != nil {
+					continue
+				}
+				if tunDev != nil {
+					tunDev.Write(plain)
+				} else {
+					replies.Add(1)
+				}
 			}
 		}
 	}()
+
+	// Ask position 0 to retransmit any receipts still missing. The receiver
+	// caches signed receipts, so a lost ACK is repaired without renumbering
+	// and without accepting a gap as complete.
+	stopQueries := make(chan struct{})
+	var stopQueryOnce sync.Once
+	stopQueryLoop := func() { stopQueryOnce.Do(func() { close(stopQueries) }) }
+	sendQuery := func() {
+		if sender.Complete() {
+			return
+		}
+		out, err := marshalQueryFrame(linkmeter.Query{
+			Session:  *session,
+			LinkID:   sender.LinkID(),
+			AfterSeq: sender.QueryAfter(),
+		}, frameSize)
+		if err != nil {
+			log.Printf("matrix client query encode: %v", err)
+			return
+		}
+		if err := writeFrame(out); err != nil {
+			log.Printf("matrix client query send: %v", err)
+		}
+	}
+	go func() {
+		t := time.NewTicker(100 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopQueries:
+				return
+			case <-t.C:
+				sendQuery()
+			}
+		}
+	}()
+
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		stopQueryLoop()
+		if tunDev != nil {
+			tunDev.Close()
+		}
+		// Drain receipts for every seq already allocated on L0. The timeout
+		// is bounded: a genuine data-plane loss is reported, never hidden.
+		deadline := time.Now().Add(2 * time.Second)
+		for !sender.Complete() && time.Now().Before(deadline) {
+			sendQuery()
+			time.Sleep(50 * time.Millisecond)
+		}
+		st := sender.Status()
+		fmt.Printf("matrix client receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
+			st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
+		if err := sender.Close(); err != nil {
+			log.Printf("matrix client receipt close: %v", err)
+		}
+		if finalGrant != nil {
+			finalGrant()
+		}
+	}
+	runShutdown := func() { shutdownOnce.Do(shutdown) }
 
 	tag := uint64(1)
 	if *tunMode {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		var signaled atomic.Bool
+		watchDone := make(chan struct{})
 		go func() {
 			<-sig
 			// A raw syscall.Read blocked on the TUN fd is not guaranteed to
-			// return just because another goroutine closes the fd, so flush
-			// the final grant here and exit.
-			tunDev.Close()
-			if finalGrant != nil {
-				finalGrant()
-			}
+			// return just because another goroutine closes the fd, so the
+			// signal path does the receipt drain and exits itself.
+			signaled.Store(true)
+			runShutdown()
+			close(watchDone)
 			os.Exit(0)
 		}()
 		buf := make([]byte, c.MTU)
-		var seq uint64
 		for {
 			nn, err := tunDev.Read(buf)
 			if err != nil {
@@ -534,12 +825,16 @@ func client(args []string) {
 			if err != nil {
 				continue
 			}
-			seq++
-			out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, seq)
+			seq, err := sender.NextSeq(int64(nn))
+			if err != nil {
+				log.Printf("matrix client next seq: %v", err)
+				continue
+			}
+			out, err := frame.EncodeMetered(inner, frameSize, frame.TypeSingle, tag, seq, uint32(nn))
 			if err != nil {
 				continue
 			}
-			if err := conn.WriteFrame(out); err != nil {
+			if err := writeFrame(out); err != nil {
 				break
 			}
 			// Count payload read from the client TUN only after the frame
@@ -548,6 +843,11 @@ func client(args []string) {
 			usagePackets.Add(1)
 		}
 		fmt.Printf("matrix client TUN done\n")
+		if signaled.Load() {
+			<-watchDone
+			return
+		}
+		runShutdown()
 		return
 	}
 	for i := 0; i < *n; i++ {
@@ -557,13 +857,17 @@ func client(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.Encode(inner, frameSize, frame.TypeSingle, tag, uint64(i+1))
+		seq, err := sender.NextSeq(int64(len(payload)))
 		if err != nil {
 			log.Fatal(err)
 		}
-		conn.WriteFrame(out)
+		out, err := frame.EncodeMetered(inner, frameSize, frame.TypeSingle, tag, seq, uint32(len(payload)))
+		if err != nil {
+			log.Fatal(err)
+		}
+		writeFrame(out)
 	}
-	time.Sleep(300 * time.Millisecond)
+	runShutdown()
 	transportName := "udp"
 	if *tlsMode {
 		transportName = "tls"
@@ -571,9 +875,8 @@ func client(args []string) {
 			transportName = "tls+pin"
 		}
 	}
-	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; no hop IDs)\n", *n, replies.Load(), c.Entry, transportName)
+	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; per-link receipts)\n", *n, replies.Load(), c.Entry, transportName)
 }
-
 func initParticipant(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	label := fs.String("label", "", "local label used only in local filenames")
@@ -637,9 +940,16 @@ func initParticipant(args []string) {
 		if err := dhtPut(prefix+tok, b, *dhtBootstrap); err != nil {
 			log.Fatalf("dht sub: %v", err)
 		}
-		fmt.Printf("init label=%s kind=%s: submission in DHT under random token\n", *label, *kind)
+		// The receipt public key is deliberately public metadata, keyed by the
+		// X25519 public key. It is NOT inside the Scheme C submission: that
+		// submission is the fixed 32-byte X25519 key and must keep working.
+		// This leaks the link "X25519 pub <-> Ed25519 receipt pub".
+		if err := dhtPut("rcpt:"+hex.EncodeToString(p.Pub()), p.ReceiptPub(), *dhtBootstrap); err != nil {
+			log.Fatalf("dht receipt pub: %v", err)
+		}
+		fmt.Printf("init label=%s kind=%s: submission in DHT under random token; receipt pub is public metadata\n", *label, *kind)
 	}
-	fmt.Printf("init label=%s kind=%s pub=%x\n", *label, *kind, p.Pub())
+	fmt.Printf("init label=%s kind=%s pub=%x receipt_pub=%x\n", *label, *kind, p.Pub(), p.ReceiptPub())
 }
 
 func dkgCmd(args []string) {
@@ -862,6 +1172,39 @@ func resolve(args []string) {
 	fmt.Printf("resolve %s -> %s\n", p.Label, *out)
 }
 
+// lookupReceiptPub finds the public Ed25519 receipt key for a decrypted
+// X25519 key. Scheme C deliberately still encrypts only the fixed 32-byte
+// X25519 key; the receipt key is public metadata. It is fetched from the DHT
+// key "rcpt:<hex(x25519 pub)>" or from the local pub-*.json files written by
+// init. Either way it is not part of the encrypted submission.
+func lookupReceiptPub(pub []byte, dir, dht string) ([]byte, error) {
+	if len(pub) != 32 {
+		return nil, fmt.Errorf("scheme C: decrypted key is %d bytes, want 32", len(pub))
+	}
+	if dht != "" {
+		if b, err := dhtGet("rcpt:"+hex.EncodeToString(pub), dht); err == nil && len(b) == 32 {
+			fmt.Printf("receipt pub for x25519=%x from DHT public metadata\n", pub)
+			return append([]byte(nil), b...), nil
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "pub-*.json"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var p setup.Public
+		if err := json.Unmarshal(b, &p); err != nil {
+			continue
+		}
+		if len(p.ReceiptPub) == 32 && bytes.Equal(p.Pub, pub) {
+			fmt.Printf("receipt pub for x25519=%x from local public metadata %s\n", pub, filepath.Base(f))
+			return append([]byte(nil), p.ReceiptPub...), nil
+		}
+	}
+	return nil, fmt.Errorf("scheme C: no public receipt key for X25519 key %x", pub)
+}
+
 func dhtPut(key string, val []byte, bootstrap string) error {
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -975,7 +1318,14 @@ func publishSchemeC(dir, dht, dkgFile, out string) error {
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, setup.Public{Pub: pub, Client: client})
+			// The Scheme C ciphertext still carries exactly the 32-byte
+			// X25519 key. The receipt public key is public metadata fetched
+			// separately and attached to that key.
+			receiptPub, err := lookupReceiptPub(pub, dir, dht)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, setup.Public{Pub: pub, ReceiptPub: receiptPub, Client: client})
 		}
 		return out, nil
 	}

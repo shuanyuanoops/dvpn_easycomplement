@@ -1,21 +1,26 @@
 package setup
 
 import (
+	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 
 	"dvpn-sim/internal/handshake"
+	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/torpath"
 )
 
-// Participant owns a temporary keypair. Label and Kind are local setup
-// metadata, never published. A participant is either a client or a generic
-// relay; its network position comes from the matrix row, not from its Kind.
+// Participant owns a temporary X25519 payload keypair and a separate Ed25519
+// receipt keypair. Label and Kind are local setup metadata, never published. A
+// participant is either a client or a generic relay; its network position comes
+// from the matrix row, not from its Kind.
 type Participant struct {
 	Label string
 	Kind  string // client|relay
@@ -26,6 +31,9 @@ type Participant struct {
 
 	priv *ecdh.PrivateKey
 	pub  []byte
+
+	receiptPriv ed25519.PrivateKey
+	receiptPub  ed25519.PublicKey
 }
 
 func New(label, kind, ip, tunIP string) (*Participant, error) {
@@ -38,37 +46,64 @@ func New(label, kind, ip, tunIP string) (*Participant, error) {
 	if err != nil {
 		return nil, err
 	}
+	rk, err := linkmeter.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
 	tun := "dvpn0"
 	if kind == "relay" {
 		tun = "dvpn1"
 	}
-	return &Participant{Label: label, Kind: kind, IP: ip, TUNIP: tunIP, TUN: tun, MTU: 800, priv: priv, pub: priv.PublicKey().Bytes()}, nil
+	return &Participant{
+		Label: label, Kind: kind, IP: ip, TUNIP: tunIP, TUN: tun, MTU: 800,
+		priv: priv, pub: priv.PublicKey().Bytes(),
+		receiptPriv: rk.Priv, receiptPub: rk.Pub,
+	}, nil
 }
 
 func (p *Participant) Pub() []byte { return p.pub }
 
-// Public is the only part of a participant that leaves its process. It has no
-// ID, label, address, or fixed position: just the temporary public key and the
-// functional client/relay class needed to build rows.
-type Public struct {
-	Pub    []byte `json:"pub"`
-	Client bool   `json:"client,omitempty"`
+// ReceiptPub is the Ed25519 receipt public key. It is public metadata: it goes
+// into the published matrix so a sender can pin its downstream receiver.
+func (p *Participant) ReceiptPub() []byte {
+	return append([]byte(nil), p.receiptPub...)
 }
 
-func (p *Participant) Public() Public { return Public{Pub: p.pub, Client: p.Kind == "client"} }
+// Public is the only part of a participant that leaves its process. It has no
+// ID, label, address, or fixed position: the temporary X25519 public key, the
+// Ed25519 receipt public key, and the functional client/relay class needed to
+// build rows.
+//
+// LEAK: the receipt public key is public metadata, not an anonymity-preserving
+// key. Publishing it next to the X25519 key links "this temporary payload key"
+// to "this receipt key". That is intentional so a sender can verify its
+// downstream neighbor, and it is documented as a limitation of this loop.
+type Public struct {
+	Pub        []byte `json:"pub"`
+	ReceiptPub []byte `json:"receipt_pub,omitempty"`
+	Client     bool   `json:"client,omitempty"`
+}
+
+func (p *Participant) Public() Public {
+	return Public{Pub: p.pub, ReceiptPub: p.ReceiptPub(), Client: p.Kind == "client"}
+}
 
 type privateJSON struct {
-	Label string `json:"label,omitempty"`
-	Kind  string `json:"kind"`
-	IP    string `json:"ip"`
-	TUNIP string `json:"tun_ip,omitempty"`
-	TUN   string `json:"tun,omitempty"`
-	MTU   int    `json:"mtu,omitempty"`
-	Priv  []byte `json:"priv"`
+	Label       string `json:"label,omitempty"`
+	Kind        string `json:"kind"`
+	IP          string `json:"ip"`
+	TUNIP       string `json:"tun_ip,omitempty"`
+	TUN         string `json:"tun,omitempty"`
+	MTU         int    `json:"mtu,omitempty"`
+	Priv        []byte `json:"priv"`
+	ReceiptPriv []byte `json:"receipt_priv,omitempty"` // 32-byte Ed25519 seed
 }
 
 func (p *Participant) Save(path string) error {
-	b, err := json.MarshalIndent(privateJSON{Label: p.Label, Kind: p.Kind, IP: p.IP, TUNIP: p.TUNIP, TUN: p.TUN, MTU: p.MTU, Priv: p.priv.Bytes()}, "", "  ")
+	b, err := json.MarshalIndent(privateJSON{
+		Label: p.Label, Kind: p.Kind, IP: p.IP, TUNIP: p.TUNIP, TUN: p.TUN, MTU: p.MTU,
+		Priv: p.priv.Bytes(), ReceiptPriv: p.receiptPriv.Seed(),
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -89,34 +124,122 @@ func Load(path string) (*Participant, error) {
 	default:
 		return nil, fmt.Errorf("setup: bad kind %q", f.Kind)
 	}
+	if len(f.ReceiptPriv) == 0 {
+		return nil, fmt.Errorf("setup: %s has no Ed25519 receipt key; re-run init", path)
+	}
 	priv, err := ecdh.X25519().NewPrivateKey(f.Priv)
 	if err != nil {
 		return nil, err
 	}
-	return &Participant{Label: f.Label, Kind: f.Kind, IP: f.IP, TUNIP: f.TUNIP, TUN: f.TUN, MTU: f.MTU, priv: priv, pub: priv.PublicKey().Bytes()}, nil
+	rk, err := linkmeter.KeyFromSeed(f.ReceiptPriv)
+	if err != nil {
+		return nil, err
+	}
+	return &Participant{
+		Label: f.Label, Kind: f.Kind, IP: f.IP, TUNIP: f.TUNIP, TUN: f.TUN, MTU: f.MTU,
+		priv: priv, pub: priv.PublicKey().Bytes(),
+		receiptPriv: rk.Priv, receiptPub: rk.Pub,
+	}, nil
 }
 
-// Matrix is the public matrix (temporary public keys only).
+// Matrix is the public matrix (temporary X25519 public keys plus the public
+// Ed25519 receipt keys). The receipt key map is public metadata: it lets each
+// sender pin the receipt key of its downstream neighbor. It also means the
+// published matrix links a temporary payload key to a receipt key; see Public.
 type Matrix struct {
 	Rows []torpath.Row
+
+	// receipts maps string(X25519 public key) -> Ed25519 receipt public key.
+	// It is kept out of the row type (torpath.Row cannot be changed here) and
+	// is serialized as receipt_pubs.
+	receipts map[string][]byte
 }
 
-// MarshalJSON publishes only the four temporary public keys of each row. The
-// internal row index is not written: the matrix carries no participant ID.
+type publicRow struct {
+	ClientPub []byte `json:"ClientPub"`
+	EntryPub  []byte `json:"EntryPub"`
+	MiddlePub []byte `json:"MiddlePub"`
+	ExitPub   []byte `json:"ExitPub"`
+}
+
+// publicReceipt is one receipt-public-key entry in the published matrix.
+type publicReceipt struct {
+	Pub        []byte `json:"pub"`
+	ReceiptPub []byte `json:"receipt_pub"`
+}
+
+// MarshalJSON publishes the four temporary X25519 public keys of each row and
+// the public Ed25519 receipt keys. The internal row index is not written: the
+// matrix carries no participant ID. Receipt keys are intentionally public
+// (documented linkability leak), not hidden.
 func (m Matrix) MarshalJSON() ([]byte, error) {
-	type publicRow struct {
-		ClientPub []byte `json:"ClientPub"`
-		EntryPub  []byte `json:"EntryPub"`
-		MiddlePub []byte `json:"MiddlePub"`
-		ExitPub   []byte `json:"ExitPub"`
-	}
 	out := struct {
-		Rows []publicRow `json:"Rows"`
+		Rows        []publicRow     `json:"Rows"`
+		ReceiptPubs []publicReceipt `json:"receipt_pubs,omitempty"`
 	}{Rows: make([]publicRow, 0, len(m.Rows))}
 	for _, r := range m.Rows {
 		out.Rows = append(out.Rows, publicRow{ClientPub: r.ClientPub, EntryPub: r.EntryPub, MiddlePub: r.MiddlePub, ExitPub: r.ExitPub})
 	}
+	for pub, receiptPub := range m.receipts {
+		out.ReceiptPubs = append(out.ReceiptPubs, publicReceipt{
+			Pub: []byte(pub), ReceiptPub: append([]byte(nil), receiptPub...),
+		})
+	}
+	// The receipt map is a map internally; sort the published entries so the
+	// matrix bytes are deterministic for a fixed set of participants.
+	sort.Slice(out.ReceiptPubs, func(i, j int) bool {
+		return bytes.Compare(out.ReceiptPubs[i].Pub, out.ReceiptPubs[j].Pub) < 0
+	})
 	return json.Marshal(out)
+}
+
+// UnmarshalJSON restores both the rows and the public receipt-key map.
+func (m *Matrix) UnmarshalJSON(b []byte) error {
+	var in struct {
+		Rows        []publicRow     `json:"Rows"`
+		ReceiptPubs []publicReceipt `json:"receipt_pubs"`
+	}
+	if err := json.Unmarshal(b, &in); err != nil {
+		return err
+	}
+	m.Rows = make([]torpath.Row, 0, len(in.Rows))
+	for _, r := range in.Rows {
+		m.Rows = append(m.Rows, torpath.Row{
+			ClientPub: r.ClientPub, EntryPub: r.EntryPub,
+			MiddlePub: r.MiddlePub, ExitPub: r.ExitPub,
+		})
+	}
+	m.receipts = make(map[string][]byte, len(in.ReceiptPubs))
+	for _, e := range in.ReceiptPubs {
+		if len(e.Pub) == 0 || len(e.ReceiptPub) == 0 {
+			continue
+		}
+		m.receipts[string(e.Pub)] = append([]byte(nil), e.ReceiptPub...)
+	}
+	return nil
+}
+
+// attachReceipts copies the published receipt keys into the in-memory matrix.
+// A missing receipt key is tolerated here so old matrices can still be loaded;
+// Resolve fails loudly if a needed key is absent.
+func attachReceipts(m *Matrix, pubs []Public) {
+	m.receipts = make(map[string][]byte, len(pubs))
+	for _, p := range pubs {
+		if len(p.Pub) == 0 || len(p.ReceiptPub) == 0 {
+			continue
+		}
+		m.receipts[string(p.Pub)] = append([]byte(nil), p.ReceiptPub...)
+	}
+}
+
+// receiptPubFor returns the pinned Ed25519 receipt key for an X25519 key.
+func (m *Matrix) receiptPubFor(pub []byte) ([]byte, error) {
+	if m.receipts != nil {
+		if r, ok := m.receipts[string(pub)]; ok && len(r) == ed25519.PublicKeySize {
+			return append([]byte(nil), r...), nil
+		}
+	}
+	return nil, fmt.Errorf("setup: matrix has no receipt key for X25519 key %x", pub)
 }
 
 func BuildMatrix(parts []*Participant, as []torpath.ASNode) (*Matrix, error) {
@@ -133,7 +256,9 @@ func BuildMatrixSeeded(pubs []Public, seed [32]byte) (*Matrix, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Matrix{Rows: n.Rows}, nil
+	m := &Matrix{Rows: n.Rows}
+	attachReceipts(m, pubs)
+	return m, nil
 }
 
 func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
@@ -142,7 +267,9 @@ func BuildMatrixPublic(pubs []Public, as []torpath.ASNode) (*Matrix, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Matrix{Rows: n.Rows}, nil
+	m := &Matrix{Rows: n.Rows}
+	attachReceipts(m, pubs)
+	return m, nil
 }
 
 func splitPubs(pubs []Public) (clients, relays [][]byte) {
@@ -239,33 +366,62 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 		if !ok {
 			return nil, errors.New("setup: client has no entry address")
 		}
+		entryReceipt, err := m.receiptPubFor(row.EntryPub)
+		if err != nil {
+			return nil, err
+		}
 		return matrix.ClientFile{
-			Entry:      entry,
-			ExitPub:    append([]byte(nil), row.ExitPub...),
-			ClientPriv: append([]byte(nil), p.priv.Bytes()...),
-			TUNIP:      p.TUNIP,
-			TUNName:    p.TUN,
-			MTU:        p.MTU,
+			Entry:           entry,
+			ExitPub:         append([]byte(nil), row.ExitPub...),
+			ClientPriv:      append([]byte(nil), p.priv.Bytes()...),
+			ReceiptPub:      p.ReceiptPub(),
+			EntryReceiptPub: entryReceipt,
+			TUNIP:           p.TUNIP,
+			TUNName:         p.TUN,
+			MTU:             p.MTU,
 		}, nil
 	}
 	pos := positionOf(row, p.pub)
 	if pos < 0 {
 		return nil, errors.New("setup: relay not in row")
 	}
-	rf := matrix.RelayFile{Position: pos, Listen: p.IP}
+	rf := matrix.RelayFile{
+		Position:   pos,
+		Listen:     p.IP,
+		ReceiptPub: p.ReceiptPub(),
+		// Every relay receives the data link of its own position and signs
+		// receipts with this key. The seed is a local runtime secret.
+		ReceiptPriv: p.receiptPriv.Seed(),
+	}
+	var prevPub, nextPub []byte
 	switch pos {
 	case 0:
 		rf.Prev = ips[string(row.ClientPub)]
 		rf.Next = ips[string(row.MiddlePub)]
+		prevPub, nextPub = row.ClientPub, row.MiddlePub
 	case 1:
 		rf.Prev = ips[string(row.EntryPub)]
 		rf.Next = ips[string(row.ExitPub)]
+		prevPub, nextPub = row.EntryPub, row.ExitPub
 	case 2:
 		rf.Prev = ips[string(row.MiddlePub)]
+		prevPub = row.MiddlePub
 		rf.ExitPriv = append([]byte(nil), p.priv.Bytes()...)
 		rf.TUNIP = p.TUNIP
 		rf.TUNName = p.TUN
 		rf.MTU = p.MTU
+	}
+	prevReceipt, err := m.receiptPubFor(prevPub)
+	if err != nil {
+		return nil, err
+	}
+	rf.PrevReceiptPub = prevReceipt
+	if nextPub != nil {
+		nextReceipt, err := m.receiptPubFor(nextPub)
+		if err != nil {
+			return nil, err
+		}
+		rf.NextReceiptPub = nextReceipt
 	}
 	return rf, nil
 }
