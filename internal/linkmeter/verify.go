@@ -9,25 +9,33 @@ import (
 	"strings"
 )
 
-// FileExpect pins one receipt ledger to a run session, settlement epoch and
-// receiving position. SenderPub/ReceiverPub are optional anchors; when they
-// are nil the first receipt supplies them. cmd/metercheck walks the three
-// ledgers in order and uses the receiver of link N as the required sender of
-// link N+1.
+// FileExpect pins one batch ledger to a run session/flow, epoch and receiving
+// position plus one direction. SenderPub/ReceiverPub are optional anchors; when
+// they are nil the first batch in the file supplies them. The auditor chains
+// adjacent links by using the previous link's receiver as the next sender.
 type FileExpect struct {
 	Session     string
+	FlowID      string // empty = take it from the first batch
 	Epoch       int64
 	Position    int
+	Direction   Direction
 	SenderPub   []byte
 	ReceiverPub []byte
 }
 
-// LinkStats is the per-link result of checking one ledger. All values are
-// local to this link; no global cell hash or cross-link sum is used.
+// LinkStats is the per-link result of checking one batch ledger. All values are
+// local to this directed link; no global cell hash or cross-link sum is used.
+// Count and Packets both count accepted frames (not batches), so existing audit
+// and chain documents keep the same frame-total semantics. Batches counts the
+// number of dual-signed BatchReceipts.
 type LinkStats struct {
 	Session     string
+	FlowID      string
 	LinkID      string
+	Direction   Direction
 	Count       int
+	Batches     int
+	Frames      int64
 	Bytes       int64
 	Packets     int64
 	FirstSeq    uint64
@@ -37,20 +45,23 @@ type LinkStats struct {
 	Path        string
 }
 
-// VerifyReceiptFile reads one append-only receipt ledger and checks every
-// receipt in it:
-//   - the signature must verify under the pinned receiver key;
-//   - session, epoch, link_id, sender_pub and receiver_pub must match;
-//   - seq must be exactly 1..N with no duplicate and no gap;
-//   - each receipt must cover exactly one packet (this implementation is
-//     per-frame, not batched);
-//   - each receipt's byte count must be positive and at most MaxReceiptBytes.
+// VerifyBatchFile reads one append-only batch ledger and verifies every line:
+//   - both signatures (receiver statement + sender countersignature);
+//   - session, flow, epoch, direction, link_id, sender and receiver pins;
+//   - epoch-bound batch ids that are unique within the file;
+//   - bitmap/popcount/range consistency and no seq counted by two batches;
+//   - accepted frame/byte totals.
 //
 // It returns the first error and stops. An empty or missing ledger is an error.
-func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
+func VerifyBatchFile(path string, fe FileExpect) (LinkStats, error) {
+	if fe.Direction == 0 {
+		fe.Direction = Forward
+	}
 	stats := LinkStats{
 		Session:     fe.Session,
-		LinkID:      LinkID(fe.Session, fe.Position),
+		FlowID:      fe.FlowID,
+		LinkID:      LinkSpec{Session: fe.Session, FlowID: fe.FlowID, Epoch: fe.Epoch, Position: fe.Position, Direction: fe.Direction}.LinkID(),
+		Direction:   fe.Direction,
 		SenderPub:   append([]byte(nil), fe.SenderPub...),
 		ReceiverPub: append([]byte(nil), fe.ReceiverPub...),
 		Path:        path,
@@ -64,6 +75,9 @@ func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
 	if fe.Position < 0 || fe.Position > 2 {
 		return stats, fmt.Errorf("linkmeter: %s: position %d out of range", path, fe.Position)
 	}
+	if !fe.Direction.Valid() {
+		return stats, fmt.Errorf("linkmeter: %s: invalid direction %d", path, fe.Direction)
+	}
 	if len(fe.SenderPub) != 0 && len(fe.SenderPub) != ed25519.PublicKeySize {
 		return stats, fmt.Errorf("linkmeter: %s: pinned sender_pub is %d bytes", path, len(fe.SenderPub))
 	}
@@ -76,71 +90,84 @@ func VerifyReceiptFile(path string, fe FileExpect) (LinkStats, error) {
 	}
 	defer f.Close()
 
-	exp := Expected{
-		Session:     fe.Session,
-		Epoch:       fe.Epoch,
-		LinkID:      stats.LinkID,
-		SenderPub:   stats.SenderPub,
-		ReceiverPub: stats.ReceiverPub,
-	}
-	seen := make(map[uint64]bool)
+	seenBatch := make(map[uint64]bool)
+	seenSeq := make(map[uint64]uint64)
 	lineNo := 0
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	for sc.Scan() {
 		lineNo++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
-		var rec Receipt
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return stats, fmt.Errorf("linkmeter: %s line %d: decode receipt: %w", path, lineNo, err)
+		var b BatchReceipt
+		if err := json.Unmarshal([]byte(line), &b); err != nil {
+			return stats, fmt.Errorf("linkmeter: %s line %d: decode batch: %w", path, lineNo, err)
 		}
-		if stats.Count == 0 {
+		if stats.Batches == 0 {
 			// First line establishes any anchor the caller did not pin.
-			if len(exp.SenderPub) == 0 {
-				exp.SenderPub = append([]byte(nil), rec.SenderPub...)
+			if stats.FlowID == "" {
+				stats.FlowID = b.FlowID
+				stats.LinkID = LinkSpec{Session: fe.Session, FlowID: b.FlowID, Epoch: fe.Epoch, Position: fe.Position, Direction: fe.Direction}.LinkID()
 			}
-			if len(exp.ReceiverPub) == 0 {
-				exp.ReceiverPub = append([]byte(nil), rec.ReceiverPub...)
+			if len(stats.SenderPub) == 0 {
+				stats.SenderPub = append([]byte(nil), b.Sender...)
+			}
+			if len(stats.ReceiverPub) == 0 {
+				stats.ReceiverPub = append([]byte(nil), b.Receiver...)
 			}
 		}
-		if err := exp.Check(rec); err != nil {
+		exp := Expected{
+			Link: LinkSpec{
+				Session:   fe.Session,
+				FlowID:    stats.FlowID,
+				Epoch:     fe.Epoch,
+				Position:  fe.Position,
+				Direction: fe.Direction,
+			},
+			SenderPub:   stats.SenderPub,
+			ReceiverPub: stats.ReceiverPub,
+		}
+		if err := exp.Check(b); err != nil {
 			return stats, fmt.Errorf("linkmeter: %s line %d: %w", path, lineNo, err)
 		}
-		if rec.Packets != 1 {
-			return stats, fmt.Errorf("linkmeter: %s line %d: packets=%d, want per-frame receipt with 1",
-				path, lineNo, rec.Packets)
+		if err := b.Validate(); err != nil {
+			return stats, fmt.Errorf("linkmeter: %s line %d: %w", path, lineNo, err)
 		}
-		if rec.Bytes <= 0 || rec.Bytes > MaxReceiptBytes {
-			return stats, fmt.Errorf("linkmeter: %s line %d: bytes=%d outside (0,%d]",
-				path, lineNo, rec.Bytes, MaxReceiptBytes)
+		if err := VerifyBatchBoth(b); err != nil {
+			return stats, fmt.Errorf("linkmeter: %s line %d: %w", path, lineNo, err)
 		}
-		if seen[rec.Seq] {
-			return stats, fmt.Errorf("linkmeter: %s line %d: duplicate seq %d", path, lineNo, rec.Seq)
+		if seenBatch[b.BatchID] {
+			return stats, fmt.Errorf("linkmeter: %s line %d: duplicate batch_id %d", path, lineNo, b.BatchID)
 		}
-		want := uint64(stats.Count + 1)
-		if rec.Seq != want {
-			return stats, fmt.Errorf("linkmeter: %s line %d: sequence mismatch: got seq %d want %d",
-				path, lineNo, rec.Seq, want)
+		seenBatch[b.BatchID] = true
+		if err := BitmapForeach(b.AcceptedBitmap, b.FirstSeq, func(seq uint64) error {
+			if other, ok := seenSeq[seq]; ok {
+				return fmt.Errorf("seq %d already counted by batch %d", seq, other)
+			}
+			seenSeq[seq] = b.BatchID
+			return nil
+		}); err != nil {
+			return stats, fmt.Errorf("linkmeter: %s line %d: %w", path, lineNo, err)
 		}
-		seen[rec.Seq] = true
-		stats.Count++
-		stats.Bytes += rec.Bytes
-		stats.Packets += rec.Packets
-		if stats.FirstSeq == 0 {
-			stats.FirstSeq = rec.Seq
+		stats.Batches++
+		stats.Frames += int64(b.AcceptedFrames)
+		stats.Count += int(b.AcceptedFrames)
+		stats.Packets += int64(b.AcceptedFrames)
+		stats.Bytes += int64(b.AcceptedBytes)
+		if stats.FirstSeq == 0 || b.FirstSeq < stats.FirstSeq {
+			stats.FirstSeq = b.FirstSeq
 		}
-		stats.LastSeq = rec.Seq
+		if b.LastSeq > stats.LastSeq {
+			stats.LastSeq = b.LastSeq
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return stats, fmt.Errorf("linkmeter: scan %q: %w", path, err)
 	}
-	if stats.Count == 0 {
-		return stats, fmt.Errorf("linkmeter: %s: no receipts", path)
+	if stats.Batches == 0 {
+		return stats, fmt.Errorf("linkmeter: %s: no batch receipts", path)
 	}
-	stats.SenderPub = exp.SenderPub
-	stats.ReceiverPub = exp.ReceiverPub
 	return stats, nil
 }

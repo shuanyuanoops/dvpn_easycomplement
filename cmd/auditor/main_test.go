@@ -15,33 +15,52 @@ import (
 	"dvpn-sim/internal/usage"
 )
 
-func writeLedger(t *testing.T, path, session string, position int, sender, receiver linkmeter.Key, n int, bytesPer int64) {
+func writeLedger(t *testing.T, path, session, flow string, epoch int64, position int, dir linkmeter.Direction,
+	sender, receiver linkmeter.Key, n int, bytesPer int64) {
 	t.Helper()
-	recv, err := linkmeter.NewReceiver(session, 1, position, receiver, sender.Pub)
+	spec := linkmeter.LinkSpec{
+		Session: session, FlowID: flow, Epoch: epoch, Position: position, Direction: dir,
+	}
+	recv, err := linkmeter.NewReceiver(spec, receiver, sender.Pub, nil, linkmeter.BatchConfig{})
 	if err != nil {
 		t.Fatalf("receiver %d: %v", position, err)
 	}
-	var buf bytes.Buffer
-	for seq := 1; seq <= n; seq++ {
-		rec, err := recv.Receipt(uint64(seq), bytesPer, 1)
-		if err != nil {
-			t.Fatalf("receipt %d/%d: %v", position, seq, err)
-		}
-		b, err := linkmeter.MarshalReceipt(rec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
+	send, err := linkmeter.NewSender(linkmeter.Expected{
+		Link: spec, SenderPub: sender.Pub, ReceiverPub: receiver.Pub,
+	}, sender, nil, path, linkmeter.BatchConfig{})
+	if err != nil {
+		t.Fatalf("sender %d: %v", position, err)
 	}
-	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
+	payload := bytes.Repeat([]byte{0x5a}, int(bytesPer))
+	for i := 0; i < n; i++ {
+		seq, err := send.NextSeq(1, bytesPer, payload)
+		if err != nil {
+			t.Fatalf("next seq %d/%d: %v", position, i, err)
+		}
+		closed, _, err := recv.Accept(1, seq, bytesPer, payload)
+		if err != nil {
+			t.Fatalf("accept %d/%d: %v", position, i, err)
+		}
+		for _, b := range closed {
+			if err := send.AcceptBatch(b); err != nil {
+				t.Fatalf("accept batch %d/%d: %v", position, i, err)
+			}
+		}
+	}
+	for _, b := range recv.FlushAll() {
+		if err := send.AcceptBatch(b); err != nil {
+			t.Fatalf("accept final batch %d: %v", position, err)
+		}
+	}
+	if err := send.Close(); err != nil {
+		t.Fatalf("close ledger %d: %v", position, err)
 	}
 }
 
 type auditorFixture struct {
 	dir       string
 	paths     [3]string
+	revPaths  [3]string
 	keys      [4]linkmeter.Key
 	grant     usage.Grant
 	claim     usage.Claim
@@ -63,7 +82,14 @@ func newAuditorFixture(t *testing.T, n int, bytesPer int64) *auditorFixture {
 	}
 	for i := 0; i < 3; i++ {
 		f.paths[i] = filepath.Join(f.dir, "l"+string(rune('0'+i))+".jsonl")
-		writeLedger(t, f.paths[i], "matrix", i, f.keys[i], f.keys[i+1], n, bytesPer)
+		writeLedger(t, f.paths[i], "matrix", "matrix", 1, i, linkmeter.Forward,
+			f.keys[i], f.keys[i+1], n, bytesPer)
+	}
+	// Reverse chain: L2 exit->pos1, L1 pos1->pos0, L0 pos0->client.
+	for i := 0; i < 3; i++ {
+		f.revPaths[i] = filepath.Join(f.dir, "r"+string(rune('0'+i))+".jsonl")
+		writeLedger(t, f.revPaths[i], "matrix", "matrix", 1, i, linkmeter.Reverse,
+			f.keys[i+1], f.keys[i], n, bytesPer)
 	}
 	gpub, gpriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -116,6 +142,12 @@ func (f *auditorFixture) args(extra ...string) []string {
 		"-grant", f.grantPath, "-claim", f.claimPath,
 		"-l0", f.paths[0], "-l1", f.paths[1], "-l2", f.paths[2],
 	}
+	return append(args, extra...)
+}
+
+func (f *auditorFixture) reverseArgs(extra ...string) []string {
+	args := append(f.args(),
+		"-r0", f.revPaths[0], "-r1", f.revPaths[1], "-r2", f.revPaths[2], "-reverse")
 	return append(args, extra...)
 }
 
@@ -300,6 +332,51 @@ func TestAuditorRunRejectsForgedGrant(t *testing.T) {
 	}
 	if !bytes.Contains(stderr.Bytes(), []byte("grant")) {
 		t.Fatalf("stderr %q does not name the grant", stderr.String())
+	}
+}
+
+func TestAuditorRunPassesForwardAndReverse(t *testing.T) {
+	f := newAuditorFixture(t, 4, 90)
+	auditor, err := linkmeter.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := writeAuditorKey(t, f.dir, auditor)
+	out := filepath.Join(f.dir, "audit.json")
+
+	var stdout, stderr bytes.Buffer
+	code := run(f.reverseArgs("-key", keyPath, "-out", out), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run exit=%d stderr=%s", code, stderr.String())
+	}
+	body, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report linkmeter.AuditReport
+	if err := json.Unmarshal(body, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != linkmeter.AuditPass || len(report.Links) != 3 || len(report.ReverseLinks) != 3 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if report.ReverseTotals == nil || report.ReverseTotals.Bytes != 4*90 ||
+		report.ReverseTotals.Packets != 4 || !report.ReverseTotals.Match {
+		t.Fatalf("reverse totals = %+v", report.ReverseTotals)
+	}
+	for _, l := range report.ReverseLinks {
+		if l.Direction != "REVERSE" || l.Batches == 0 {
+			t.Fatalf("reverse link = %+v", l)
+		}
+	}
+	if err := report.Verify(auditor.Pub); err != nil {
+		t.Fatalf("report signature: %v", err)
+	}
+	if err := report.CheckConsistency(); err != nil {
+		t.Fatalf("report consistency: %v", err)
+	}
+	if !bytes.Contains(stdout.Bytes(), []byte("reverse_link=")) {
+		t.Fatalf("stdout missing reverse links: %s", stdout.String())
 	}
 }
 

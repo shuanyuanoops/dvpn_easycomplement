@@ -46,11 +46,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("auditor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	session := fs.String("session", "", "run session used in link_id = session/position; must match the grant when set")
+	flow := fs.String("flow", "", "logical flow id (default: same as session)")
 	grantPath := fs.String("grant", "", "client-signed usage grant JSON (required)")
 	claimPath := fs.String("claim", "", "exit-signed usage claim JSON (required)")
-	l0 := fs.String("l0", "", "L0 ledger: client -> position 0")
-	l1 := fs.String("l1", "", "L1 ledger: position 0 -> position 1")
-	l2 := fs.String("l2", "", "L2 ledger: position 1 -> position 2")
+	l0 := fs.String("l0", "", "forward L0 ledger: client -> position 0")
+	l1 := fs.String("l1", "", "forward L1 ledger: position 0 -> position 1")
+	l2 := fs.String("l2", "", "forward L2 ledger: position 1 -> position 2")
+	r0 := fs.String("r0", "", "reverse L0 ledger: position 0 -> client")
+	r1 := fs.String("r1", "", "reverse L1 ledger: position 1 -> position 0")
+	r2 := fs.String("r2", "", "reverse L2 ledger: position 2 -> position 1")
+	requireReverse := fs.Bool("reverse", false, "require and verify all three reverse-direction ledgers")
 	keyPath := fs.String("key", "", "auditor Ed25519 key file (hex seed or private key); empty = fresh ephemeral key")
 	out := fs.String("out", "", "signed audit report JSON output")
 	if err := fs.Parse(args); err != nil {
@@ -66,11 +71,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *claimPath == "" {
 		return usageErr("-claim is required")
 	}
-	paths := [3]string{*l0, *l1, *l2}
-	for i, p := range paths {
+	paths := linkmeter.LedgerPaths{Forward: [3]string{*l0, *l1, *l2}, Reverse: [3]string{*r0, *r1, *r2}}
+	for i, p := range paths.Forward {
 		if p == "" {
 			return usageErr("-l%d is required", i)
 		}
+	}
+	revSet := 0
+	for _, p := range paths.Reverse {
+		if p != "" {
+			revSet++
+		}
+	}
+	if revSet != 0 && revSet != 3 {
+		return usageErr("supply all three of -r0/-r1/-r2 or none")
+	}
+	paths.RequireReverse = *requireReverse || revSet == 3
+	if *requireReverse && revSet != 3 {
+		return usageErr("-reverse requires -r0, -r1 and -r2")
 	}
 	if *out == "" {
 		return usageErr("-out is required")
@@ -125,8 +143,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout)
 
+	flowID := *flow
+	if flowID == "" {
+		flowID = runSession
+	}
 	anchors := linkmeter.AuditAnchors{
 		Session:         runSession,
+		FlowID:          flowID,
 		Client:          grant.Client,
 		Node:            grant.Node,
 		Epoch:           grant.Epoch,
@@ -160,19 +183,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for _, link := range report.Links {
-		fmt.Fprintf(stdout, "link=%s status=%s bytes=%d packets=%d seq=%d..%d\n",
-			link.LinkID, link.Status, link.Bytes, link.Packets, link.FirstSeq, link.LastSeq)
+		fmt.Fprintf(stdout, "link=%s direction=%s status=%s batches=%d frames=%d bytes=%d packets=%d seq=%d..%d\n",
+			link.LinkID, link.Direction, link.Status, link.Batches, link.Count, link.Bytes,
+			link.Packets, link.FirstSeq, link.LastSeq)
 		if link.Error != "" {
 			fmt.Fprintf(stdout, "link=%s error=%s\n", link.LinkID, link.Error)
+		}
+	}
+	for _, link := range report.ReverseLinks {
+		fmt.Fprintf(stdout, "reverse_link=%s direction=%s status=%s batches=%d frames=%d bytes=%d packets=%d seq=%d..%d\n",
+			link.LinkID, link.Direction, link.Status, link.Batches, link.Count, link.Bytes,
+			link.Packets, link.FirstSeq, link.LastSeq)
+		if link.Error != "" {
+			fmt.Fprintf(stdout, "reverse_link=%s error=%s\n", link.LinkID, link.Error)
 		}
 	}
 	if report.Error != "" {
 		fmt.Fprintf(stdout, "auditor: error=%s\n", report.Error)
 	}
-	fmt.Fprintf(stdout, "auditor: status=%s session=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d bytes=%d packets=%d match=%v hash=%s out=%s\n",
-		report.Status, report.Session, report.Client, report.Node, report.Epoch,
+	reverseStatus := "not-checked"
+	if report.ReverseTotals != nil {
+		reverseStatus = fmt.Sprintf("bytes=%d packets=%d match=%v",
+			report.ReverseTotals.Bytes, report.ReverseTotals.Packets, report.ReverseTotals.Match)
+	}
+	fmt.Fprintf(stdout, "auditor: status=%s session=%s flow=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d bytes=%d packets=%d match=%v reverse=[%s] hash=%s out=%s\n",
+		report.Status, report.Session, flowID, report.Client, report.Node, report.Epoch,
 		grantHash, claimHash, len(report.Links),
-		report.Totals.Bytes, report.Totals.Packets, report.Totals.Match, hash, *out)
+		report.Totals.Bytes, report.Totals.Packets, report.Totals.Match, reverseStatus, hash, *out)
 	if report.Status != linkmeter.AuditPass {
 		fmt.Fprintf(stderr, "auditor: FAIL (signed report written to %s)\n", *out)
 		return 1

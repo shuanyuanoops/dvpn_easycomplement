@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -51,7 +52,9 @@ const (
 	Reverse Direction = 1
 )
 
-func (d Direction) valid() bool { return d == Forward || d == Reverse }
+func (d Direction) Valid() bool { return d == Forward || d == Reverse }
+
+func (d Direction) valid() bool { return d.Valid() }
 
 func (d Direction) String() string {
 	switch d {
@@ -62,6 +65,57 @@ func (d Direction) String() string {
 	default:
 		return "direction(" + strconv.Itoa(int(d)) + ")"
 	}
+}
+
+// Name is the canonical upper-case direction used by the metering layer. It is
+// deliberately different from String (log-friendly lower case) so receipts and
+// audit reports can carry an unambiguous FORWARD/REVERSE value without changing
+// existing log output.
+func (d Direction) Name() string {
+	switch d {
+	case Forward:
+		return "FORWARD"
+	case Reverse:
+		return "REVERSE"
+	default:
+		return "DIRECTION(" + strconv.Itoa(int(d)) + ")"
+	}
+}
+
+// ParseDirection accepts the canonical names plus the lower-case log names.
+func ParseDirection(s string) (Direction, error) {
+	switch s {
+	case "FORWARD", "forward":
+		return Forward, nil
+	case "REVERSE", "reverse":
+		return Reverse, nil
+	default:
+		return Forward, fmt.Errorf("frame: unknown direction %q", s)
+	}
+}
+
+// MarshalJSON writes the canonical name. Without this a Direction would be
+// serialized as a bare 0/1, which is easy to mix up in ledgers and audit
+// reports; the metering layer must never confuse the two directions.
+func (d Direction) MarshalJSON() ([]byte, error) {
+	if !d.Valid() {
+		return nil, fmt.Errorf("frame: cannot encode invalid direction %d", d)
+	}
+	return []byte(strconv.Quote(d.Name())), nil
+}
+
+// UnmarshalJSON parses the canonical name.
+func (d *Direction) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("frame: direction must be a string: %w", err)
+	}
+	dir, err := ParseDirection(s)
+	if err != nil {
+		return err
+	}
+	*d = dir
+	return nil
 }
 
 // Context identifies one directed link between adjacent participants. Position

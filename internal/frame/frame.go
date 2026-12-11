@@ -11,8 +11,8 @@ const (
 	TypeHandshake    byte = 2
 	TypeAck          byte = 3 // legacy cell ACK; unused by the matrix TUN path
 	TypeSingle       byte = 4
-	TypeReceipt      byte = 5 // one signed per-link metering receipt
-	TypeReceiptQuery byte = 6 // request retransmission of receipts after a seq
+	TypeReceipt      byte = 5 // one dual-signed L1 BatchReceipt (JSON)
+	TypeReceiptQuery byte = 6 // request retransmission of batches after a batch id
 
 	// HeaderSize is 2 length + 1 type + 8 tag + 8 seq. The legacy
 	// Encode/Decode layout is still used by the old data planes; the current

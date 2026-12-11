@@ -60,29 +60,57 @@ func main() {
 	}
 }
 
-// marshalReceiptFrame puts one signed receipt into a fixed-size authenticated
-// frame. The receipt is JSON (~500 bytes for Ed25519 keys), comfortably inside
-// the 1200-byte frame; if it ever did not fit, EncodeAuth returns an error
-// instead of silently dropping the ACK. key/ctx is the reverse key of the link
-// the receipt is sent on.
-func marshalReceiptFrame(rec linkmeter.Receipt, size int, key []byte, ctx frame.Context) ([]byte, error) {
-	b, err := linkmeter.MarshalReceipt(rec)
+// marshalBatchReceiptFrame puts one dual-signed BatchReceipt into a fixed-size
+// authenticated frame. key/ctx is the opposite-direction key of the link the
+// receipt is sent on.
+func marshalBatchReceiptFrame(b linkmeter.BatchReceipt, size int, key []byte, ctx frame.Context) ([]byte, error) {
+	raw, err := linkmeter.MarshalBatchReceipt(b)
 	if err != nil {
 		return nil, err
 	}
-	return frame.EncodeAuth(b, size, frame.TypeReceipt, 0, 0, key, ctx)
+	return frame.EncodeAuth(raw, size, frame.TypeReceipt, 0, 0, key, ctx)
 }
 
-// marshalQueryFrame asks the downstream receiver to retransmit receipts after
-// the sender's last contiguous seq. It is a separate authenticated control
-// frame, not a modification of the data frame, so the 1200-byte data path is
-// unchanged. key/ctx is the forward key of the downstream link.
-func marshalQueryFrame(q linkmeter.Query, size int, key []byte, ctx frame.Context) ([]byte, error) {
-	b, err := linkmeter.MarshalQuery(q)
+// marshalBatchQueryFrame asks the downstream receiver to retransmit closed
+// batches after AfterBatchID. It is a separate authenticated control frame.
+func marshalBatchQueryFrame(q linkmeter.BatchQuery, size int, key []byte, ctx frame.Context) ([]byte, error) {
+	raw, err := linkmeter.MarshalBatchQuery(q)
 	if err != nil {
 		return nil, err
 	}
-	return frame.EncodeAuth(b, size, frame.TypeReceiptQuery, 0, 0, key, ctx)
+	return frame.EncodeAuth(raw, size, frame.TypeReceiptQuery, 0, 0, key, ctx)
+}
+
+// newMeterSession creates and activates the one logical flow/session used by
+// this process. The MVP uses one flow per session (the data plane still has one
+// circuit per process); the metering layer keeps flow and session in every
+// batch, so a future multi-flow process cannot mix them accidentally.
+func newMeterSession(session, flow string, epoch int64) (*linkmeter.Session, string, error) {
+	if flow == "" {
+		flow = session
+	}
+	f, err := linkmeter.NewFlow(flow, "")
+	if err != nil {
+		return nil, "", err
+	}
+	s, err := f.NewSession(session, epoch)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := s.Activate(); err != nil {
+		return nil, "", err
+	}
+	return s, flow, nil
+}
+
+// batchConfig builds the close thresholds from CLI flags.
+func batchConfig(frames int, interval time.Duration) linkmeter.BatchConfig {
+	return linkmeter.BatchConfig{MaxBatchFrames: frames, MaxBatchInterval: interval}
+}
+
+func formatSenderStatus(prefix string, st linkmeter.Status) string {
+	return fmt.Sprintf("%s receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v batches=%d",
+		prefix, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete, st.Batches)
 }
 
 // relay is a generic forwarding node. It learns its position (0/1/2) from its
@@ -106,7 +134,11 @@ func relay(args []string) {
 	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "claim refresh interval")
 	session := fs.String("session", "matrix", "metering session shared by all links")
-	receiptOut := fs.String("receipt-out", "", "verified per-link receipt ledger (JSONL)")
+	flow := fs.String("flow", "", "logical flow id (default: same as session)")
+	receiptOut := fs.String("receipt-out", "", "verified forward batch ledger for the out link (JSONL)")
+	receiptOutRev := fs.String("receipt-out-rev", "", "verified reverse batch ledger for the in link (JSONL)")
+	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
+	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
 	fs.Parse(args)
 	r, err := matrix.ReadRelay(*file)
 	if err != nil {
@@ -116,23 +148,53 @@ func relay(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	receiver, err := linkmeter.NewReceiver(*session, *usageEpoch, r.Position, recvKey, r.PrevReceiptPub)
+	sessObj, flowID, err := newMeterSession(*session, *flow, *usageEpoch)
 	if err != nil {
 		log.Fatal(err)
 	}
-	var sender *linkmeter.Sender
+	cfg := batchConfig(*batchFrames, *batchInterval)
+
+	// in link: forward receiver + reverse sender.
+	inFwdRecv, err := linkmeter.NewReceiver(linkmeter.LinkSpec{
+		Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+		Position: r.Position, Direction: linkmeter.Forward,
+	}, recvKey, r.PrevReceiptPub, sessObj, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	inRevSend, err := linkmeter.NewSender(linkmeter.Expected{
+		Link: linkmeter.LinkSpec{
+			Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+			Position: r.Position, Direction: linkmeter.Reverse,
+		},
+		SenderPub: r.ReceiptPub, ReceiverPub: r.PrevReceiptPub,
+	}, recvKey, sessObj, *receiptOutRev, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// out link: forward sender + reverse receiver (absent at the exit).
+	var outFwdSend *linkmeter.Sender
+	var outRevRecv *linkmeter.Receiver
 	if !r.IsExit() {
-		sender, err = linkmeter.NewSender(linkmeter.Expected{
-			Session:     *session,
-			Epoch:       *usageEpoch,
-			LinkID:      linkmeter.LinkID(*session, r.Position+1),
-			SenderPub:   r.ReceiptPub,
-			ReceiverPub: r.NextReceiptPub,
-		}, *receiptOut)
+		outFwdSend, err = linkmeter.NewSender(linkmeter.Expected{
+			Link: linkmeter.LinkSpec{
+				Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+				Position: r.Position + 1, Direction: linkmeter.Forward,
+			},
+			SenderPub: r.ReceiptPub, ReceiverPub: r.NextReceiptPub,
+		}, recvKey, sessObj, *receiptOut, cfg)
+		if err != nil {
+			log.Fatal(err)
+		}
+		outRevRecv, err = linkmeter.NewReceiver(linkmeter.LinkSpec{
+			Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+			Position: r.Position + 1, Direction: linkmeter.Reverse,
+		}, recvKey, r.NextReceiptPub, sessObj, cfg)
 		if err != nil {
 			log.Fatal(err)
 		}
 	}
+
 	// Per-link MAC keys are derived from X25519 ECDH with the adjacent
 	// participants. A relay only ever sees its own keypair and the two neighbor
 	// public keys that Resolve copied out of the published matrix row.
@@ -140,12 +202,16 @@ func relay(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	rs := &relaySession{
-		position: r.Position,
-		keys:     keys,
-		receiver: receiver,
-		exitPriv: append([]byte(nil), r.ExitPriv...),
-	}
+	rs := newRelaySession()
+	rs.position = r.Position
+	rs.keys = keys
+	rs.exitPriv = append([]byte(nil), r.ExitPriv...)
+	rs.prev = r.Prev
+	rs.next = r.Next
+	rs.inFwdRecv = inFwdRecv
+	rs.inRevSend = inRevSend
+	rs.outFwdSend = outFwdSend
+	rs.outRevRecv = outRevRecv
 
 	addr, err := net.ResolveUDPAddr("udp", r.Listen)
 	if err != nil {
@@ -156,19 +222,89 @@ func relay(args []string) {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q receipt_recv_link=%s\n",
-		r.Position, r.Listen, r.Next, r.Prev, receiver.LinkID())
-	sendDesc := keys.outRev.LinkID() + "/" + keys.outRev.Direction.String()
-	if !r.IsExit() {
-		sendDesc = keys.outFwd.LinkID() + "/" + keys.outFwd.Direction.String()
-	}
-	fmt.Printf("relay pos=%d frame MAC: recv=%s/%s send=%s\n",
-		r.Position, keys.inFwd.LinkID(), keys.inFwd.Direction, sendDesc)
-	if sender != nil {
-		fmt.Printf("relay pos=%d receipt_send_link=%s receipt_out=%q\n", r.Position, sender.LinkID(), *receiptOut)
+	fmt.Printf("relay pos=%d listening on %s next=%q prev=%q\n", r.Position, r.Listen, r.Next, r.Prev)
+	fmt.Printf("relay pos=%d meters: recv_forward=%s send_reverse=%s\n",
+		r.Position, inFwdRecv.LinkID(), inRevSend.LinkID())
+	if outFwdSend != nil {
+		fmt.Printf("relay pos=%d meters: send_forward=%s recv_reverse=%s\n",
+			r.Position, outFwdSend.LinkID(), outRevRecv.LinkID())
 	} else {
-		fmt.Printf("relay pos=%d is the exit: it signs %s receipts and has no downstream link\n",
-			r.Position, receiver.LinkID())
+		fmt.Printf("relay pos=%d is the exit: no downstream link; reverse batch ledger=%q\n",
+			r.Position, *receiptOutRev)
+	}
+	fmt.Printf("relay pos=%d batch config: max_frames=%d max_interval=%s flow=%s\n",
+		r.Position, cfg.Normalized().MaxBatchFrames, cfg.Normalized().MaxBatchInterval, flowID)
+
+	sendBatches := func(remote *net.UDPAddr, batches []linkmeter.BatchReceipt, key []byte, ctx frame.Context) {
+		if remote == nil {
+			return
+		}
+		for _, b := range batches {
+			out, err := marshalBatchReceiptFrame(b, 1200, key, ctx)
+			if err != nil {
+				log.Printf("relay pos=%d batch receipt encode: %v", r.Position, err)
+				continue
+			}
+			if _, err := conn.WriteToUDP(out, remote); err != nil {
+				log.Printf("relay pos=%d batch receipt send: %v", r.Position, err)
+			}
+		}
+	}
+	flushReceiver := func(recv *linkmeter.Receiver, key []byte, ctx frame.Context) {
+		if recv == nil {
+			return
+		}
+		peer := rs.peer(recv)
+		if peer == nil {
+			return
+		}
+		sendBatches(peer, recv.Flush(time.Now()), key, ctx)
+	}
+	flushAll := func() {
+		flushReceiver(inFwdRecv, keys.revOut, keys.outRev)
+		if outRevRecv != nil {
+			flushReceiver(outRevRecv, keys.fwdOut, keys.outFwd)
+		}
+	}
+	sendQueries := func() {
+		if outFwdSend != nil && !outFwdSend.Complete() {
+			q := linkmeter.BatchQuery{
+				Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+				LinkID: outFwdSend.LinkID(), Direction: linkmeter.Forward,
+				AfterBatchID: outFwdSend.QueryAfter(),
+			}
+			out, err := marshalBatchQueryFrame(q, 1200, keys.fwdOut, keys.outFwd)
+			if err != nil {
+				log.Printf("relay pos=%d forward query encode: %v", r.Position, err)
+			} else {
+				send(conn, out, r.Next)
+			}
+		}
+		if inRevSend != nil && !inRevSend.Complete() {
+			q := linkmeter.BatchQuery{
+				Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+				LinkID: inRevSend.LinkID(), Direction: linkmeter.Reverse,
+				AfterBatchID: inRevSend.QueryAfter(),
+			}
+			out, err := marshalBatchQueryFrame(q, 1200, keys.revOut, keys.outRev)
+			if err != nil {
+				log.Printf("relay pos=%d reverse query encode: %v", r.Position, err)
+			} else if r.Position == 0 {
+				if a := rs.ClientAddr(); a != nil {
+					if _, err := conn.WriteToUDP(out, a); err != nil {
+						log.Printf("relay pos=%d reverse query send: %v", r.Position, err)
+					}
+				}
+			} else {
+				send(conn, out, r.Prev)
+			}
+		}
+	}
+	logSenders := func() {
+		if outFwdSend != nil {
+			fmt.Println(formatSenderStatus(fmt.Sprintf("relay pos=%d", r.Position), outFwdSend.Status()))
+		}
+		fmt.Println(formatSenderStatus(fmt.Sprintf("relay pos=%d", r.Position), inRevSend.Status()))
 	}
 
 	// Only the exit position decrypts payload and can claim usage. Its claim
@@ -207,54 +343,42 @@ func relay(args []string) {
 		claimWriter = startUsageWriter(*usageInterval, writeClaim)
 	}
 
-	// Periodically ask the downstream receiver for missing receipts. This is
-	// what lets a sender require a gap-free sequence even though receipts ride
-	// on UDP/TLS: the receiver caches signed receipts and answers queries.
-	stopQueries := make(chan struct{})
-	var stopQueryOnce sync.Once
-	stopQueryLoop := func() { stopQueryOnce.Do(func() { close(stopQueries) }) }
-	if sender != nil {
-		go func() {
-			t := time.NewTicker(100 * time.Millisecond)
-			defer t.Stop()
-			lastLog := time.Now()
-			for {
-				select {
-				case <-stopQueries:
-					return
-				case now := <-t.C:
-					st := sender.Status()
-					if now.Sub(lastLog) >= 500*time.Millisecond {
-						fmt.Printf("relay pos=%d receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
-							r.Position, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
-						lastLog = now
-					}
-					if st.Complete {
-						continue
-					}
-					out, err := marshalQueryFrame(linkmeter.Query{
-						Session:  *session,
-						LinkID:   sender.LinkID(),
-						AfterSeq: sender.QueryAfter(),
-					}, 1200, keys.fwdOut, keys.outFwd)
-					if err != nil {
-						log.Printf("relay pos=%d query encode: %v", r.Position, err)
-						continue
-					}
-					send(conn, out, r.Next)
+	// The flush ticker closes low-traffic batches; the query ticker repairs
+	// lost batch receipts. Both directions are handled independently.
+	stopTickers := make(chan struct{})
+	var stopTickersOnce sync.Once
+	stopTickerLoop := func() { stopTickersOnce.Do(func() { close(stopTickers) }) }
+	go func() {
+		flushT := time.NewTicker(25 * time.Millisecond)
+		queryT := time.NewTicker(100 * time.Millisecond)
+		defer flushT.Stop()
+		defer queryT.Stop()
+		lastLog := time.Now()
+		for {
+			select {
+			case <-stopTickers:
+				return
+			case <-flushT.C:
+				flushAll()
+			case now := <-queryT.C:
+				sendQueries()
+				if now.Sub(lastLog) >= 500*time.Millisecond {
+					logSenders()
+					lastLog = now
 				}
 			}
-		}()
-	}
+		}
+	}()
 
-	// One signal handler for every relay: flush the exit claim if any, log the
-	// final per-link receipt state, and exit. The script SIGTERMs relays so the
-	// final status is deterministic.
+	// One signal handler for every relay: flush both directions, close the
+	// ledgers, write the exit claim if any, and exit. The script SIGTERMs relays
+	// so the final state is deterministic.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sig
-		stopQueryLoop()
+		stopTickerLoop()
+		flushAll()
 		if claimWriter != nil {
 			claimWriter.stop()
 		}
@@ -266,14 +390,17 @@ func relay(args []string) {
 					r.Position, exitBytes.Load(), exitPackets.Load(), claimNode)
 			}
 		}
-		if sender != nil {
-			st := sender.Status()
-			fmt.Printf("relay pos=%d receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
-				r.Position, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
-			if err := sender.Close(); err != nil {
-				log.Printf("relay pos=%d receipt close: %v", r.Position, err)
+		logSenders()
+		if outFwdSend != nil {
+			if err := outFwdSend.Close(); err != nil {
+				log.Printf("relay pos=%d forward receipt close: %v", r.Position, err)
 			}
 		}
+		if err := inRevSend.Close(); err != nil {
+			log.Printf("relay pos=%d reverse receipt close: %v", r.Position, err)
+		}
+		_ = sessObj.BeginClose()
+		_ = sessObj.Close("signal")
 		os.Exit(0)
 	}()
 
@@ -293,6 +420,7 @@ func relay(args []string) {
 				mtu = 1500
 			}
 			buf := make([]byte, mtu)
+			const revTag = uint64(1)
 			for {
 				n, err := tunDev.Read(buf)
 				if err != nil {
@@ -310,7 +438,11 @@ func relay(args []string) {
 				if err != nil {
 					continue
 				}
-				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, 0, 0, keys.revOut, keys.outRev)
+				seq, err := rs.inRevSend.NextSeq(revTag, int64(len(enc)), enc)
+				if err != nil {
+					continue
+				}
+				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, revTag, seq, keys.revOut, keys.outRev)
 				if err != nil {
 					continue
 				}
@@ -332,26 +464,21 @@ func relay(args []string) {
 		switch af.Type {
 		case frame.TypeSingle, frame.TypeForward:
 			// The MAC is verified before any relay state changes: clientAddr at
-			// position 0, the receipt cache, lastClientPub and the exit usage
+			// position 0, the batch cache, lastClientPub and the exit usage
 			// counters all move only after af.Verify succeeds.
 			if r.IsExit() {
-				rec, payload, cp, fresh, err := rs.acceptExitData(af)
+				batches, payload, cp, fresh, err := rs.acceptExitData(af)
 				if err != nil {
 					log.Printf("relay pos=%d drop exit data seq=%d: %v", r.Position, af.Seq, err)
 					continue
 				}
-				if out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev); err != nil {
-					log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
-				} else if _, err := conn.WriteToUDP(out, remote); err != nil {
-					log.Printf("relay pos=%d receipt send: %v", r.Position, err)
-				}
+				sendBatches(remote, batches, keys.revOut, keys.outRev)
 				if !fresh {
 					continue
 				}
 				wireBytes := int64(len(af.Inner))
-				// Claim and grant use the same wire-byte metric as all
-				// receipts: one settled byte is one ciphertext byte that
-				// traversed a link.
+				// Claim and forward batches use the same wire-byte metric:
+				// one settled byte is one ciphertext byte accepted on L2.
 				exitBytes.Add(wireBytes)
 				exitPackets.Add(1)
 				if tunDev != nil {
@@ -366,12 +493,17 @@ func relay(args []string) {
 					continue
 				}
 				// No exit TUN: echo the plaintext so the non-TUN client mode
-				// can still exercise the same single-layer path.
+				// can still exercise the same single-layer path. The echo is
+				// reverse data and gets its own reverse sequence and batches.
 				enc, err := handshake.Seal(cp, payload)
 				if err != nil {
 					continue
 				}
-				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, af.Tag, af.Seq, keys.revOut, keys.outRev)
+				seq, err := rs.inRevSend.NextSeq(af.Tag, int64(len(enc)), enc)
+				if err != nil {
+					continue
+				}
+				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, af.Tag, seq, keys.revOut, keys.outRev)
 				if err != nil {
 					continue
 				}
@@ -379,35 +511,29 @@ func relay(args []string) {
 				continue
 			}
 
-			rec, fresh, err := rs.acceptData(af, remote)
+			batches, fresh, err := rs.acceptData(af, remote)
 			if err != nil {
 				log.Printf("relay pos=%d drop data seq=%d: %v", r.Position, af.Seq, err)
 				continue
 			}
-			// The signed receipt travels back on the reverse key of the link
-			// this relay just received on.
-			if out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev); err != nil {
-				log.Printf("relay pos=%d receipt encode: %v", r.Position, err)
-			} else if _, err := conn.WriteToUDP(out, remote); err != nil {
-				log.Printf("relay pos=%d receipt send: %v", r.Position, err)
-			}
+			// The receiver-signed batch travels back on the reverse key of the
+			// link this relay just received on.
+			sendBatches(remote, batches, keys.revOut, keys.outRev)
 			if !fresh {
-				// A replayed seq is answered from the immutable receipt cache
-				// and is never counted, re-signed with new seq, or forwarded
-				// twice.
+				// A replayed seq is answered from the immutable batch cache
+				// and is never counted, re-signed or forwarded twice.
 				continue
 			}
-			if sender == nil || r.Next == "" {
+			if outFwdSend == nil || r.Next == "" {
 				continue
 			}
 			wireBytes := int64(len(af.Inner))
-			lseq, err := sender.NextSeq(wireBytes)
+			lseq, err := outFwdSend.NextSeq(af.Tag, wireBytes, af.Inner)
 			if err != nil {
 				log.Printf("relay pos=%d next seq: %v", r.Position, err)
 				continue
 			}
-			// Re-MAC the opaque inner cell with the *next* link's forward key;
-			// the incoming MAC is not reused across hops.
+			// Re-MAC the opaque inner cell with the *next* link's forward key.
 			out, err := frame.EncodeAuth(af.Inner, 1200, frame.TypeForward, af.Tag, lseq, keys.fwdOut, keys.outFwd)
 			if err != nil {
 				log.Printf("relay pos=%d forward encode: %v", r.Position, err)
@@ -418,13 +544,24 @@ func relay(args []string) {
 			if r.IsExit() {
 				continue
 			}
-			// A reply arrives from the downstream neighbor on the reverse
-			// direction of the downstream link. Re-MAC it with the reverse key
-			// of the upstream link before forwarding.
-			if err := rs.verifyFromNext(af); err != nil {
+			// Reverse data arrives from the downstream neighbor on the reverse
+			// direction of the downstream link. It is metered here before being
+			// re-MACed with the reverse key of the upstream link.
+			batches, fresh, err := rs.acceptReverseData(af, remote)
+			if err != nil {
+				log.Printf("relay pos=%d drop reverse data seq=%d: %v", r.Position, af.Seq, err)
 				continue
 			}
-			out, err := frame.EncodeAuth(af.Inner, 1200, af.Type, af.Tag, af.Seq, keys.revOut, keys.outRev)
+			sendBatches(remote, batches, keys.fwdOut, keys.outFwd)
+			if !fresh {
+				continue
+			}
+			lseq, err := rs.inRevSend.NextSeq(af.Tag, int64(len(af.Inner)), af.Inner)
+			if err != nil {
+				log.Printf("relay pos=%d reverse seq: %v", r.Position, err)
+				continue
+			}
+			out, err := frame.EncodeAuth(af.Inner, 1200, af.Type, af.Tag, lseq, keys.revOut, keys.outRev)
 			if err != nil {
 				continue
 			}
@@ -436,47 +573,45 @@ func relay(args []string) {
 				send(conn, out, r.Prev)
 			}
 		case frame.TypeReceipt:
-			if sender == nil {
+			// Forward batch receipts arrive from downstream on the reverse key;
+			// reverse batch receipts arrive from upstream on the forward key.
+			if rs.outFwdSend != nil && keys.revIn != nil && af.Verify(keys.revIn, keys.inRev) == nil {
+				if err := rs.acceptForwardBatch(af); err != nil {
+					log.Printf("relay pos=%d forward batch rejected: %v", r.Position, err)
+				}
 				continue
 			}
-			if err := rs.verifyFromNext(af); err != nil {
-				continue
-			}
-			rec, err := linkmeter.UnmarshalReceipt(af.Inner)
-			if err != nil {
-				log.Printf("relay pos=%d bad receipt: %v", r.Position, err)
-				continue
-			}
-			if err := sender.Accept(rec); err != nil {
-				log.Printf("relay pos=%d receipt rejected: %v", r.Position, err)
-				continue
+			if err := rs.acceptReverseBatch(af); err != nil {
+				log.Printf("relay pos=%d reverse batch rejected: %v", r.Position, err)
 			}
 		case frame.TypeReceiptQuery:
-			// A query travels forward from the upstream sender; the response
-			// is a set of receipts sent back on the reverse key.
-			if err := rs.verifyFromPrev(af); err != nil {
-				continue
-			}
-			q, err := linkmeter.UnmarshalQuery(af.Inner)
-			if err != nil {
-				log.Printf("relay pos=%d bad receipt query: %v", r.Position, err)
-				continue
-			}
-			if q.Session != *session || q.LinkID != receiver.LinkID() {
-				log.Printf("relay pos=%d receipt query for %q/%q, want %q/%q",
-					r.Position, q.Session, q.LinkID, *session, receiver.LinkID())
-				continue
-			}
-			for _, rec := range receiver.CachedAfter(q.AfterSeq, 256) {
-				out, err := marshalReceiptFrame(rec, 1200, keys.revOut, keys.outRev)
+			// Forward query from upstream asks this node for its forward
+			// receive batches. Reverse query from downstream asks for the
+			// reverse receive batches. Directions are never mixed.
+			if af.Verify(keys.fwdIn, keys.inFwd) == nil {
+				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
 				if err != nil {
-					log.Printf("relay pos=%d retransmit encode: %v", r.Position, err)
+					log.Printf("relay pos=%d bad forward query: %v", r.Position, err)
 					continue
 				}
-				if _, err := conn.WriteToUDP(out, remote); err != nil {
-					log.Printf("relay pos=%d retransmit: %v", r.Position, err)
-					break
+				if err := rs.inFwdRecv.Matches(q); err != nil {
+					log.Printf("relay pos=%d forward query rejected: %v", r.Position, err)
+					continue
 				}
+				sendBatches(remote, rs.inFwdRecv.FlushAndCachedAfter(q.AfterBatchID), keys.revOut, keys.outRev)
+				continue
+			}
+			if outRevRecv != nil && keys.revIn != nil && af.Verify(keys.revIn, keys.inRev) == nil {
+				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
+				if err != nil {
+					log.Printf("relay pos=%d bad reverse query: %v", r.Position, err)
+					continue
+				}
+				if err := outRevRecv.Matches(q); err != nil {
+					log.Printf("relay pos=%d reverse query rejected: %v", r.Position, err)
+					continue
+				}
+				sendBatches(remote, outRevRecv.FlushAndCachedAfter(q.AfterBatchID), keys.fwdOut, keys.outFwd)
 			}
 		}
 	}
@@ -610,7 +745,10 @@ func client(args []string) {
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "grant refresh interval")
 	usageKeyHex := fs.String("usage-key", "", "optional Ed25519 usage private key (hex seed or private key)")
 	session := fs.String("session", "matrix", "metering session shared by all links")
-	receiptOut := fs.String("receipt-out", "", "verified L0 receipt ledger (JSONL)")
+	flow := fs.String("flow", "", "logical flow id (default: same as session)")
+	receiptOut := fs.String("receipt-out", "", "verified L0 forward batch ledger (JSONL)")
+	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
+	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
 	fs.Parse(args)
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
@@ -619,6 +757,15 @@ func client(args []string) {
 	// The client derives the two L0 keys from ECDH with position 0's published
 	// X25519 public key. It never learns any other hop's key or address.
 	ck, err := deriveClientLinkKeys(c, *session, *usageEpoch)
+	if err != nil {
+		log.Fatal(err)
+	}
+	sessObj, flowID, err := newMeterSession(*session, *flow, *usageEpoch)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg := batchConfig(*batchFrames, *batchInterval)
+	clientKey, err := linkmeter.KeyFromSeed(c.ReceiptPriv)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -647,38 +794,60 @@ func client(args []string) {
 	}
 	defer conn.Close()
 
-	// The client is the sender of L0 (session/0). It pins position 0's
-	// Ed25519 receipt key from its runtime view and will not count a byte
-	// until a receipt verifies under exactly that key.
+	// The client is the sender of L0 forward (session/0) and the receiver of
+	// L0 reverse (session/0/reverse). It pins position 0's Ed25519 receipt key
+	// from its runtime view and will not count a byte until a dual-signed batch
+	// verifies under exactly that key.
 	sender, err := linkmeter.NewSender(linkmeter.Expected{
-		Session:     *session,
-		Epoch:       *usageEpoch,
-		LinkID:      linkmeter.LinkID(*session, 0),
-		SenderPub:   c.ReceiptPub,
-		ReceiverPub: c.EntryReceiptPub,
-	}, *receiptOut)
+		Link: linkmeter.LinkSpec{
+			Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+			Position: 0, Direction: linkmeter.Forward,
+		},
+		SenderPub: c.ReceiptPub, ReceiverPub: c.EntryReceiptPub,
+	}, clientKey, sessObj, *receiptOut, cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("matrix client receipt_send_link=%s receipt_out=%q\n", sender.LinkID(), *receiptOut)
+	revRecv, err := linkmeter.NewReceiver(linkmeter.LinkSpec{
+		Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+		Position: 0, Direction: linkmeter.Reverse,
+	}, clientKey, c.EntryReceiptPub, sessObj, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("matrix client forward receipt_send_link=%s receipt_out=%q\n", sender.LinkID(), *receiptOut)
+	fmt.Printf("matrix client reverse receive_link=%s\n", revRecv.LinkID())
 	fmt.Printf("matrix client frame MAC: send=%s/%s recv=%s/%s\n",
 		ck.fwdCtx.LinkID(), ck.fwdCtx.Direction, ck.revCtx.LinkID(), ck.revCtx.Direction)
+	fmt.Printf("matrix client batch config: max_frames=%d max_interval=%s flow=%s\n",
+		cfg.Normalized().MaxBatchFrames, cfg.Normalized().MaxBatchInterval, flowID)
 
-	// TLS allows one reader and one writer at a time. Queries and data frames
-	// are both writes, so serialize them here rather than interleaving bytes
-	// in the TLS stream.
+	// TLS allows one reader and one writer at a time. Queries, batch receipts
+	// and data frames are all writes, so serialize them here.
 	var writeMu sync.Mutex
 	writeFrame := func(b []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		return conn.WriteFrame(b)
 	}
+	sendBatchReceipts := func(batches []linkmeter.BatchReceipt) {
+		for _, b := range batches {
+			out, err := marshalBatchReceiptFrame(b, frameSize, ck.fwd, ck.fwdCtx)
+			if err != nil {
+				log.Printf("matrix client batch receipt encode: %v", err)
+				continue
+			}
+			if err := writeFrame(out); err != nil {
+				log.Printf("matrix client batch receipt send: %v", err)
+			}
+		}
+	}
 
-	clientKey, err := ecdh.X25519().NewPrivateKey(c.ClientPriv)
+	clientECDH, err := ecdh.X25519().NewPrivateKey(c.ClientPriv)
 	if err != nil {
 		log.Fatal(err)
 	}
-	clientPub := clientKey.PublicKey().Bytes()
+	clientPub := clientECDH.PublicKey().Bytes()
 	// One sealing layer to the exit temporary public key. The client's
 	// temporary public key travels with it so the exit can seal replies.
 	seal := func(payload []byte) ([]byte, error) {
@@ -760,27 +929,57 @@ func client(args []string) {
 			}
 			switch af.Type {
 			case frame.TypeReceipt:
-				// A receipt is authenticated on L0 reverse before it is parsed
-				// or allowed near the sender's ledger.
+				// A forward batch receipt is authenticated on L0 reverse
+				// before it is parsed or allowed near the sender's ledger.
 				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
 					continue
 				}
-				rec, err := linkmeter.UnmarshalReceipt(af.Inner)
+				b, err := linkmeter.UnmarshalBatchReceipt(af.Inner)
 				if err != nil {
-					log.Printf("matrix client bad receipt: %v", err)
+					log.Printf("matrix client bad batch receipt: %v", err)
 					continue
 				}
-				if err := sender.Accept(rec); err != nil {
-					log.Printf("matrix client receipt rejected: %v", err)
+				if err := sender.AcceptBatch(b); err != nil {
+					log.Printf("matrix client batch rejected: %v", err)
 					continue
 				}
+			case frame.TypeReceiptQuery:
+				// Position 0 asks for the reverse batches the client received.
+				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
+					continue
+				}
+				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
+				if err != nil {
+					log.Printf("matrix client bad reverse batch query: %v", err)
+					continue
+				}
+				if err := revRecv.Matches(q); err != nil {
+					log.Printf("matrix client reverse query rejected: %v", err)
+					continue
+				}
+				sendBatchReceipts(revRecv.FlushAndCachedAfter(q.AfterBatchID))
 			case frame.TypeReply:
-				// Replies are authenticated on L0 reverse before decryption.
+				// Replies are authenticated on L0 reverse before decryption and
+				// before the reverse batch is updated. A frame that fails MAC or
+				// AEAD never moves a meter.
 				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
 					continue
 				}
-				plain, err := handshake.Open(c.ClientPriv, af.Inner)
+				already := revRecv.Has(af.Seq)
+				var plain []byte
+				if !already {
+					plain, err = handshake.Open(c.ClientPriv, af.Inner)
+					if err != nil {
+						continue
+					}
+				}
+				batches, fresh, err := revRecv.Accept(af.Tag, af.Seq, int64(len(af.Inner)), af.Inner)
 				if err != nil {
+					log.Printf("matrix client reverse meter: %v", err)
+					continue
+				}
+				sendBatchReceipts(batches)
+				if already || !fresh {
 					continue
 				}
 				if tunDev != nil {
@@ -792,21 +991,22 @@ func client(args []string) {
 		}
 	}()
 
-	// Ask position 0 to retransmit any receipts still missing. The receiver
-	// caches signed receipts, so a lost ACK is repaired without renumbering
-	// and without accepting a gap as complete.
-	stopQueries := make(chan struct{})
-	var stopQueryOnce sync.Once
-	stopQueryLoop := func() { stopQueryOnce.Do(func() { close(stopQueries) }) }
-	sendQuery := func() {
+	// Two independent timers: close low-traffic reverse batches, and ask
+	// position 0 to retransmit any forward batch still missing. Both directions
+	// remain separate throughout.
+	stopTickers := make(chan struct{})
+	var stopTickersOnce sync.Once
+	stopTickerLoop := func() { stopTickersOnce.Do(func() { close(stopTickers) }) }
+	sendForwardQuery := func() {
 		if sender.Complete() {
 			return
 		}
-		out, err := marshalQueryFrame(linkmeter.Query{
-			Session:  *session,
-			LinkID:   sender.LinkID(),
-			AfterSeq: sender.QueryAfter(),
-		}, frameSize, ck.fwd, ck.fwdCtx)
+		q := linkmeter.BatchQuery{
+			Session: *session, FlowID: flowID, Epoch: *usageEpoch,
+			LinkID: sender.LinkID(), Direction: linkmeter.Forward,
+			AfterBatchID: sender.QueryAfter(),
+		}
+		out, err := marshalBatchQueryFrame(q, frameSize, ck.fwd, ck.fwdCtx)
 		if err != nil {
 			log.Printf("matrix client query encode: %v", err)
 			return
@@ -816,37 +1016,52 @@ func client(args []string) {
 		}
 	}
 	go func() {
-		t := time.NewTicker(100 * time.Millisecond)
-		defer t.Stop()
+		flushT := time.NewTicker(25 * time.Millisecond)
+		queryT := time.NewTicker(100 * time.Millisecond)
+		defer flushT.Stop()
+		defer queryT.Stop()
 		for {
 			select {
-			case <-stopQueries:
+			case <-stopTickers:
 				return
-			case <-t.C:
-				sendQuery()
+			case <-flushT.C:
+				sendBatchReceipts(revRecv.Flush(time.Now()))
+			case <-queryT.C:
+				sendForwardQuery()
 			}
 		}
 	}()
 
 	var shutdownOnce sync.Once
 	shutdown := func() {
-		stopQueryLoop()
+		stopTickerLoop()
 		if tunDev != nil {
 			tunDev.Close()
 		}
-		// Drain receipts for every seq already allocated on L0. The timeout
-		// is bounded: a genuine data-plane loss is reported, never hidden.
+		// Drain verified batches for every seq already allocated on L0 forward.
+		// The timeout is bounded: a genuine data-plane loss is reported, never
+		// hidden as a complete link.
 		deadline := time.Now().Add(2 * time.Second)
 		for !sender.Complete() && time.Now().Before(deadline) {
-			sendQuery()
+			sendForwardQuery()
 			time.Sleep(50 * time.Millisecond)
 		}
+		// Flush the reverse receiver and send its batch receipts before the
+		// process exits. Position 0 is the sender of L0 reverse and records
+		// these receipts in its reverse ledger. A short grace period keeps the
+		// read loop alive for any final retransmission query.
+		sendBatchReceipts(revRecv.FlushAll())
+		time.Sleep(200 * time.Millisecond)
 		st := sender.Status()
-		fmt.Printf("matrix client receipts link=%s sent=%d confirmed=%d bytes=%d packets=%d pending=%d complete=%v\n",
-			st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete)
+		fmt.Println(formatSenderStatus("matrix client", st))
+		rc := revRecv.Counters()
+		fmt.Printf("matrix client reverse meter link=%s frames=%d bytes=%d batches=%d\n",
+			revRecv.LinkID(), rc.Reverse.Frames, rc.Reverse.WireBytes, rc.Reverse.Batches)
 		if err := sender.Close(); err != nil {
 			log.Printf("matrix client receipt close: %v", err)
 		}
+		_ = sessObj.BeginClose()
+		_ = sessObj.Close("client shutdown")
 		if finalGrant != nil {
 			finalGrant()
 		}
@@ -882,11 +1097,11 @@ func client(args []string) {
 			if err != nil {
 				continue
 			}
-			// All three links meter the same wire ciphertext length. The
-			// client allocates that exact value on L0 and counts the same
+			// All three forward links meter the same wire ciphertext length.
+			// The client allocates that exact value on L0 and counts the same
 			// value in its grant; it never declares a separate metered field.
 			wireBytes := int64(len(inner))
-			seq, err := sender.NextSeq(wireBytes)
+			seq, err := sender.NextSeq(tag, wireBytes, inner)
 			if err != nil {
 				log.Printf("matrix client next seq: %v", err)
 				continue
@@ -918,7 +1133,7 @@ func client(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		seq, err := sender.NextSeq(int64(len(inner)))
+		seq, err := sender.NextSeq(tag, int64(len(inner)), inner)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -936,7 +1151,7 @@ func client(args []string) {
 			transportName = "tls+pin"
 		}
 	}
-	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; per-link receipts)\n", *n, replies.Load(), c.Entry, transportName)
+	fmt.Printf("matrix client: sent=%d replies=%d entry=%s transport=%s (single layer to exit; per-direction batch receipts)\n", *n, replies.Load(), c.Entry, transportName)
 }
 
 // relayMetaRecord is the plaintext DHT record stored under "meta:<hex pub>".

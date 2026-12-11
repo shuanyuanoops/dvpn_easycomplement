@@ -177,12 +177,14 @@ for lbl in relay-a relay-b relay-c; do
   if [[ "$lbl" == "$EXIT_LABEL" ]]; then
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
+      -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
       -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
       -usage-epoch "$USAGE_EPOCH" -usage-interval "$USAGE_INTERVAL" \
       > "$TMP/$lbl.log" 2>&1 &
   else
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
+      -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
       -usage-epoch "$USAGE_EPOCH" \
       > "$TMP/$lbl.log" 2>&1 &
   fi
@@ -279,6 +281,26 @@ relay_link_complete "$TMP/$POS0_LABEL.log" matrix/1 \
   || { echo 'L1 receipts incomplete at position 0'; grep 'receipts link=' "$TMP/$POS0_LABEL.log"; exit 1; }
 relay_link_complete "$TMP/$POS1_LABEL.log" matrix/2 \
   || { echo 'L2 receipts incomplete at position 1'; grep 'receipts link=' "$TMP/$POS1_LABEL.log"; exit 1; }
+# Reverse direction must also be complete before the exit is stopped: the exit
+# is the sender of L2 reverse, pos1 of L1 reverse, pos0 of L0 reverse.
+reverse_link_complete() {
+  local log="$1" link="$2"
+  grep -Eq "receipts link=${link} sent=[1-9][0-9]* confirmed=[1-9][0-9]* bytes=[1-9][0-9]* packets=[1-9][0-9]* pending=0 complete=true" "$log" 2>/dev/null
+}
+for _ in $(seq 1 120); do
+  if reverse_link_complete "$TMP/$EXIT_LABEL.log" matrix/2/reverse \
+    && reverse_link_complete "$TMP/$POS1_LABEL.log" matrix/1/reverse \
+    && reverse_link_complete "$TMP/$POS0_LABEL.log" matrix/0/reverse; then
+    break
+  fi
+  sleep .05
+done
+reverse_link_complete "$TMP/$EXIT_LABEL.log" matrix/2/reverse \
+  || { echo 'L2 reverse receipts incomplete at the exit'; grep 'receipts link=' "$TMP/$EXIT_LABEL.log"; exit 1; }
+reverse_link_complete "$TMP/$POS1_LABEL.log" matrix/1/reverse \
+  || { echo 'L1 reverse receipts incomplete at position 1'; grep 'receipts link=' "$TMP/$POS1_LABEL.log"; exit 1; }
+reverse_link_complete "$TMP/$POS0_LABEL.log" matrix/0/reverse \
+  || { echo 'L0 reverse receipts incomplete at position 0'; grep 'receipts link=' "$TMP/$POS0_LABEL.log"; exit 1; }
 # The exit position also flushes a final claim on SIGTERM.
 EXIT_PID="${RELAY_PID[$EXIT_LABEL]}"
 kill -TERM "$EXIT_PID" 2>/dev/null || true
@@ -294,28 +316,44 @@ for lbl in "$POS0_LABEL" "$POS1_LABEL"; do
 done
 echo '== per-link receipts: L0 client->pos0, L1 pos0->pos1, L2 pos1->pos2 =='
 # Record the final sender-side status after the relays stopped.
-grep -E 'receipts link=' "$TMP/client.log" | tail -1
-grep -E 'receipts link=' "$TMP/$POS0_LABEL.log" | tail -1
-grep -E 'receipts link=' "$TMP/$POS1_LABEL.log" | tail -1
+grep -E 'receipts link=matrix/0 ' "$TMP/client.log" | tail -1
+grep -E 'receipts link=matrix/1 ' "$TMP/$POS0_LABEL.log" | tail -1
+grep -E 'receipts link=matrix/2 ' "$TMP/$POS1_LABEL.log" | tail -1
+echo '== reverse batch receipts: L2 exit->pos1, L1 pos1->pos0, L0 pos0->client =='
+grep -E 'receipts link=matrix/2/reverse' "$TMP/$EXIT_LABEL.log" | tail -1
+grep -E 'receipts link=matrix/1/reverse' "$TMP/$POS1_LABEL.log" | tail -1
+grep -E 'receipts link=matrix/0/reverse' "$TMP/$POS0_LABEL.log" | tail -1
 bin/metercheck -session "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" \
   -l1 "$TMP/receipts-$POS0_LABEL.jsonl" \
-  -l2 "$TMP/receipts-$POS1_LABEL.jsonl" | tee "$TMP/metercheck.out"
+  -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
+  -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" \
+  -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" \
+  -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" | tee "$TMP/metercheck.out"
 python3 - "$TMP/metercheck.out" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
-vals = {}
+fwd, rev = {}, {}
 for line in text.splitlines():
-    m = re.match(r'link=(matrix/\d) packets=(\d+) bytes=(\d+)', line)
+    m = re.match(r'link=(matrix/\d) direction=FORWARD batches=(\d+) packets=(\d+) bytes=(\d+)', line)
     if m:
-        vals[m.group(1)] = (int(m.group(2)), int(m.group(3)))
-assert sorted(vals) == ["matrix/0", "matrix/1", "matrix/2"], vals
-assert all(p > 0 and b > 0 for p, b in vals.values()), vals
-assert vals["matrix/0"][0] == vals["matrix/1"][0] == vals["matrix/2"][0], vals
-assert vals["matrix/0"][1] == vals["matrix/1"][1] == vals["matrix/2"][1], vals
-assert "metercheck: 3 links OK" in text, text
-print("metercheck: all three links have confirmed bytes/packets >0: %s" % vals)
+        fwd[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        continue
+    m = re.match(r'reverse link=(matrix/\d+)/reverse direction=REVERSE batches=(\d+) packets=(\d+) bytes=(\d+)', line)
+    if m:
+        rev[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+assert sorted(fwd) == ["matrix/0", "matrix/1", "matrix/2"], fwd
+assert sorted(rev) == ["matrix/0", "matrix/1", "matrix/2"], rev
+assert all(b > 0 and p > 0 and by > 0 for b, p, by in fwd.values()), fwd
+assert all(b > 0 and p > 0 and by > 0 for b, p, by in rev.values()), rev
+assert fwd["matrix/0"][1] == fwd["matrix/1"][1] == fwd["matrix/2"][1], fwd
+assert fwd["matrix/0"][2] == fwd["matrix/1"][2] == fwd["matrix/2"][2], fwd
+assert rev["matrix/0"][1] == rev["matrix/1"][1] == rev["matrix/2"][1], rev
+assert rev["matrix/0"][2] == rev["matrix/1"][2] == rev["matrix/2"][2], rev
+assert "metercheck: 3 links OK" in text and "metercheck: reverse 3 links OK" in text, text
+print("metercheck: forward links OK: %s" % fwd)
+print("metercheck: reverse links OK: %s" % rev)
 PY
 python3 - "$TMP" <<'PY'
 import json, sys
@@ -353,11 +391,23 @@ bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.
 bin/auditor -session "$USAGE_SESSION" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
+  -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -reverse \
   -key "$TMP/auditor.key" -out "$TMP/audit.json"
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
   -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub"
 bin/chainclient -url http://127.0.0.1:18080 -cmd state > "$TMP/chain-state.json"
+python3 - "$TMP/audit.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "PASS", r
+assert len(r["links"]) == 3 and len(r.get("reverse_links", [])) == 3, r
+assert r["reverse_totals"]["match"] is True, r
+print("audit: forward batches=%s reverse batches=%s reverse_bytes=%d" % (
+    [l["batches"] for l in r["links"]],
+    [l["batches"] for l in r["reverse_links"]],
+    r["reverse_totals"]["bytes"]))
+PY
 python3 - "$TMP/chain-state.json" "$NODE" <<'PY'
 import json,sys
 st=json.load(open(sys.argv[1])); node=sys.argv[2]
@@ -369,4 +419,4 @@ PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
 echo "OK: chaind registered exit and recorded settlement"
-echo "OK: per-link metering: metercheck confirmed the same >0 wire bytes and packets on L0, L1 and L2, anchored to grant/claim and auditor report"
+echo "OK: per-link metering: metercheck confirmed the same >0 wire bytes/packets on forward L0/L1/L2 and on independent reverse L0/L1/L2 batches, anchored to grant/claim and auditor report"

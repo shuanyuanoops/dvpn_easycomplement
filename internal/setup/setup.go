@@ -471,6 +471,7 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 			EntryPub:        append([]byte(nil), row.EntryPub...),
 			ReceiptPub:      p.ReceiptPub(),
 			EntryReceiptPub: entryReceipt,
+			ReceiptPriv:     append([]byte(nil), p.receiptPriv.Seed()...),
 			TUNIP:           p.TUNIP,
 			TUNName:         p.TUN,
 			MTU:             p.MTU,

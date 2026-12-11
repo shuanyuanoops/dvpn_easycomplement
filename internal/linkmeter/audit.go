@@ -13,36 +13,40 @@ import (
 
 // This file defines the independent audit report consumed by the simulated
 // chain. The auditor is deliberately a separate process with its own Ed25519
-// key: it reads the three sender-written per-link ledgers and signs what it
-// verified. It never receives a sender's or a receiver's private key and it
-// does not participate in the data plane.
+// key: it reads the sender-written batch ledgers and signs what it verified. It
+// never receives a sender's or a receiver's private key and it does not
+// participate in the data plane.
 //
-// The report is anchored to the client-signed usage grant and the exit-signed
-// usage claim: the first link's sender key must be the client's receipt key
-// named inside the grant, the third link's receiver key must be the exit's
-// receipt key named inside the claim, and the ledger totals must equal the
-// grant/claim paid bytes and packets. The report itself cannot prove that a
-// packet physically traversed a link, and it cannot distinguish network loss
-// from a receiver that simply refuses to sign a receipt. Those are limits of
-// any receipt-only audit without a trusted in-path observer.
+// Forward and reverse are verified separately, with separate link entries and
+// separate totals. The forward direction is anchored to the client-signed usage
+// grant and the exit-signed usage claim (which describe the settled forward
+// WireBytes). The reverse direction is anchored to the same two receipt keys
+// but is not part of the paid grant/claim totals in this stage: reverse service
+// accounting is recorded, not settled.
+//
+// The report cannot prove that a packet physically traversed a link, and it
+// cannot distinguish network loss from a receiver that refuses to sign. Those
+// are limits of any receipt-only audit without a trusted in-path observer.
 
 const (
 	// AuditVersion is the report schema version.
-	AuditVersion = 2
+	AuditVersion = 3
 	// AuditPass is the PASS status used by a report and by each link entry.
 	AuditPass = "PASS"
 	// AuditFail is the FAIL status used by a report and by each link entry.
 	AuditFail = "FAIL"
 
-	auditDomain = "dvpn-link-audit-v2"
+	auditDomain = "dvpn-link-audit-v3"
 )
 
-// AuditAnchors is the signed-usage context the auditor must bind the three
-// receipt ledgers to. It is derived from a client-signed Grant and an
-// exit-signed Claim; the auditor verifies those documents and their
-// signatures before calling VerifyLedgers.
+// AuditAnchors is the signed-usage context the auditor must bind the batch
+// ledgers to. GrantHash is the session authorization reference: it names the
+// signed grant that authorizes this session/flow/epoch. ClaimHash names the
+// exit claim. The auditor verifies those documents and their signatures before
+// calling VerifyLedgers.
 type AuditAnchors struct {
 	Session string
+	FlowID  string
 	Client  string
 	Node    string
 	Epoch   int64
@@ -51,28 +55,34 @@ type AuditAnchors struct {
 	ClaimHash string
 
 	// GrantReceiptPub is Grant.ReceiptPub: the client receipt key that must
-	// appear as L0.sender_pub.
+	// appear as the L0 forward sender and L0 reverse receiver.
 	GrantReceiptPub []byte
 	// ClaimReceiptPub is Claim.ReceiptPub: the exit receipt key that must
-	// appear as L2.receiver_pub.
+	// appear as the L2 forward receiver and L2 reverse sender.
 	ClaimReceiptPub []byte
 
-	// PaidBytes/PaidPackets are the settled totals from usage.Settle. The
-	// audit only passes when all three receipt ledgers report exactly these
-	// totals, which is what makes a common-prefix truncation visible.
+	// PaidBytes/PaidPackets are the settled forward totals from usage.Settle.
+	// The audit only passes when all three forward batch ledgers report exactly
+	// these totals, which is what makes a common-prefix truncation visible.
 	PaidBytes   int64
 	PaidPackets int64
 }
 
-// AuditLink is one checked link inside an audit report. Path is the ledger
-// file the auditor read; it is diagnostic metadata, not a chain input. The
-// chain persists only the report hash, never this record or the ledger.
+// AuditLink is one checked directed link inside an audit report. Path is the
+// ledger file the auditor read; it is diagnostic metadata, not a chain input.
+// The chain persists only the report hash, never this record or the ledger.
+//
+// Legacy reports (Batches == 0) describe a per-frame ledger: Count is the
+// number of receipts and LastSeq == Count. Batch reports set Batches > 0 and
+// Count is the number of accepted frames, so Count == Packets in both forms.
 type AuditLink struct {
 	Position    int    `json:"position"`
 	LinkID      string `json:"link_id"`
+	Direction   string `json:"direction,omitempty"`
 	Path        string `json:"path,omitempty"`
 	Status      string `json:"status"`
 	Error       string `json:"error,omitempty"`
+	Batches     int    `json:"batches,omitempty"`
 	Count       int    `json:"count"`
 	FirstSeq    uint64 `json:"first_seq,omitempty"`
 	LastSeq     uint64 `json:"last_seq,omitempty"`
@@ -82,11 +92,10 @@ type AuditLink struct {
 	ReceiverPub []byte `json:"receiver_pub,omitempty"`
 }
 
-// AuditTotals is the cross-link aggregate. Match is true only when every link
-// individually passed, all three links report the same bytes, packets and
-// receipt count, and that common value equals the anchored paid totals. In
-// this closed loop every data frame traverses all three links exactly once, so
-// the totals must be identical.
+// AuditTotals is the directed cross-link aggregate. Match is true only when
+// every link of that direction individually passed and all links report the
+// same bytes, packets and accepted-frame count. For the forward direction the
+// common value must also equal the anchored paid totals.
 type AuditTotals struct {
 	Bytes   int64 `json:"bytes"`
 	Packets int64 `json:"packets"`
@@ -94,51 +103,71 @@ type AuditTotals struct {
 	Match   bool  `json:"match"`
 }
 
+// LedgerPaths names the forward and reverse batch ledgers. Reverse paths are
+// optional for a forward-only diagnostic report; when RequireReverse is true
+// all three must be present and valid, and the report records them.
+type LedgerPaths struct {
+	Forward        [3]string
+	Reverse        [3]string
+	RequireReverse bool
+}
+
 // AuditReport is the signed document written by cmd/auditor and verified by
 // cmd/chaind / cmd/chainclient. AuditorSig covers exactly the canonical JSON
 // of every field except AuditorSig itself, prefixed by auditDomain.
 //
-// Client, Node, Epoch, GrantHash and ClaimHash bind the report to the exact
-// signed grant/claim pair. PaidBytes/PaidPackets are the settled totals and
-// must equal Totals.Bytes/Totals.Packets.
+// Links/Totals are forward-direction data (the settled direction). ReverseLinks
+// and ReverseTotals are the independently verified reverse direction and are
+// omitted for legacy/forward-only reports.
 type AuditReport struct {
-	Version     int         `json:"version"`
-	Session     string      `json:"session"`
-	Client      string      `json:"client"`
-	Node        string      `json:"node"`
-	Epoch       int64       `json:"epoch"`
-	GrantHash   string      `json:"grant_hash"`
-	ClaimHash   string      `json:"claim_hash"`
-	Timestamp   string      `json:"timestamp"`
-	Status      string      `json:"status"`
-	Error       string      `json:"error,omitempty"`
-	Links       []AuditLink `json:"links"`
-	Totals      AuditTotals `json:"totals"`
-	PaidBytes   int64       `json:"paid_bytes"`
-	PaidPackets int64       `json:"paid_packets"`
-	AuditorPub  []byte      `json:"auditor_pub"`
-	AuditorSig  []byte      `json:"auditor_sig,omitempty"`
+	Version       int          `json:"version"`
+	Session       string       `json:"session"`
+	Client        string       `json:"client"`
+	Node          string       `json:"node"`
+	Epoch         int64        `json:"epoch"`
+	GrantHash     string       `json:"grant_hash"`
+	ClaimHash     string       `json:"claim_hash"`
+	Timestamp     string       `json:"timestamp"`
+	Status        string       `json:"status"`
+	Error         string       `json:"error,omitempty"`
+	Links         []AuditLink  `json:"links"`
+	Totals        AuditTotals  `json:"totals"`
+	ReverseLinks  []AuditLink  `json:"reverse_links,omitempty"`
+	ReverseTotals *AuditTotals `json:"reverse_totals,omitempty"`
+	PaidBytes     int64        `json:"paid_bytes"`
+	PaidPackets   int64        `json:"paid_packets"`
+	AuditorPub    []byte       `json:"auditor_pub"`
+	AuditorSig    []byte       `json:"auditor_sig,omitempty"`
 }
 
 // Passed reports whether the signed statement says the run passed.
 func (r AuditReport) Passed() bool { return r.Status == AuditPass }
 
-// VerifyLedgers checks the three per-link receipt ledgers and returns an
-// unsigned report anchored to the signed usage grant/claim context.
+// VerifyLedgers checks the forward batch ledgers and, when requested, the
+// reverse batch ledgers. It returns an unsigned report anchored to the signed
+// usage grant/claim context.
 //
-// It verifies every receipt signature, session, link_id (session/position),
-// strict seq 1..N with no duplicate or gap, the per-frame packet count and the
-// per-receipt byte cap. It pins L0.sender_pub to the grant's receipt key,
-// pins L2.receiver_pub to the claim's receipt key, pins each downstream link
-// to the previous link's receiver, and requires all three links to report the
-// same positive bytes/packets/count equal to PaidBytes/PaidPackets.
+// Forward verification pins L0.sender to the grant's receipt key, pins L2
+// receiver to the claim's receipt key, pins each downstream link to the previous
+// link's receiver, and requires all three links to report the same positive
+// bytes/packets/count equal to PaidBytes/PaidPackets.
 //
-// It does not know which physical machine wrote a ledger. Continuity proves
-// the receipt chain is consistent and anchored to the signed grant/claim, not
-// that those keys belong to distinct real positions.
-func VerifyLedgers(anchors AuditAnchors, paths [3]string, timestamp time.Time) AuditReport {
+// Reverse verification walks the same three links in the opposite direction:
+// L2 reverse sender is the claim's exit key, every next upstream sender is the
+// previous receiver, and L0 reverse receiver is the grant's client key. Reverse
+// totals must agree across the three links but are not compared with the paid
+// forward totals (different service direction).
+//
+// It does not know which physical machine wrote a ledger. Continuity proves the
+// receipt chain is consistent and anchored to the signed grant/claim, not that
+// those keys belong to distinct real positions.
+func VerifyLedgers(anchors AuditAnchors, paths LedgerPaths, timestamp time.Time) AuditReport {
 	if timestamp.IsZero() {
 		timestamp = time.Now()
+	}
+	flowID := anchors.FlowID
+	if flowID == "" {
+		flowID = anchors.Session
 	}
 	rep := AuditReport{
 		Version:     AuditVersion,
@@ -182,31 +211,31 @@ func VerifyLedgers(anchors AuditAnchors, paths [3]string, timestamp time.Time) A
 		return rep
 	}
 
+	// ---- forward direction ----
 	var stats [3]LinkStats
 	var verified [3]bool
 	for i := 0; i < 3; i++ {
 		link := AuditLink{
-			Position: i,
-			LinkID:   LinkID(anchors.Session, i),
-			Path:     paths[i],
-			Status:   AuditPass,
+			Position:  i,
+			LinkID:    LinkID(anchors.Session, i),
+			Direction: "FORWARD",
+			Path:      paths.Forward[i],
+			Status:    AuditPass,
 		}
-		fe := FileExpect{Session: anchors.Session, Epoch: anchors.Epoch, Position: i}
+		fe := FileExpect{
+			Session: anchors.Session, FlowID: flowID, Epoch: anchors.Epoch,
+			Position: i, Direction: Forward,
+		}
 		switch i {
 		case 0:
-			// The client that signed the grant is the only allowed sender on L0.
 			fe.SenderPub = anchors.GrantReceiptPub
 		case 2:
-			// The exit that signed the claim is the only allowed receiver on L2.
 			fe.ReceiverPub = anchors.ClaimReceiptPub
 		}
 		if i > 0 && verified[i-1] {
-			// The receiver of the previous link is the only sender allowed to
-			// continue this path. Pinning it is what makes the three ledgers
-			// one run instead of three unrelated receipt files.
 			fe.SenderPub = stats[i-1].ReceiverPub
 		}
-		st, err := VerifyReceiptFile(paths[i], fe)
+		st, err := VerifyBatchFile(paths.Forward[i], fe)
 		if err != nil {
 			link.Status = AuditFail
 			link.Error = err.Error()
@@ -216,30 +245,14 @@ func VerifyLedgers(anchors AuditAnchors, paths [3]string, timestamp time.Time) A
 		}
 		stats[i] = st
 		verified[i] = true
-		link.Count = st.Count
-		link.FirstSeq = st.FirstSeq
-		link.LastSeq = st.LastSeq
-		link.Bytes = st.Bytes
-		link.Packets = st.Packets
-		link.SenderPub = append([]byte(nil), st.SenderPub...)
-		link.ReceiverPub = append([]byte(nil), st.ReceiverPub...)
+		fillAuditLink(&link, st)
 		if st.Bytes <= 0 || st.Packets <= 0 {
 			link.Status = AuditFail
 			link.Error = "no confirmed bytes/packets"
 			rep.Status = AuditFail
 		}
-		if int64(st.Count) != st.Packets {
-			link.Status = AuditFail
-			link.Error = fmt.Sprintf("receipt count %d does not equal packet total %d",
-				st.Count, st.Packets)
-			rep.Status = AuditFail
-		}
 		rep.Links = append(rep.Links, link)
 	}
-
-	// Cross-link sender/receiver continuity. The per-file verification above
-	// already pinned it where possible; this makes the result explicit in the
-	// report even if a caller later inspects only the report fields.
 	for i := 1; i < 3; i++ {
 		if !verified[i-1] || !verified[i] {
 			continue
@@ -252,14 +265,13 @@ func VerifyLedgers(anchors AuditAnchors, paths [3]string, timestamp time.Time) A
 				stats[i].SenderPub, stats[i-1].LinkID, stats[i-1].ReceiverPub)
 		}
 	}
-
 	if !verified[0] || !verified[1] || !verified[2] {
 		return rep
 	}
 	rep.Totals = AuditTotals{
 		Bytes:   stats[0].Bytes,
 		Packets: stats[0].Packets,
-		Count:   int64(stats[0].Count),
+		Count:   stats[0].Packets,
 		Match:   false,
 	}
 	linksMatch := true
@@ -283,25 +295,149 @@ func VerifyLedgers(anchors AuditAnchors, paths [3]string, timestamp time.Time) A
 	if !linksMatch {
 		return rep
 	}
-
-	// The decisive anti-truncation check: the ledgers may be internally
-	// consistent and mutually equal while still describing only a prefix of
-	// the client-authorized/exit-claimed run. Totals must equal the paid
-	// grant/claim totals exactly.
 	if rep.Totals.Bytes != anchors.PaidBytes || rep.Totals.Packets != anchors.PaidPackets {
 		rep.Status = AuditFail
 		rep.Error = fmt.Sprintf(
-			"ledger totals bytes=%d packets=%d do not equal anchored paid bytes=%d packets=%d (truncated or inflated run)",
+			"forward ledger totals bytes=%d packets=%d do not equal anchored paid bytes=%d packets=%d (truncated or inflated run)",
 			rep.Totals.Bytes, rep.Totals.Packets, anchors.PaidBytes, anchors.PaidPackets)
 		return rep
 	}
 	rep.Totals.Match = true
+
+	// ---- reverse direction (independent) ----
+	reverseRequested := paths.RequireReverse
+	for _, p := range paths.Reverse {
+		if p != "" {
+			reverseRequested = true
+		}
+	}
+	if !reverseRequested {
+		return rep
+	}
+	if paths.RequireReverse {
+		for i, p := range paths.Reverse {
+			if p == "" {
+				rep.Status = AuditFail
+				rep.Error = fmt.Sprintf("reverse ledger L%d is required but missing", i)
+				return rep
+			}
+		}
+	}
+	var rev [3]LinkStats
+	var revOK [3]bool
+	for i := 2; i >= 0; i-- {
+		link := AuditLink{
+			Position:  i,
+			LinkID:    ReverseLinkID(anchors.Session, i),
+			Direction: "REVERSE",
+			Path:      paths.Reverse[i],
+			Status:    AuditPass,
+		}
+		fe := FileExpect{
+			Session: anchors.Session, FlowID: flowID, Epoch: anchors.Epoch,
+			Position: i, Direction: Reverse,
+		}
+		switch {
+		case i == 2:
+			fe.SenderPub = anchors.ClaimReceiptPub
+		case revOK[i+1]:
+			fe.SenderPub = rev[i+1].ReceiverPub
+		}
+		if i == 0 {
+			fe.ReceiverPub = anchors.GrantReceiptPub
+		}
+		st, err := VerifyBatchFile(paths.Reverse[i], fe)
+		if err != nil {
+			link.Status = AuditFail
+			link.Error = err.Error()
+			rep.Status = AuditFail
+			insertReverseLink(&rep, link)
+			continue
+		}
+		rev[i] = st
+		revOK[i] = true
+		fillAuditLink(&link, st)
+		rep.ReverseLinks = append(rep.ReverseLinks, link)
+	}
+	// Keep reverse links in ascending position order for readability.
+	sortAuditLinks(rep.ReverseLinks)
+	if !revOK[0] || !revOK[1] || !revOK[2] {
+		return rep
+	}
+	for i := 1; i < 3; i++ {
+		if !bytes.Equal(rev[i-1].SenderPub, rev[i].ReceiverPub) {
+			rep.Status = AuditFail
+			markLinkError(rep.ReverseLinks, i, fmt.Sprintf(
+				"reverse sender_pub %x does not continue %s receiver_pub %x",
+				rev[i-1].SenderPub, rev[i].LinkID, rev[i].ReceiverPub))
+		}
+	}
+	revTotals := AuditTotals{
+		Bytes:   rev[0].Bytes,
+		Packets: rev[0].Packets,
+		Count:   rev[0].Packets,
+		Match:   false,
+	}
+	revMatch := true
+	for i := 1; i < 3; i++ {
+		if rev[i].Bytes != rev[0].Bytes ||
+			rev[i].Packets != rev[0].Packets ||
+			rev[i].Count != rev[0].Count {
+			revMatch = false
+			rep.Status = AuditFail
+			markLinkError(rep.ReverseLinks, i, fmt.Sprintf(
+				"reverse totals mismatch: link bytes=%d packets=%d, L0-reverse bytes=%d packets=%d",
+				rev[i].Bytes, rev[i].Packets, rev[0].Bytes, rev[0].Packets))
+		}
+	}
+	if rev[0].Bytes <= 0 || rev[0].Packets <= 0 {
+		revMatch = false
+		rep.Status = AuditFail
+		rep.Error = "reverse ledgers contain no confirmed bytes/packets"
+	}
+	if rep.Status == AuditPass && !revMatch {
+		rep.Status = AuditFail
+	}
+	revTotals.Match = revMatch
+	rep.ReverseTotals = &revTotals
 	return rep
 }
 
-// unsignedMessage is the exact byte string covered by AuditorSig. It is the
-// domain tag followed by canonical JSON with AuditorSig omitted. Struct field
-// order makes encoding/json deterministic; no maps are signed.
+func fillAuditLink(link *AuditLink, st LinkStats) {
+	link.Count = st.Count
+	link.Batches = st.Batches
+	link.FirstSeq = st.FirstSeq
+	link.LastSeq = st.LastSeq
+	link.Bytes = st.Bytes
+	link.Packets = st.Packets
+	link.SenderPub = append([]byte(nil), st.SenderPub...)
+	link.ReceiverPub = append([]byte(nil), st.ReceiverPub...)
+}
+
+func markLinkError(links []AuditLink, position int, msg string) {
+	for i := range links {
+		if links[i].Position == position {
+			links[i].Status = AuditFail
+			links[i].Error = msg
+			return
+		}
+	}
+}
+
+func sortAuditLinks(links []AuditLink) {
+	for i := 1; i < len(links); i++ {
+		for j := i; j > 0 && links[j].Position < links[j-1].Position; j-- {
+			links[j], links[j-1] = links[j-1], links[j]
+		}
+	}
+}
+
+// insertReverseLink adds a failed reverse link entry (used by the out-of-order
+// reverse walk, where failures can arrive before earlier links are verified).
+func insertReverseLink(rep *AuditReport, link AuditLink) {
+	rep.ReverseLinks = append(rep.ReverseLinks, link)
+}
+
 func (r AuditReport) unsignedMessage() ([]byte, error) {
 	c := r
 	c.AuditorSig = nil
@@ -375,11 +511,15 @@ func (r AuditReport) Verify(pub ed25519.PublicKey) error {
 }
 
 // CheckConsistency validates the report's own structure: PASS status, exactly
-// three PASS links in positions 0..2 with the expected link ids, a continuous
-// sender/receiver chain, matching positive totals, a non-empty client/node/
-// epoch identity, well-formed grant/claim hashes, and paid totals equal to the
-// report totals. It does not check the signature; call Verify first (or let
-// chaind/chainclient do both).
+// three PASS forward links in positions 0..2 with the expected link ids, a
+// continuous sender/receiver chain, matching positive totals, a non-empty
+// client/node/epoch identity, well-formed grant/claim hashes, and paid totals
+// equal to the report totals. When reverse links are present it validates them
+// as a separate, equally strict direction.
+//
+// It accepts both legacy per-frame links (Batches == 0) and batch links
+// (Batches > 0) so existing signed reports remain parseable; a batch report is
+// marked by its non-zero Batches field.
 func (r AuditReport) CheckConsistency() error {
 	if r.Version != AuditVersion {
 		return fmt.Errorf("audit report version %d, want %d", r.Version, AuditVersion)
@@ -408,41 +548,8 @@ func (r AuditReport) CheckConsistency() error {
 	if r.Error != "" {
 		return fmt.Errorf("audit report carries error %q", r.Error)
 	}
-	if len(r.Links) != 3 {
-		return fmt.Errorf("audit report has %d links, want 3", len(r.Links))
-	}
-	for i := range r.Links {
-		l := r.Links[i]
-		if l.Position != i {
-			return fmt.Errorf("audit report link %d has position %d", i, l.Position)
-		}
-		wantID := LinkID(r.Session, i)
-		if l.LinkID != wantID {
-			return fmt.Errorf("audit report link %d has link_id %q, want %q", i, l.LinkID, wantID)
-		}
-		if l.Status != AuditPass {
-			return fmt.Errorf("audit report link %s status %q: %s", l.LinkID, l.Status, l.Error)
-		}
-		if l.Bytes <= 0 || l.Packets <= 0 {
-			return fmt.Errorf("audit report link %s has bytes=%d packets=%d", l.LinkID, l.Bytes, l.Packets)
-		}
-		if len(l.SenderPub) != ed25519.PublicKeySize || len(l.ReceiverPub) != ed25519.PublicKeySize {
-			return fmt.Errorf("audit report link %s has malformed sender/receiver keys", l.LinkID)
-		}
-		if l.Count <= 0 || l.FirstSeq != 1 || l.LastSeq != uint64(l.Count) {
-			return fmt.Errorf("audit report link %s has inconsistent count/seq %d/%d..%d",
-				l.LinkID, l.Count, l.FirstSeq, l.LastSeq)
-		}
-		if int64(l.Count) != l.Packets {
-			return fmt.Errorf("audit report link %s count %d != packets %d", l.LinkID, l.Count, l.Packets)
-		}
-		if l.Bytes > MaxReceiptBytes*int64(l.Count) {
-			return fmt.Errorf("audit report link %s bytes %d exceed per-receipt maximum", l.LinkID, l.Bytes)
-		}
-		if i > 0 && !bytes.Equal(l.SenderPub, r.Links[i-1].ReceiverPub) {
-			return fmt.Errorf("audit report link %s sender does not continue %s receiver",
-				l.LinkID, r.Links[i-1].LinkID)
-		}
+	if err := checkDirectionLinks(r.Links, r.Session, "FORWARD", false); err != nil {
+		return err
 	}
 	if !r.Totals.Match {
 		return errors.New("audit report totals do not match across links")
@@ -460,13 +567,124 @@ func (r AuditReport) CheckConsistency() error {
 			return fmt.Errorf("audit report link %s totals do not match report totals", l.LinkID)
 		}
 	}
+
+	if len(r.ReverseLinks) == 0 && r.ReverseTotals == nil {
+		return nil
+	}
+	if r.ReverseTotals == nil {
+		return errors.New("audit report has reverse links but no reverse totals")
+	}
+	if err := checkDirectionLinks(r.ReverseLinks, r.Session, "REVERSE", true); err != nil {
+		return err
+	}
+	if !r.ReverseTotals.Match {
+		return errors.New("audit report reverse totals do not match across links")
+	}
+	if r.ReverseTotals.Bytes <= 0 || r.ReverseTotals.Packets <= 0 {
+		return fmt.Errorf("audit report reverse totals bytes=%d packets=%d",
+			r.ReverseTotals.Bytes, r.ReverseTotals.Packets)
+	}
+	for i := range r.ReverseLinks {
+		l := r.ReverseLinks[i]
+		if l.Bytes != r.ReverseTotals.Bytes || l.Packets != r.ReverseTotals.Packets ||
+			int64(l.Count) != r.ReverseTotals.Count {
+			return fmt.Errorf("audit report reverse link %s totals do not match reverse totals", l.LinkID)
+		}
+	}
+	return nil
+}
+
+// checkDirectionLinks validates one direction's three link entries. For the
+// forward direction the chain runs 0->1->2 (link i's sender is link i-1's
+// receiver); the reverse direction runs from the exit upstream, so link i-1's
+// sender is link i's receiver.
+func checkDirectionLinks(links []AuditLink, session, direction string, reverse bool) error {
+	if len(links) != 3 {
+		return fmt.Errorf("audit report has %d %s links, want 3", len(links), direction)
+	}
+	for i := range links {
+		l := links[i]
+		if l.Position != i {
+			return fmt.Errorf("audit report %s link %d has position %d", direction, i, l.Position)
+		}
+		wantID := LinkID(session, i)
+		if reverse {
+			wantID = ReverseLinkID(session, i)
+		}
+		if l.LinkID != wantID {
+			return fmt.Errorf("audit report %s link %d has link_id %q, want %q",
+				direction, i, l.LinkID, wantID)
+		}
+		if l.Status != AuditPass {
+			return fmt.Errorf("audit report %s link %s status %q: %s", direction, l.LinkID, l.Status, l.Error)
+		}
+		if l.Direction != "" && l.Direction != direction {
+			return fmt.Errorf("audit report %s link %s carries direction %q",
+				direction, l.LinkID, l.Direction)
+		}
+		if l.Bytes <= 0 || l.Packets <= 0 {
+			return fmt.Errorf("audit report %s link %s has bytes=%d packets=%d",
+				direction, l.LinkID, l.Bytes, l.Packets)
+		}
+		if len(l.SenderPub) != ed25519.PublicKeySize || len(l.ReceiverPub) != ed25519.PublicKeySize {
+			return fmt.Errorf("audit report %s link %s has malformed sender/receiver keys",
+				direction, l.LinkID)
+		}
+		if l.Count <= 0 || int64(l.Count) != l.Packets {
+			return fmt.Errorf("audit report %s link %s count %d != packets %d",
+				direction, l.LinkID, l.Count, l.Packets)
+		}
+		if l.Batches > 0 {
+			if l.FirstSeq == 0 || l.LastSeq < l.FirstSeq || l.LastSeq < uint64(l.Count) {
+				return fmt.Errorf("audit report %s link %s has inconsistent batch seq range %d..%d count=%d",
+					direction, l.LinkID, l.FirstSeq, l.LastSeq, l.Count)
+			}
+			if l.Bytes > MaxReceiptBytes*int64(l.Count) {
+				return fmt.Errorf("audit report %s link %s bytes %d exceed per-frame maximum",
+					direction, l.LinkID, l.Bytes)
+			}
+		} else {
+			// Legacy per-frame ledger shape.
+			if l.FirstSeq != 1 || l.LastSeq != uint64(l.Count) {
+				return fmt.Errorf("audit report %s link %s has inconsistent per-frame seq %d..%d",
+					direction, l.LinkID, l.FirstSeq, l.LastSeq)
+			}
+			if l.Bytes > MaxReceiptBytes*int64(l.Count) {
+				return fmt.Errorf("audit report %s link %s bytes %d exceed per-receipt maximum",
+					direction, l.LinkID, l.Bytes)
+			}
+		}
+	}
+	for i := 0; i < 3; i++ {
+		var prev, cur AuditLink
+		if reverse {
+			if i == 0 {
+				continue
+			}
+			// reverse continuity: links[i-1].Sender == links[i].Receiver
+			prev, cur = links[i-1], links[i]
+			if !bytes.Equal(prev.SenderPub, cur.ReceiverPub) {
+				return fmt.Errorf("audit report %s link %s receiver does not continue %s sender",
+					direction, cur.LinkID, prev.LinkID)
+			}
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		prev, cur = links[i-1], links[i]
+		if !bytes.Equal(cur.SenderPub, prev.ReceiverPub) {
+			return fmt.Errorf("audit report %s link %s sender does not continue %s receiver",
+				direction, cur.LinkID, prev.LinkID)
+		}
+	}
 	return nil
 }
 
 // Hash is the stable report id stored by the chain: lowercase hex SHA-256 of
 // the canonical signed message (the domain-tagged report without its
 // signature). It binds session, client, node, epoch, grant/claim hashes,
-// status, per-link stats, totals, timestamp and auditor public key. Raw
+// status, per-direction links, totals, timestamp and auditor public key. Raw
 // ledgers are never part of the hash or the chain.
 func (r AuditReport) Hash() (string, error) {
 	msg, err := r.unsignedMessage()

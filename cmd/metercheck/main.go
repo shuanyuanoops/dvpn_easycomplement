@@ -1,24 +1,24 @@
-// Command metercheck independently verifies the three per-link receipt ledgers
-// written by a matrix run.
+// Command metercheck independently verifies the L1 batch ledgers written by a
+// matrix run.
 //
 // It does not use one global cell hash and it does not sum receipts across
-// links before checking them. Each ledger is checked on its own:
+// links before checking them. Each directed ledger is checked on its own:
 //
-//	link session/0  client  -> position 0   (written by the client)
-//	link session/1  position 0 -> position 1 (written by position 0)
-//	link session/2  position 1 -> position 2 (written by position 1)
+//	forward:  L0 client -> pos0, L1 pos0 -> pos1, L2 pos1 -> exit
+//	reverse:  L0 pos0 -> client, L1 pos1 -> pos0, L2 exit -> pos1
 //
-// For every ledger it verifies each Ed25519 signature, the session and link_id,
-// strict seq 1..N (duplicates and gaps fail), the per-frame packet count and
-// the per-receipt byte cap. It then checks the sender/receiver chain across the
-// three ledgers and that all three links moved the same positive number of
-// bytes.
+// For every ledger it verifies both Ed25519 signatures (the receiver's accepted
+// result and the sender's countersignature), the session/flow/epoch/link id,
+// direction, tag grouping and the bitmap/byte arithmetic. Duplicate batches and
+// duplicate sequence numbers across batches fail. Missing sequence numbers are
+// visible as zero bits and are never assumed accepted.
 //
-// When -grant and -claim are supplied (the main path), it also verifies both
-// signatures, requires L0.sender_pub == grant.receipt_pub and
-// L2.receiver_pub == claim.receipt_pub, and requires every ledger total to
-// equal the paid grant/claim totals. Without those anchors metercheck is only
-// a ledger-consistency diagnostic, not a settlement check.
+// When -grant and -claim are supplied, it also verifies both signatures,
+// requires L0 forward sender == grant.receipt_pub, L2 forward receiver ==
+// claim.receipt_pub, and requires every forward ledger total to equal the paid
+// grant/claim totals. Reverse ledgers are anchored to the same two receipt keys
+// at the opposite ends, but reverse totals are not compared with the paid
+// forward totals.
 package main
 
 import (
@@ -34,12 +34,16 @@ import (
 
 func main() {
 	session := flag.String("session", "matrix", "run session used in link_id = session/position")
-	epoch := flag.Int64("epoch", 1, "settlement epoch signed into every receipt")
-	l0 := flag.String("l0", "", "L0 ledger: client -> position 0")
-	l1 := flag.String("l1", "", "L1 ledger: position 0 -> position 1")
-	l2 := flag.String("l2", "", "L2 ledger: position 1 -> position 2")
-	grantPath := flag.String("grant", "", "optional client-signed usage grant JSON; pins L0 sender and totals")
-	claimPath := flag.String("claim", "", "optional exit-signed usage claim JSON; pins L2 receiver and totals")
+	flow := flag.String("flow", "", "logical flow id (default: same as session)")
+	epoch := flag.Int64("epoch", 1, "settlement epoch signed into every batch")
+	l0 := flag.String("l0", "", "forward L0 ledger: client -> position 0")
+	l1 := flag.String("l1", "", "forward L1 ledger: position 0 -> position 1")
+	l2 := flag.String("l2", "", "forward L2 ledger: position 1 -> position 2")
+	r0 := flag.String("r0", "", "reverse L0 ledger: position 0 -> client")
+	r1 := flag.String("r1", "", "reverse L1 ledger: position 1 -> position 0")
+	r2 := flag.String("r2", "", "reverse L2 ledger: position 2 -> position 1")
+	grantPath := flag.String("grant", "", "optional client-signed usage grant JSON; pins L0 forward sender and totals")
+	claimPath := flag.String("claim", "", "optional exit-signed usage claim JSON; pins L2 forward receiver and totals")
 	flag.Parse()
 
 	if *session == "" {
@@ -48,11 +52,25 @@ func main() {
 	if *epoch <= 0 {
 		fail("metercheck: -epoch must be positive")
 	}
-	paths := []string{*l0, *l1, *l2}
-	for i, p := range paths {
+	flowID := *flow
+	if flowID == "" {
+		flowID = *session
+	}
+	fwdPaths := []string{*l0, *l1, *l2}
+	for i, p := range fwdPaths {
 		if p == "" {
 			fail("metercheck: -l%d is required", i)
 		}
+	}
+	revPaths := []string{*r0, *r1, *r2}
+	revSet := 0
+	for _, p := range revPaths {
+		if p != "" {
+			revSet++
+		}
+	}
+	if revSet != 0 && revSet != 3 {
+		fail("metercheck: supply all three of -r0/-r1/-r2 or none")
 	}
 	if (*grantPath == "") != (*claimPath == "") {
 		fail("metercheck: -grant and -claim must be supplied together")
@@ -84,14 +102,17 @@ func main() {
 		}
 	}
 
-	var stats [3]linkmeter.LinkStats
 	ok := true
+	var stats [3]linkmeter.LinkStats
 	for i := 0; i < 3; i++ {
-		fe := linkmeter.FileExpect{Session: *session, Epoch: *epoch, Position: i}
+		fe := linkmeter.FileExpect{
+			Session: *session, FlowID: flowID, Epoch: *epoch,
+			Position: i, Direction: linkmeter.Forward,
+		}
 		if i > 0 {
 			// The receiver of link i-1 is the sender of link i. Pinning that
 			// key here means the three ledgers must describe one continuous
-			// three-link path, not three unrelated receipts.
+			// three-link forward path, not three unrelated ledger files.
 			fe.SenderPub = stats[i-1].ReceiverPub
 		}
 		if anchored && i == 0 {
@@ -100,15 +121,15 @@ func main() {
 		if anchored && i == 2 {
 			fe.ReceiverPub = claim.ReceiptPub
 		}
-		st, err := linkmeter.VerifyReceiptFile(paths[i], fe)
+		st, err := linkmeter.VerifyBatchFile(fwdPaths[i], fe)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "link=%s FAIL: %v\n", linkmeter.LinkID(*session, i), err)
+			fmt.Fprintf(os.Stderr, "link=%s FAIL: %v\n", forwardLinkID(*session, i), err)
 			ok = false
 			continue
 		}
 		stats[i] = st
-		fmt.Printf("link=%s packets=%d bytes=%d seq=%d..%d sender_pub=%x receiver_pub=%x OK\n",
-			st.LinkID, st.Packets, st.Bytes, st.FirstSeq, st.LastSeq,
+		fmt.Printf("link=%s direction=FORWARD batches=%d packets=%d bytes=%d seq=%d..%d sender_pub=%x receiver_pub=%x OK\n",
+			st.LinkID, st.Batches, st.Packets, st.Bytes, st.FirstSeq, st.LastSeq,
 			st.SenderPub, st.ReceiverPub)
 	}
 	if !ok {
@@ -125,10 +146,8 @@ func main() {
 			ok = false
 		}
 	}
-	// In this closed loop the same data frames traverse all three links, so
-	// each link must confirm the same packet and byte totals. This is a
-	// per-link cross-check, not a single global hash: a missing tail receipt on
-	// one link is visible as a total mismatch.
+	// In this closed loop the same forward data frames traverse all three
+	// links, so each link must confirm the same packet and byte totals.
 	for i := 1; i < 3; i++ {
 		if stats[i].Packets != stats[0].Packets || stats[i].Bytes != stats[0].Bytes {
 			fmt.Fprintf(os.Stderr,
@@ -146,20 +165,92 @@ func main() {
 	}
 	if anchored {
 		if !bytes.Equal(stats[0].SenderPub, grant.ReceiptPub) {
-			fmt.Fprintf(os.Stderr, "anchor FAIL: L0 sender_pub=%x, grant receipt_pub=%x\n",
+			fmt.Fprintf(os.Stderr, "anchor FAIL: L0 forward sender_pub=%x, grant receipt_pub=%x\n",
 				stats[0].SenderPub, grant.ReceiptPub)
 			ok = false
 		}
 		if !bytes.Equal(stats[2].ReceiverPub, claim.ReceiptPub) {
-			fmt.Fprintf(os.Stderr, "anchor FAIL: L2 receiver_pub=%x, claim receipt_pub=%x\n",
+			fmt.Fprintf(os.Stderr, "anchor FAIL: L2 forward receiver_pub=%x, claim receipt_pub=%x\n",
 				stats[2].ReceiverPub, claim.ReceiptPub)
 			ok = false
 		}
 		if stats[0].Bytes != paidBytes || stats[0].Packets != paidPackets {
 			fmt.Fprintf(os.Stderr,
-				"paid FAIL: ledger bytes=%d packets=%d, grant/claim paid bytes=%d packets=%d\n",
+				"paid FAIL: forward ledger bytes=%d packets=%d, grant/claim paid bytes=%d packets=%d\n",
 				stats[0].Bytes, stats[0].Packets, paidBytes, paidPackets)
 			ok = false
+		}
+	}
+
+	// ---- reverse direction (independent) ----
+	var rev [3]linkmeter.LinkStats
+	if revSet == 3 {
+		for i := 2; i >= 0; i-- {
+			fe := linkmeter.FileExpect{
+				Session: *session, FlowID: flowID, Epoch: *epoch,
+				Position: i, Direction: linkmeter.Reverse,
+			}
+			if i == 2 {
+				if anchored {
+					fe.SenderPub = claim.ReceiptPub
+				}
+			} else {
+				fe.SenderPub = rev[i+1].ReceiverPub
+			}
+			if i == 0 && anchored {
+				fe.ReceiverPub = grant.ReceiptPub
+			}
+			st, err := linkmeter.VerifyBatchFile(revPaths[i], fe)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "reverse link=%s FAIL: %v\n", reverseLinkID(*session, i), err)
+				ok = false
+				continue
+			}
+			rev[i] = st
+			fmt.Printf("reverse link=%s direction=REVERSE batches=%d packets=%d bytes=%d seq=%d..%d sender_pub=%x receiver_pub=%x OK\n",
+				st.LinkID, st.Batches, st.Packets, st.Bytes, st.FirstSeq, st.LastSeq,
+				st.SenderPub, st.ReceiverPub)
+		}
+		for i := 0; i < 3; i++ {
+			if rev[i].LinkID == "" {
+				ok = false
+			}
+		}
+		if ok {
+			for i := 1; i < 3; i++ {
+				if !bytes.Equal(rev[i-1].SenderPub, rev[i].ReceiverPub) {
+					fmt.Fprintf(os.Stderr,
+						"reverse chain FAIL: link %s sender_pub=%x, link %s receiver_pub=%x\n",
+						rev[i-1].LinkID, rev[i-1].SenderPub,
+						rev[i].LinkID, rev[i].ReceiverPub)
+					ok = false
+				}
+			}
+			for i := 1; i < 3; i++ {
+				if rev[i].Packets != rev[0].Packets || rev[i].Bytes != rev[0].Bytes {
+					fmt.Fprintf(os.Stderr,
+						"reverse totals FAIL: %s packets=%d bytes=%d, %s packets=%d bytes=%d\n",
+						rev[0].LinkID, rev[0].Packets, rev[0].Bytes,
+						rev[i].LinkID, rev[i].Packets, rev[i].Bytes)
+					ok = false
+				}
+			}
+			if rev[0].Bytes <= 0 || rev[0].Packets <= 0 {
+				fmt.Fprintf(os.Stderr, "reverse link=%s FAIL: no confirmed bytes/packets\n", rev[0].LinkID)
+				ok = false
+			}
+			if anchored {
+				if !bytes.Equal(rev[2].SenderPub, claim.ReceiptPub) {
+					fmt.Fprintf(os.Stderr, "reverse anchor FAIL: L2 sender_pub=%x, claim receipt_pub=%x\n",
+						rev[2].SenderPub, claim.ReceiptPub)
+					ok = false
+				}
+				if !bytes.Equal(rev[0].ReceiverPub, grant.ReceiptPub) {
+					fmt.Fprintf(os.Stderr, "reverse anchor FAIL: L0 receiver_pub=%x, grant receipt_pub=%x\n",
+						rev[0].ReceiverPub, grant.ReceiptPub)
+					ok = false
+				}
+			}
 		}
 	}
 	if !ok {
@@ -167,13 +258,26 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("metercheck: 3 links OK; per-link bytes L0=%d L1=%d L2=%d; packets L0=%d L1=%d L2=%d (independent seq per link, no global hash)\n",
+	fmt.Printf("metercheck: 3 links OK; forward batches=%d/%d/%d bytes L0=%d L1=%d L2=%d; packets L0=%d L1=%d L2=%d (independent seq per directed link, no global hash)\n",
+		stats[0].Batches, stats[1].Batches, stats[2].Batches,
 		stats[0].Bytes, stats[1].Bytes, stats[2].Bytes,
 		stats[0].Packets, stats[1].Packets, stats[2].Packets)
+	if revSet == 3 {
+		fmt.Printf("metercheck: reverse 3 links OK; reverse batches=%d/%d/%d bytes L0=%d L1=%d L2=%d; packets L0=%d L1=%d L2=%d\n",
+			rev[0].Batches, rev[1].Batches, rev[2].Batches,
+			rev[0].Bytes, rev[1].Bytes, rev[2].Bytes,
+			rev[0].Packets, rev[1].Packets, rev[2].Packets)
+	}
 	if anchored {
-		fmt.Printf("metercheck: anchored to grant/claim: paid_bytes=%d paid_packets=%d (L0 sender == grant.receipt_pub; L2 receiver == claim.receipt_pub)\n",
+		fmt.Printf("metercheck: forward anchored to grant/claim: paid_bytes=%d paid_packets=%d (L0 sender == grant.receipt_pub; L2 receiver == claim.receipt_pub; L0 reverse receiver == grant.receipt_pub; L2 reverse sender == claim.receipt_pub)\n",
 			paidBytes, paidPackets)
 	}
+}
+
+func forwardLinkID(session string, position int) string { return linkmeter.LinkID(session, position) }
+
+func reverseLinkID(session string, position int) string {
+	return linkmeter.ReverseLinkID(session, position)
 }
 
 func loadGrantClaim(grantPath, claimPath string) (usage.Grant, usage.Claim, error) {

@@ -23,8 +23,16 @@ import (
 //	L1 forward: pos0   -> pos1      L1 reverse: pos1 -> pos0
 //	L2 forward: pos1   -> exit      L2 reverse: exit -> pos1
 //
-// The reverse direction carries replies, signed receipts, and receipt queries
-// that return upstream. Receipt queries travel forward (sender -> receiver).
+// Both directions are metered independently with batches. A node owns up to
+// two link endpoints:
+//
+//	in  link (position r.Position):     forward receiver + reverse sender
+//	out link (position r.Position + 1): forward sender   + reverse receiver
+//
+// The client owns the out half of L0 (forward sender + reverse receiver); the
+// exit owns the in half of L2 (forward receiver + reverse sender). Data-plane
+// receipts for forward data return on the reverse key of the same link; batch
+// receipts for reverse data return on the forward key.
 
 func macContext(session string, epoch int64, position int, dir frame.Direction) frame.Context {
 	return frame.Context{Session: session, Epoch: epoch, Position: position, Direction: dir}
@@ -97,16 +105,31 @@ func deriveRelayLinkKeys(r matrix.RelayFile, session string, epoch int64) (relay
 
 // relaySession owns the state that a spoofed or replayed frame must not be able
 // to advance: the L0 client address used for replies, the exit's last client
-// X25519 public key used to seal replies, and the per-link receipt cache.
+// X25519 public key used to seal replies, and the per-direction batch meters.
 type relaySession struct {
 	position int
 	keys     relayLinkKeys
-	receiver *linkmeter.Receiver
-	exitPriv []byte // set only at the exit
+	exitPriv []byte
+	prev     string
+	next     string
+
+	// inFwdRecv receives forward data on the in link.
+	inFwdRecv *linkmeter.Receiver
+	// outFwdSend sends forward data on the out link and verifies its batches.
+	outFwdSend *linkmeter.Sender
+	// outRevRecv receives reverse data on the out link.
+	outRevRecv *linkmeter.Receiver
+	// inRevSend sends reverse data on the in link and verifies its batches.
+	inRevSend *linkmeter.Sender
 
 	mu            sync.Mutex
 	clientAddr    *net.UDPAddr
 	lastClientPub []byte
+	peers         map[*linkmeter.Receiver]*net.UDPAddr
+}
+
+func newRelaySession() *relaySession {
+	return &relaySession{peers: make(map[*linkmeter.Receiver]*net.UDPAddr)}
 }
 
 // ClientAddr returns the authenticated L0 client address, if any. It is only
@@ -128,16 +151,34 @@ func (s *relaySession) LastClientPub() []byte {
 	return append([]byte(nil), s.lastClientPub...)
 }
 
+func (s *relaySession) setPeer(r *linkmeter.Receiver, addr *net.UDPAddr) {
+	if r == nil || addr == nil {
+		return
+	}
+	cp := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+	s.mu.Lock()
+	s.peers[r] = cp
+	s.mu.Unlock()
+}
+
+func (s *relaySession) peer(r *linkmeter.Receiver) *net.UDPAddr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.peers[r]
+	if a == nil {
+		return nil
+	}
+	return &net.UDPAddr{IP: append(net.IP(nil), a.IP...), Port: a.Port, Zone: a.Zone}
+}
+
 // verifyFromPrev authenticates a frame that arrived from the upstream neighbor
-// on the forward direction of this relay's receive link. It is used for data
-// frames and receipt queries.
+// on the forward direction of this relay's receive link.
 func (s *relaySession) verifyFromPrev(af frame.AuthFrame) error {
 	return af.Verify(s.keys.fwdIn, s.keys.inFwd)
 }
 
 // verifyFromNext authenticates a frame that arrived from the downstream
-// neighbor on the reverse direction of the downstream link. It is used for
-// replies and receipts.
+// neighbor on the reverse direction of the downstream link.
 func (s *relaySession) verifyFromNext(af frame.AuthFrame) error {
 	if s.keys.revIn == nil {
 		return errors.New("matrixlab: exit has no downstream link to authenticate")
@@ -145,26 +186,24 @@ func (s *relaySession) verifyFromNext(af frame.AuthFrame) error {
 	return af.Verify(s.keys.revIn, s.keys.inRev)
 }
 
-// acceptData authenticates one forward data frame and signs its per-link
-// receipt. Every state update (clientAddr, receipt cache) happens only after
-// the MAC verifies. A replayed seq returns the cached receipt and fresh=false;
-// the caller must not forward or meter it again.
-func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) (linkmeter.Receipt, bool, error) {
+// acceptData authenticates one forward data frame and adds it to the forward
+// batch. Every state update (clientAddr, batch cache) happens only after the
+// MAC verifies. A replayed seq returns the cached batch and fresh=false; the
+// caller must not forward or meter it again.
+func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) ([]linkmeter.BatchReceipt, bool, error) {
 	if af.Type != frame.TypeSingle && af.Type != frame.TypeForward {
-		return linkmeter.Receipt{}, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
+		return nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
 	}
 	if err := s.verifyFromPrev(af); err != nil {
-		return linkmeter.Receipt{}, false, err
+		return nil, false, err
 	}
 	wireBytes := int64(len(af.Inner))
-	if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
-		return linkmeter.Receipt{}, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
-			af.Seq, wireBytes, linkmeter.MaxReceiptBytes)
-	}
-	fresh := !s.receiver.Has(af.Seq)
-	rec, err := s.receiver.Receipt(af.Seq, wireBytes, 1)
+	batches, fresh, err := s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
 	if err != nil {
-		return linkmeter.Receipt{}, false, err
+		return nil, false, err
+	}
+	if fresh {
+		s.setPeer(s.inFwdRecv, remote)
 	}
 	// Only a fresh authenticated seq may move clientAddr. A replay with a
 	// valid MAC is answered from the cache but must not redirect replies to the
@@ -174,43 +213,98 @@ func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) (link
 		s.clientAddr = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port, Zone: remote.Zone}
 		s.mu.Unlock()
 	}
-	return rec, fresh, nil
+	return batches, fresh, nil
 }
 
 // acceptExitData authenticates an exit-bound data frame, then decrypts it
-// before signing the L2 receipt. lastClientPub is updated only after both the
-// MAC and decryption succeed. A replayed seq returns the cached receipt without
-// decrypting or re-signing; a bad MAC touches no state.
-func (s *relaySession) acceptExitData(af frame.AuthFrame) (rec linkmeter.Receipt, payload, clientPub []byte, fresh bool, err error) {
+// before adding it to the L2 forward batch. lastClientPub is updated only after
+// both the MAC and decryption succeed. A replayed seq returns the cached batch
+// without decrypting or re-metering; a bad MAC touches no state.
+func (s *relaySession) acceptExitData(af frame.AuthFrame) (batches []linkmeter.BatchReceipt, payload, clientPub []byte, fresh bool, err error) {
 	if af.Type != frame.TypeSingle && af.Type != frame.TypeForward {
-		return linkmeter.Receipt{}, nil, nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
+		return nil, nil, nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
 	}
 	if err := s.verifyFromPrev(af); err != nil {
-		return linkmeter.Receipt{}, nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 	wireBytes := int64(len(af.Inner))
 	if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
-		return linkmeter.Receipt{}, nil, nil, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
+		return nil, nil, nil, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
 			af.Seq, wireBytes, linkmeter.MaxReceiptBytes)
 	}
-	if s.receiver.Has(af.Seq) {
-		rec, err := s.receiver.Receipt(af.Seq, wireBytes, 1)
-		return rec, nil, nil, false, err
+	if s.inFwdRecv.Has(af.Seq) {
+		batches, _, err := s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
+		return batches, nil, nil, false, err
 	}
 	if len(af.Inner) < 32+handshake.Overhead {
-		return linkmeter.Receipt{}, nil, nil, true, errors.New("matrixlab: exit payload too short")
+		return nil, nil, nil, true, errors.New("matrixlab: exit payload too short")
 	}
 	cp := append([]byte(nil), af.Inner[:32]...)
 	plain, err := handshake.Open(s.exitPriv, af.Inner[32:])
 	if err != nil {
-		return linkmeter.Receipt{}, nil, nil, true, err
+		return nil, nil, nil, true, err
 	}
-	rec, err = s.receiver.Receipt(af.Seq, wireBytes, 1)
+	batches, fresh, err = s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
 	if err != nil {
-		return linkmeter.Receipt{}, nil, nil, true, err
+		return nil, nil, nil, true, err
 	}
-	s.mu.Lock()
-	s.lastClientPub = append([]byte(nil), cp...)
-	s.mu.Unlock()
-	return rec, plain, cp, true, nil
+	if fresh {
+		s.mu.Lock()
+		s.lastClientPub = append([]byte(nil), cp...)
+		s.mu.Unlock()
+	}
+	return batches, plain, cp, fresh, nil
+}
+
+// acceptReverseData authenticates reverse data from the downstream neighbor
+// and adds it to the reverse batch of the out link. It is the mirror image of
+// acceptData: the same wire bytes are metered, but in the REVERSE direction and
+// under the reverse link id.
+func (s *relaySession) acceptReverseData(af frame.AuthFrame, remote *net.UDPAddr) ([]linkmeter.BatchReceipt, bool, error) {
+	if af.Type != frame.TypeReply {
+		return nil, false, fmt.Errorf("matrixlab: type %d is not a reverse data frame", af.Type)
+	}
+	if err := s.verifyFromNext(af); err != nil {
+		return nil, false, err
+	}
+	batches, fresh, err := s.outRevRecv.Accept(af.Tag, af.Seq, int64(len(af.Inner)), af.Inner)
+	if err != nil {
+		return nil, false, err
+	}
+	if fresh {
+		s.setPeer(s.outRevRecv, remote)
+	}
+	return batches, fresh, nil
+}
+
+// acceptForwardBatch verifies a batch receipt for forward data this node sent
+// on its out link. It arrives on the reverse key of that link.
+func (s *relaySession) acceptForwardBatch(af frame.AuthFrame) error {
+	if s.outFwdSend == nil || s.keys.revIn == nil {
+		return errors.New("matrixlab: no forward sender on this node")
+	}
+	if err := af.Verify(s.keys.revIn, s.keys.inRev); err != nil {
+		return err
+	}
+	b, err := linkmeter.UnmarshalBatchReceipt(af.Inner)
+	if err != nil {
+		return err
+	}
+	return s.outFwdSend.AcceptBatch(b)
+}
+
+// acceptReverseBatch verifies a batch receipt for reverse data this node sent
+// on its in link. It arrives on the forward key of that link.
+func (s *relaySession) acceptReverseBatch(af frame.AuthFrame) error {
+	if s.inRevSend == nil {
+		return errors.New("matrixlab: no reverse sender on this node")
+	}
+	if err := af.Verify(s.keys.fwdIn, s.keys.inFwd); err != nil {
+		return err
+	}
+	b, err := linkmeter.UnmarshalBatchReceipt(af.Inner)
+	if err != nil {
+		return err
+	}
+	return s.inRevSend.AcceptBatch(b)
 }

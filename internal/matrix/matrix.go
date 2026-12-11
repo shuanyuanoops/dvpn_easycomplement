@@ -27,10 +27,16 @@ type ClientFile struct {
 	EntryPub []byte `json:"entry_pub"`
 
 	// ReceiptPub is the client's own Ed25519 receipt public key. It is the
-	// sender_pub named in every L0 receipt. EntryReceiptPub is position 0's
-	// public receipt key; L0 receipts must verify under exactly this key.
+	// sender_pub named in every L0 forward receipt and the receiver key of L0
+	// reverse batches. EntryReceiptPub is position 0's public receipt key; L0
+	// forward receipts must verify under exactly this key.
 	ReceiptPub      []byte `json:"receipt_pub"`
 	EntryReceiptPub []byte `json:"entry_receipt_pub"`
+
+	// ReceiptPriv is the client's 32-byte Ed25519 receipt seed. The client uses
+	// it to countersign forward batch receipts and to sign reverse batch
+	// receipts. It is local runtime secret material, never published.
+	ReceiptPriv []byte `json:"receipt_priv,omitempty"`
 
 	TUNIP   string `json:"tun_ip,omitempty"`
 	TUNName string `json:"tun_name,omitempty"`
@@ -108,6 +114,13 @@ func ReadClient(path string) (ClientFile, error) {
 	}
 	if len(c.ReceiptPub) != 32 || len(c.EntryReceiptPub) != 32 {
 		return c, errors.New("matrix: client file lacks receipt public keys")
+	}
+	if len(c.ReceiptPriv) != ed25519.SeedSize {
+		return c, errors.New("matrix: client file lacks its Ed25519 receipt seed")
+	}
+	derived := ed25519.NewKeyFromSeed(c.ReceiptPriv).Public().(ed25519.PublicKey)
+	if !bytes.Equal(derived, c.ReceiptPub) {
+		return c, errors.New("matrix: client receipt_pub does not match receipt_priv")
 	}
 	return c, nil
 }
