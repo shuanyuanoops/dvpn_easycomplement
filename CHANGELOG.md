@@ -1,3 +1,20 @@
+## [0.68.0] - 2026-12-11
+
+### Added
+- Evidence Collector (`auditor serve`) with signed node requests, nonce/replay/idempotency,
+  manifests, JSONL storage, evidence audit statuses.
+- Session Evidence Manifest open/final producer.
+- Independent `cmd/observer` at Exit: TUN/public interface sysfs counters, signed
+  windowed reports, HTTP/JSONL, no payload.
+- Auditor verifies `-observer-pub` pinned ObserverReports and adds advisory findings;
+  settlement unchanged.
+- `cmd/evidence-uploader`, `scripts/run_evidence_demo.sh`.
+
+### Limits
+- Collector is not an independent observer; Observer is interface-level sysfs, not
+  packet capture/session correlation.
+- Observer reports remain advisory and never change settlement.
+
 ## [0.59.0] - 2026-12-09
 
 ### Added

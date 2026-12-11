@@ -294,7 +294,7 @@ func TestAuditConsistent(t *testing.T) {
 	if rep.SettlementEligible {
 		t.Fatal("evidence audit must never be settlement eligible")
 	}
-	if rep.ObserverStatus != "INTERFACE_ONLY" {
+	if rep.ObserverStatus != ObserverStatusNotProvided {
 		t.Fatalf("observer status=%q", rep.ObserverStatus)
 	}
 	if err := rep.Sign(f.client.Priv); err != nil {
@@ -1243,6 +1243,137 @@ func TestAuditObserverEvaluatorInterface(t *testing.T) {
 	if !hasCode(rep, "observer_test") {
 		t.Fatalf("evaluator finding missing: %v", rep.FindingLines())
 	}
+}
+
+func TestAuditObserverReportsObservedIsAdvisory(t *testing.T) {
+	f := newFixture(t)
+	in := validInput(f)
+	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
+		{
+			ReportHash: strings.Repeat("c", 64), ObserverID: "exit-observer",
+			ObservationPoint: "exit_tun", Direction: "FORWARD",
+			EvidenceLevel: "sysfs_kernel_interface_counters",
+			WindowStart:   1, WindowEnd: 2, Status: ObserverStatusObserved, Valid: true,
+		},
+	}}
+	rep := RunAudit(in)
+	if rep.Status != StatusConsistent {
+		t.Fatalf("status=%s, want CONSISTENT; %v", rep.Status, rep.FindingLines())
+	}
+	if rep.ObserverStatus != ObserverStatusObserved {
+		t.Fatalf("observer status=%q, want OBSERVED", rep.ObserverStatus)
+	}
+	if len(rep.ObserverReports) != 1 || len(rep.ObserverReportHashes) != 1 ||
+		len(rep.ObserverIDs) != 1 || len(rep.ObserverObservationPoints) != 1 {
+		t.Fatalf("observer report fields missing: %+v", rep.ObserverReports)
+	}
+	if rep.ObserverIDs[0] != "exit-observer" || rep.ObserverObservationPoints[0] != "exit_tun" {
+		t.Fatalf("observer ids/points = %v/%v", rep.ObserverIDs, rep.ObserverObservationPoints)
+	}
+	finding, ok := findingByCode(rep, "observer_report_observed")
+	if !ok || finding.Severity != "INFO" {
+		t.Fatalf("missing INFO observer finding: %v", rep.FindingLines())
+	}
+	if rep.ConflictCount != 0 || rep.SettlementEligible {
+		t.Fatalf("OBSERVED observer evidence changed conflict/settlement: conflicts=%d eligible=%v",
+			rep.ConflictCount, rep.SettlementEligible)
+	}
+}
+
+func TestAuditObserverIncompleteUnavailableAreWarnings(t *testing.T) {
+	f := newFixture(t)
+	in := validInput(f)
+	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
+		{
+			ReportHash: strings.Repeat("d", 64), ObserverID: "observer-a",
+			ObservationPoint: "exit_tun", Direction: "FORWARD", Status: ObserverStatusIncomplete,
+			Reason: "counter reset", Valid: true,
+		},
+		{
+			ReportHash: strings.Repeat("e", 64), ObserverID: "observer-b",
+			ObservationPoint: "exit_public", Direction: "REVERSE", Status: ObserverStatusUnavailable,
+			Reason: "interface unavailable", Valid: true,
+		},
+	}}
+	rep := RunAudit(in)
+	if rep.Status != StatusConsistent {
+		t.Fatalf("WARN observer evidence changed status to %s: %v", rep.Status, rep.FindingLines())
+	}
+	if rep.ObserverStatus != ObserverStatusIncomplete {
+		t.Fatalf("observer status=%q, want INCOMPLETE", rep.ObserverStatus)
+	}
+	if len(rep.ObserverReports) != 2 || len(rep.ObserverIDs) != 2 || len(rep.ObserverObservationPoints) != 2 {
+		t.Fatalf("multiple observer reports missing: reports=%d ids=%v points=%v",
+			len(rep.ObserverReports), rep.ObserverIDs, rep.ObserverObservationPoints)
+	}
+	for _, code := range []string{"observer_report_incomplete", "observer_report_unavailable"} {
+		finding, ok := findingByCode(rep, code)
+		if !ok || finding.Severity != "WARN" {
+			t.Fatalf("missing WARN %s: %v", code, rep.FindingLines())
+		}
+	}
+	if rep.ConflictCount != 0 || rep.SettlementEligible {
+		t.Fatalf("WARN observer evidence became conflict/settlement: conflicts=%d eligible=%v",
+			rep.ConflictCount, rep.SettlementEligible)
+	}
+}
+
+func TestAuditObserverInvalidIsConflict(t *testing.T) {
+	f := newFixture(t)
+	in := validInput(f)
+	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
+		{
+			ReportHash: strings.Repeat("f", 64), ObserverID: "exit-observer",
+			ObservationPoint: "exit_tun", Direction: "FORWARD",
+			Status: ObserverStatusInvalid, Valid: false,
+			Reason: "observer signature/hash does not verify under any pinned observer key",
+		},
+	}}
+	rep := RunAudit(in)
+	if rep.Status != StatusConflict {
+		t.Fatalf("status=%s, want CONFLICT; %v", rep.Status, rep.FindingLines())
+	}
+	if rep.ObserverStatus != ObserverStatusInvalid {
+		t.Fatalf("observer status=%q, want INVALID", rep.ObserverStatus)
+	}
+	finding, ok := findingByCode(rep, "observer_report_invalid")
+	if !ok || finding.Severity != "ERROR" {
+		t.Fatalf("missing ERROR observer finding: %v", rep.FindingLines())
+	}
+	if rep.ConflictCount == 0 {
+		t.Fatal("invalid observer report did not increment conflict count")
+	}
+	if rep.SettlementEligible {
+		t.Fatal("invalid observer report made the evidence report settlement eligible")
+	}
+}
+
+func TestAuditObserverReportHashesDeduplicated(t *testing.T) {
+	f := newFixture(t)
+	in := validInput(f)
+	entry := ObserverReportEvidence{
+		ReportHash: strings.Repeat("a", 64), ObserverID: "exit-observer",
+		ObservationPoint: "exit_tun", Direction: "FORWARD",
+		Status: ObserverStatusObserved, Valid: true,
+	}
+	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{entry, entry}}
+	rep := RunAudit(in)
+	if len(rep.ObserverReports) != 1 || len(rep.ObserverReportHashes) != 1 {
+		t.Fatalf("duplicate observer report not deduplicated: reports=%d hashes=%v",
+			len(rep.ObserverReports), rep.ObserverReportHashes)
+	}
+	if rep.Status != StatusConsistent || rep.ObserverStatus != ObserverStatusObserved {
+		t.Fatalf("deduplicated report status=%s observer=%s", rep.Status, rep.ObserverStatus)
+	}
+}
+
+func findingByCode(rep AuditReport, code string) (Finding, bool) {
+	for _, f := range rep.Findings {
+		if f.Code == code {
+			return f, true
+		}
+	}
+	return Finding{}, false
 }
 
 func TestAuditExitMeterRegressionIsConflict(t *testing.T) {

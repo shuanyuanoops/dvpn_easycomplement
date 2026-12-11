@@ -395,6 +395,27 @@ paid = min(grant, claim)
 - Observer 网络/采样/质押未实现；
 - 一个进程仍一条 circuit。
 
+### 5.7 Evidence Collector 与 Observer
+
+- Evidence Collector 是 Auditor 内部模块（`cmd/auditor serve`），接收节点签名的
+  BatchReceipt/ExitMeter/SessionEvent/Manifest；应用层 Ed25519 请求签名、
+  nonce/timestamp、RequestID 幂等、注册节点 pub 校验；JSONL 持久化。
+- Session Manifest：open 声明预期节点/六条方向链路/映射/grant-claim hash/截止；
+  final 登记实际范围；Auditor 用它判断缺失。
+- Auditor 输出 `CONSISTENT/INCOMPLETE/CONFLICT/UNVERIFIED`，不是 PASS；
+  `settlement_eligible=false`。
+- Independent Observer（`cmd/observer`）独立进程，读 Exit TUN 和公网接口的
+  sysfs kernel counters，按窗口生成签名报告；两个观测点分开，不混加。
+- Auditor 用 `-observer-pub` pin 验 ObserverReport；报告只进入证据审计 findings，
+  不改变结算金额/资格。
+
+限制：
+
+- Collector 只验证节点提交的证据，不是独立观测；节点不交就看不到。
+- Observer 是 sysfs 接口级计数，不是包捕获；不能关联到 session，也不证明网站收到。
+- 没有 TLS/HTTPS 监听；应用层签名认证；部署时需在前面加 TLS。
+- Observer 离线不影响转发/结算；Observer 报告不是结算输入。
+
 
 
 ## 6. 链
@@ -446,11 +467,14 @@ registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 | `internal/linkmeter` | 双向 batch receipt/Flow/Session/审计 |
 | `internal/exitmeter` | Exit 四类本地计量 |
 | `internal/chainadapter` | 链适配器抽象 + local HTTP |
-| `internal/observer` | Observer 接口/报告，仅预留 |
+| `internal/observer` | Observer 报告/sysfs 计数/HTTP/存储 |
+| `internal/evidence` | 证据收集、Manifest、证据审计 |
+| `cmd/observer` | 独立 Exit Observer |
+| `cmd/evidence-uploader` | 有界队列证据上报 |
 | `internal/torpath/selection.go` | AS/质押/在线/容量/reuseCap 约束 |
 | `cmd/asnode` | 单 share AS HTTP partial + DLEQ |
 | `cmd/verifier` | 独立 DKG/Neff/DLEQ/矩阵验证 |
-| `cmd/auditor` | grant/claim + forward/reverse batch + exit meter 审计 |
+| `cmd/auditor` | L1 batch + exit meter + evidence/observer 审计 |
 | `cmd/metercheck` | 独立验证三条链路 ledger |
 | `internal/vca` | 虚拟 CA |
 | `internal/chainstore` | chaind 状态/校验/持久化 |

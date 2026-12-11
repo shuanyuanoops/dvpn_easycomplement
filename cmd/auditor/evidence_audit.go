@@ -2,8 +2,6 @@ package main
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -37,7 +35,7 @@ type evidenceAuditConfig struct {
 	ReverseChecked bool
 	RequireFinal   bool
 
-	ObserverHashes []string
+	ObserverReports []evidence.ObserverReportEvidence
 
 	Key linkmeter.Key
 }
@@ -114,7 +112,7 @@ func runEvidenceAuditCore(cfg evidenceAuditConfig, stdout, stderr io.Writer) (in
 		ReverseL1Bytes: cfg.ReverseL1Bytes,
 		ReverseChecked: cfg.ReverseChecked,
 		RequireFinal:   cfg.RequireFinal,
-		Observer:       evidence.ObserverInput{ReportHashes: cfg.ObserverHashes},
+		Observer:       evidence.ObserverInput{Reports: cfg.ObserverReports},
 		Now:            timeNow,
 	})
 	if err := rep.Sign(cfg.Key.Priv); err != nil {
@@ -133,6 +131,15 @@ func runEvidenceAuditCore(cfg evidenceAuditConfig, stdout, stderr io.Writer) (in
 	}
 	fmt.Fprintf(stdout, "evidence_audit: %s source=%s out=%s\n",
 		rep.StatusLine(), source, cfg.OutPath)
+	for _, o := range rep.ObserverReports {
+		valid := "valid"
+		if !o.Valid {
+			valid = "invalid"
+		}
+		fmt.Fprintf(stdout, "evidence_audit: observer_report id=%s hash=%s point=%s direction=%s status=%s evidence_level=%s window=%d..%d %s\n",
+			o.ObserverID, o.ReportHash, o.ObservationPoint, o.Direction, o.Status,
+			o.EvidenceLevel, o.WindowStart, o.WindowEnd, valid)
+	}
 	for _, line := range rep.FindingLines() {
 		fmt.Fprintf(stdout, "evidence_audit: %s\n", line)
 	}
@@ -150,22 +157,6 @@ func filterEpoch(records []evidence.Record, epoch int64) []evidence.Record {
 		}
 	}
 	return out
-}
-
-// hashObserverReports records opaque observer report ids without reading any
-// observer data into the collector. Observer verification is a separate
-// workstream; this is the reserved integration flag.
-func hashObserverReports(paths []string) ([]string, error) {
-	out := make([]string, 0, len(paths))
-	for _, path := range paths {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read observer report %q: %w", path, err)
-		}
-		sum := sha256.Sum256(b)
-		out = append(out, hex.EncodeToString(sum[:]))
-	}
-	return out, nil
 }
 
 // runAuditEvidence is the standalone `auditor audit-evidence` subcommand. It is
@@ -187,8 +178,19 @@ func runAuditEvidence(args []string, stdout, stderr io.Writer) int {
 	reverseBytes := fs.Int64("reverse-l1-bytes", 0, "existing L1 reverse total for exit-meter plausibility (optional)")
 	reverseChecked := fs.Bool("reverse-checked", false, "existing audit checked reverse ledgers")
 	var observerPaths stringList
-	fs.Var(&observerPaths, "observer-report", "observer report file; hashed only (observer evaluation is out of scope)")
+	fs.Var(&observerPaths, "observer-report", "signed observer report file (repeatable; requires -observer-pub)")
+	var observerPubs stringList
+	fs.Var(&observerPubs, "observer-pub", "pinned observer Ed25519 public key, 64 hex or a key file (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if len(observerPaths) > 0 && len(observerPubs) == 0 {
+		fmt.Fprintln(stderr, "auditor evidence: -observer-report requires at least one -observer-pub trust anchor (no trust-on-first-use)")
+		return 2
+	}
+	pins, err := parseObserverPins(observerPubs)
+	if err != nil {
+		fmt.Fprintf(stderr, "auditor evidence: %v\n", err)
 		return 2
 	}
 	key, err := auditorKey(*keyPath)
@@ -232,7 +234,7 @@ func runAuditEvidence(args []string, stdout, stderr io.Writer) int {
 		cfg.ClientKey = g.ReceiptPub
 		cfg.ExitKey = c.ReceiptPub
 	}
-	cfg.ObserverHashes, err = hashObserverReports(observerPaths)
+	cfg.ObserverReports, err = loadObserverEvidence(observerPaths, pins)
 	if err != nil {
 		fmt.Fprintf(stderr, "auditor evidence: %v\n", err)
 		return 1

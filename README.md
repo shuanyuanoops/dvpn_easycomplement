@@ -16,6 +16,7 @@ payload 只加密给 exit；第一/第二跳只转发密文，不 peel。职责�
 ```bash
 bash scripts/run_matrix_dist.sh   # DKG + 加密提交 + Neff shuffle + 2-of-3 解密 + TUN
 bash scripts/run_dht.sh           # 真实 UDP DHT：bootstrap/join put/get
+bash scripts/run_evidence_demo.sh # Evidence Collector + Manifest + Auditor（非物理观测）
 go run ./cmd/torpathsim -clients 1000 -relays 30
 ```
 

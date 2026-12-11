@@ -53,6 +53,37 @@ type EvidenceKey struct {
 	Direction string `json:"direction,omitempty"`
 }
 
+// Observer status labels used in the evidence audit. They mirror the signed
+// observer report statuses and add NOT_PROVIDED / INVALID / INTERFACE_ONLY.
+const (
+	ObserverStatusNotProvided   = "NOT_PROVIDED"
+	ObserverStatusObserved      = "OBSERVED"
+	ObserverStatusIncomplete    = "INCOMPLETE"
+	ObserverStatusUnavailable   = "UNAVAILABLE"
+	ObserverStatusInvalid       = "INVALID"
+	ObserverStatusEvaluated     = "EVALUATED"
+	ObserverStatusInterfaceOnly = "INTERFACE_ONLY"
+)
+
+// ObserverReportEvidence is one independently signed observer report after the
+// Auditor has verified its structure, hash and signature under a caller-pinned
+// key. It is advisory evidence only: it is never compared to L1/interface-byte
+// totals, never used with min(), and never changes a settlement amount or the
+// PASS/FAIL linkmeter audit. Valid is false when verification failed; Status is
+// then INVALID and Reason explains why.
+type ObserverReportEvidence struct {
+	ReportHash       string `json:"report_hash,omitempty"`
+	ObserverID       string `json:"observer_id,omitempty"`
+	ObservationPoint string `json:"observation_point,omitempty"`
+	Direction        string `json:"direction,omitempty"`
+	EvidenceLevel    string `json:"evidence_level,omitempty"`
+	WindowStart      int64  `json:"window_start_unix_nano,omitempty"`
+	WindowEnd        int64  `json:"window_end_unix_nano,omitempty"`
+	Status           string `json:"status"`
+	Valid            bool   `json:"valid"`
+	Reason           string `json:"reason,omitempty"`
+}
+
 // ObserverEvaluation is the interface another workstream can implement. The
 // collector/auditor never captures observer data itself.
 type ObserverEvaluation struct {
@@ -69,11 +100,13 @@ type ObserverReportEvaluator interface {
 	EvaluateObserverReports(session string, epoch int64) (ObserverEvaluation, error)
 }
 
-// ObserverInput carries opaque observer report ids and optional evaluator
-// results. Evaluator is the reserved interface another workstream can plug in;
-// the collector never captures observer data itself.
+// ObserverInput carries verified observer evidence and optional evaluator
+// results. Evaluator is the legacy reserved interface; Reports is the concrete
+// auditor-side verification result. The collector never captures observer data
+// itself and the two sources are merely recorded.
 type ObserverInput struct {
 	ReportHashes []string
+	Reports      []ObserverReportEvidence
 	Evaluation   *ObserverEvaluation
 	Evaluator    ObserverReportEvaluator
 }
@@ -149,8 +182,11 @@ type AuditReport struct {
 	SessionEvents  int `json:"session_events"`
 	Manifests      int `json:"manifests"`
 
-	ObserverReportHashes []string `json:"observer_report_hashes,omitempty"`
-	ObserverStatus       string   `json:"observer_status,omitempty"`
+	ObserverReportHashes      []string                 `json:"observer_report_hashes,omitempty"`
+	ObserverReports           []ObserverReportEvidence `json:"observer_reports,omitempty"`
+	ObserverIDs               []string                 `json:"observer_ids,omitempty"`
+	ObserverObservationPoints []string                 `json:"observer_observation_points,omitempty"`
+	ObserverStatus            string                   `json:"observer_status,omitempty"`
 
 	Scope              string   `json:"scope"`
 	Limits             []string `json:"limits,omitempty"`
@@ -194,52 +230,12 @@ func RunAudit(in AuditInput) AuditReport {
 		AuditTimestamp:     FormatTime(at),
 		Scope:              ScopeText,
 		SettlementEligible: SettlementEligible,
-		ObserverStatus:     "INTERFACE_ONLY",
+		ObserverStatus:     ObserverStatusNotProvided,
 		Limits: []string{
 			"evidence is submitted by participants and can be withheld or fabricated by colluding parties",
-			"no independent observer data is evaluated by this report",
-			"missing evidence is not proof of fraud and does not change any settlement amount",
+			"independent observer reports are advisory only and never a settlement input",
+			"missing evidence or missing observer reports are not proof of fraud and do not change any settlement amount",
 		},
-	}
-	if in.Session == "" {
-		rep.Findings = append(rep.Findings, Finding{Code: "session_missing", Severity: "ERROR", Message: "audit has no session"})
-		rep.Status = StatusUnverified
-		rep.finishHashes()
-		return rep
-	}
-
-	if len(in.Observer.ReportHashes) > 0 {
-		rep.ObserverReportHashes = append([]string(nil), in.Observer.ReportHashes...)
-		sort.Strings(rep.ObserverReportHashes)
-		rep.Findings = append(rep.Findings, Finding{
-			Code: "observer_interface_only", Severity: "INFO",
-			Message: "observer report hashes recorded; observer-report verification and capture are out of scope for the collector",
-		})
-	}
-	if o := in.Observer.Evaluation; o != nil {
-		rep.ObserverReportHashes = append(rep.ObserverReportHashes, o.ReportHashes...)
-		sort.Strings(rep.ObserverReportHashes)
-		rep.Findings = append(rep.Findings, o.Findings...)
-		if o.Status != "" {
-			rep.ObserverStatus = o.Status
-		} else {
-			rep.ObserverStatus = "EVALUATED"
-		}
-	}
-	if ev := in.Observer.Evaluator; ev != nil {
-		eval, err := ev.EvaluateObserverReports(in.Session, in.Epoch)
-		if err != nil {
-			rep.Findings = append(rep.Findings, Finding{Code: "observer_evaluation_failed", Severity: "WARN", Message: err.Error()})
-		} else {
-			rep.ObserverReportHashes = append(rep.ObserverReportHashes, eval.ReportHashes...)
-			sort.Strings(rep.ObserverReportHashes)
-			rep.Findings = append(rep.Findings, eval.Findings...)
-			if eval.Status != "" {
-				rep.ObserverStatus = eval.Status
-			} else {
-				rep.ObserverStatus = "EVALUATED"
-			}
-		}
 	}
 
 	conflict := false
@@ -253,11 +249,69 @@ func RunAudit(in AuditInput) AuditReport {
 			LinkID: link, Direction: dir, EvidenceID: evID})
 	}
 
+	// Observer reports are advisory. A valid OBSERVED report is INFO, an
+	// INCOMPLETE/UNAVAILABLE report is WARN, and a report that does not verify
+	// under a pinned key is an ERROR finding (CONFLICT). None of these paths
+	// touches L1 totals, an amount, a price or settlement eligibility.
+	if len(in.Observer.ReportHashes) > 0 {
+		rep.ObserverReportHashes = append([]string(nil), in.Observer.ReportHashes...)
+		rep.ObserverStatus = ObserverStatusInterfaceOnly
+		rep.Findings = append(rep.Findings, Finding{
+			Code: "observer_interface_only", Severity: "INFO",
+			Message: "observer report hashes recorded without verification; this path is legacy",
+		})
+	}
+	if o := in.Observer.Evaluation; o != nil {
+		rep.ObserverReportHashes = append(rep.ObserverReportHashes, o.ReportHashes...)
+		rep.Findings = append(rep.Findings, o.Findings...)
+		if o.Status != "" {
+			rep.ObserverStatus = o.Status
+		} else {
+			rep.ObserverStatus = ObserverStatusEvaluated
+		}
+	}
+	if ev := in.Observer.Evaluator; ev != nil {
+		eval, err := ev.EvaluateObserverReports(in.Session, in.Epoch)
+		if err != nil {
+			rep.Findings = append(rep.Findings, Finding{Code: "observer_evaluation_failed", Severity: "WARN", Message: err.Error()})
+		} else {
+			rep.ObserverReportHashes = append(rep.ObserverReportHashes, eval.ReportHashes...)
+			rep.Findings = append(rep.Findings, eval.Findings...)
+			if eval.Status != "" {
+				rep.ObserverStatus = eval.Status
+			} else {
+				rep.ObserverStatus = ObserverStatusEvaluated
+			}
+		}
+	}
+	if len(in.Observer.Reports) > 0 {
+		if applyObserverReports(&rep, in.Observer.Reports) {
+			conflict = true
+		}
+	}
+
+	if in.Session == "" {
+		rep.Findings = append(rep.Findings, Finding{Code: "session_missing", Severity: "ERROR", Message: "audit has no session"})
+		rep.ConflictCount = countConflictFindings(rep.Findings)
+		if conflict || rep.ConflictCount > 0 {
+			rep.Status = StatusConflict
+		} else {
+			rep.Status = StatusUnverified
+		}
+		rep.finishHashes()
+		return rep
+	}
+
 	// ---- manifest ----
 	m, source, ok := selectInputManifest(in)
 	if !ok {
 		find("manifest_missing", "ERROR", "no signed session evidence manifest: expected links/directions cannot be verified")
-		rep.Status = StatusUnverified
+		rep.ConflictCount = countConflictFindings(rep.Findings)
+		if conflict || rep.ConflictCount > 0 {
+			rep.Status = StatusConflict
+		} else {
+			rep.Status = StatusUnverified
+		}
 		rep.finishHashes()
 		return rep
 	}
@@ -730,6 +784,121 @@ func RunAudit(in AuditInput) AuditReport {
 	return rep
 }
 
+// applyObserverReports records verified observer evidence and maps its status
+// to an audit finding. It returns true only for a report that failed
+// verification (tampered/malformed/wrong key), which is the only observer
+// condition that becomes a CONFLICT. INCOMPLETE/UNAVAILABLE are WARN and never
+// change the overall evidence status by themselves. The function never reads
+// or compares interface/L1 byte totals.
+func applyObserverReports(rep *AuditReport, reports []ObserverReportEvidence) (conflict bool) {
+	seenHash := map[string]bool{}
+	ids := map[string]bool{}
+	points := map[string]bool{}
+	anyInvalid, anyIncomplete, anyUnavailable := false, false, false
+
+	for _, o := range reports {
+		if o.ReportHash != "" {
+			if seenHash[o.ReportHash] {
+				continue
+			}
+			seenHash[o.ReportHash] = true
+			rep.ObserverReportHashes = append(rep.ObserverReportHashes, o.ReportHash)
+		}
+		rep.ObserverReports = append(rep.ObserverReports, o)
+		if o.ObserverID != "" {
+			ids[o.ObserverID] = true
+		}
+		if o.ObservationPoint != "" {
+			points[o.ObservationPoint] = true
+		}
+		label := o.ObserverID
+		if label == "" {
+			label = "unknown-observer"
+		}
+		where := o.ObservationPoint
+		if where == "" {
+			where = "unknown-point"
+		}
+		if o.Direction != "" {
+			where += "/" + o.Direction
+		}
+		switch {
+		case !o.Valid:
+			anyInvalid = true
+			conflict = true
+			rep.Findings = append(rep.Findings, Finding{
+				Code: "observer_report_invalid", Severity: "ERROR",
+				Message:   fmt.Sprintf("observer report %s at %s is not trusted: %s", label, where, o.Reason),
+				Direction: o.Direction, EvidenceID: o.ReportHash,
+			})
+		case o.Status == ObserverStatusObserved:
+			rep.Findings = append(rep.Findings, Finding{
+				Code: "observer_report_observed", Severity: "INFO",
+				Message:   fmt.Sprintf("observer %s reported OBSERVED at %s; advisory only, not a settlement input", label, where),
+				Direction: o.Direction, EvidenceID: o.ReportHash,
+			})
+		case o.Status == ObserverStatusIncomplete:
+			anyIncomplete = true
+			rep.Findings = append(rep.Findings, Finding{
+				Code: "observer_report_incomplete", Severity: "WARN",
+				Message: fmt.Sprintf("observer %s reported INCOMPLETE at %s: %s; advisory only, not a settlement input",
+					label, where, o.Reason),
+				Direction: o.Direction, EvidenceID: o.ReportHash,
+			})
+		case o.Status == ObserverStatusUnavailable:
+			anyUnavailable = true
+			rep.Findings = append(rep.Findings, Finding{
+				Code: "observer_report_unavailable", Severity: "WARN",
+				Message: fmt.Sprintf("observer %s reported UNAVAILABLE at %s: %s; advisory only, not a settlement input",
+					label, where, o.Reason),
+				Direction: o.Direction, EvidenceID: o.ReportHash,
+			})
+		default:
+			anyInvalid = true
+			conflict = true
+			rep.Findings = append(rep.Findings, Finding{
+				Code: "observer_report_invalid", Severity: "ERROR",
+				Message: fmt.Sprintf("observer report %s at %s has unknown status %q; advisory only, not a settlement input",
+					label, where, o.Status),
+				Direction: o.Direction, EvidenceID: o.ReportHash,
+			})
+		}
+	}
+
+	switch {
+	case anyInvalid:
+		rep.ObserverStatus = ObserverStatusInvalid
+	case anyIncomplete:
+		rep.ObserverStatus = ObserverStatusIncomplete
+	case anyUnavailable:
+		rep.ObserverStatus = ObserverStatusUnavailable
+	default:
+		rep.ObserverStatus = ObserverStatusObserved
+	}
+	for id := range ids {
+		rep.ObserverIDs = append(rep.ObserverIDs, id)
+	}
+	for p := range points {
+		rep.ObserverObservationPoints = append(rep.ObserverObservationPoints, p)
+	}
+	sort.Strings(rep.ObserverIDs)
+	sort.Strings(rep.ObserverObservationPoints)
+	sort.SliceStable(rep.ObserverReports, func(i, j int) bool {
+		a, b := rep.ObserverReports[i], rep.ObserverReports[j]
+		if a.ObserverID != b.ObserverID {
+			return a.ObserverID < b.ObserverID
+		}
+		if a.ObservationPoint != b.ObservationPoint {
+			return a.ObservationPoint < b.ObservationPoint
+		}
+		if a.Direction != b.Direction {
+			return a.Direction < b.Direction
+		}
+		return a.ReportHash < b.ReportHash
+	})
+	return conflict
+}
+
 // maxCoverageScan bounds the sequence-by-sequence coverage loop so a hostile
 // manifest range cannot make the auditor allocate/iterate unboundedly. It is
 // far above the MVP batch window (256 frames) but still a hard ceiling.
@@ -838,6 +1007,24 @@ func (r *AuditReport) finishHashes() {
 	sort.Strings(r.ExitMeterHashes)
 	sort.Strings(r.SessionEventHashes)
 	sort.Strings(r.ManifestHashes)
+	r.ObserverReportHashes = dedupeSorted(r.ObserverReportHashes)
+	r.ObserverIDs = dedupeSorted(r.ObserverIDs)
+	r.ObserverObservationPoints = dedupeSorted(r.ObserverObservationPoints)
+}
+
+// dedupeSorted sorts and removes duplicate strings in place.
+func dedupeSorted(in []string) []string {
+	if len(in) == 0 {
+		return in
+	}
+	sort.Strings(in)
+	out := in[:1]
+	for _, s := range in[1:] {
+		if s != out[len(out)-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (r AuditReport) message() []byte {
@@ -891,11 +1078,12 @@ func (r AuditReport) Hash() (string, error) { return HashBytes(r.message()), nil
 // StatusLine is a compact one-line summary for CLI output.
 func (r AuditReport) StatusLine() string {
 	h, _ := r.Hash()
-	return fmt.Sprintf("status=%s session=%s flow=%s epoch=%d manifest=%s source=%s expected=%d received=%d missing=%d late=%d duplicates=%d conflicts=%d batches=%d exit_meters=%d events=%d hash=%s",
+	return fmt.Sprintf("status=%s session=%s flow=%s epoch=%d manifest=%s source=%s expected=%d received=%d missing=%d late=%d duplicates=%d conflicts=%d batches=%d exit_meters=%d events=%d observer=%s observer_reports=%d hash=%s",
 		r.Status, r.Session, r.FlowID, r.Epoch, r.ManifestID, r.ManifestSource,
 		r.ExpectedEvidenceCount, r.ReceivedEvidenceCount, r.MissingEvidenceCount,
 		r.LateEvidenceCount, r.DuplicateEvidenceCount, r.ConflictCount,
-		r.ReceiptBatches, r.ExitMeters, r.SessionEvents, h)
+		r.ReceiptBatches, r.ExitMeters, r.SessionEvents,
+		r.ObserverStatus, len(r.ObserverReports), h)
 }
 
 // FindingLines returns printable finding lines, most severe first.

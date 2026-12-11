@@ -84,7 +84,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	evidenceOut := fs.String("evidence-out", "", "signed evidence-audit report output (required with evidence flags)")
 	evidenceRequireFinal := fs.Bool("evidence-require-final", false, "require a final session evidence manifest")
 	var observerPaths stringList
-	fs.Var(&observerPaths, "observer-report", "observer report file; hashed only (observer evaluation is out of scope)")
+	fs.Var(&observerPaths, "observer-report", "signed observer report file (repeatable; requires -observer-pub)")
+	var observerPubs stringList
+	fs.Var(&observerPubs, "observer-pub", "pinned observer Ed25519 public key, 64 hex or a key file (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -119,6 +121,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *out == "" {
 		return usageErr("-out is required")
+	}
+	if len(observerPaths) > 0 && len(observerPubs) == 0 {
+		return usageErr("-observer-report requires at least one -observer-pub trust anchor (no trust-on-first-use)")
+	}
+	if len(observerPaths) > 0 && *evidenceDir == "" && *evidenceManifest == "" {
+		return usageErr("-observer-report requires the evidence audit (-evidence-dir or -manifest and -evidence-out)")
+	}
+	observerPins, err := parseObserverPins(observerPubs)
+	if err != nil {
+		return usageErr("%v", err)
 	}
 
 	grant, claim, err := loadGrantClaim(*grantPath, *claimPath)
@@ -199,7 +211,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "auditor: -evidence-out is required when evidence flags are set")
 			return 2
 		}
-		observerHashes, err := hashObserverReports(observerPaths)
+		observerEvidence, err := loadObserverEvidence(observerPaths, observerPins)
 		if err != nil {
 			fmt.Fprintf(stderr, "auditor: %v\n", err)
 			return 1
@@ -209,10 +221,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			DataDir: *evidenceDir, ManifestPath: *evidenceManifest, OutPath: *evidenceOut,
 			GrantHash: grantHash, ClaimHash: claimHash,
 			ClientKey: grant.ReceiptPub, ExitKey: claim.ReceiptPub,
-			ForwardL1Bytes: report.Totals.Bytes,
-			RequireFinal:   *evidenceRequireFinal,
-			ObserverHashes: observerHashes,
-			Key:            key,
+			ForwardL1Bytes:  report.Totals.Bytes,
+			RequireFinal:    *evidenceRequireFinal,
+			ObserverReports: observerEvidence,
+			Key:             key,
 		}
 		if report.ReverseTotals != nil {
 			cfg.ReverseL1Bytes = report.ReverseTotals.Bytes
