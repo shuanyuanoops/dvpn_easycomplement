@@ -168,3 +168,24 @@ L1 inner bytes、receipt、auditor、settlement 不变；padding 只影响外层
 - 下一步才考虑 Data Batch；
 - 不能把 L1 WireBytes、frame bytes、TLS record bytes 混在一起；
 - 物理交付仍不证明。
+
+## 12. Session init/ack 的 2400 B 组成
+
+2400 B 不是 X25519 本身，而是两个固定 1200 B 控制帧：
+
+```text
+session-init 1200
+session-ack  1200
+```
+
+每个 1200 B：
+
+```text
+51 B   认证头/帧头/MAC
+97 B   inner（init/ack）
+1052 B padding
+```
+
+其中 X25519 只贡献计算和 32 B 公钥/32 B nonce/32 B proof 等字段；2400 B 主要是
+控制帧固定长度 + padding。后续可把 init/ack 改为短控制帧/变长，能把 2400 B 降到
+几百 B。
