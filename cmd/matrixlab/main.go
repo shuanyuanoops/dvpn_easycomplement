@@ -27,6 +27,7 @@ import (
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
+	"dvpn-sim/internal/padding"
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
 	"dvpn-sim/internal/torpath"
@@ -142,7 +143,12 @@ func relay(args []string) {
 	receiptOutRev := fs.String("receipt-out-rev", "", "verified reverse batch ledger for the in link (JSONL)")
 	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
 	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
+	padFlags := addPaddingFlags(fs)
 	fs.Parse(args)
+	padPolicy, err := padFlags.buildPolicy()
+	if err != nil {
+		log.Fatalf("relay padding: %v", err)
+	}
 	r, err := matrix.ReadRelay(*file)
 	if err != nil {
 		log.Fatal(err)
@@ -207,6 +213,7 @@ func relay(args []string) {
 	}
 	rs := newRelaySession()
 	rs.position = r.Position
+	rs.pad = padPolicy
 	rs.keys = keys
 	rs.exitPriv = append([]byte(nil), r.ExitPriv...)
 	rs.prev = r.Prev
@@ -243,13 +250,15 @@ func relay(args []string) {
 			return
 		}
 		for _, b := range batches {
-			out, err := marshalBatchReceiptFrame(b, 1200, key, ctx)
+			out, err := marshalBatchReceiptFrame(b, sessionControlFrameSize, key, ctx)
 			if err != nil {
 				log.Printf("relay pos=%d batch receipt encode: %v", r.Position, err)
 				continue
 			}
 			if _, err := conn.WriteToUDP(out, remote); err != nil {
 				log.Printf("relay pos=%d batch receipt send: %v", r.Position, err)
+			} else {
+				rs.stats.recordControl(true, len(out))
 			}
 		}
 	}
@@ -276,11 +285,12 @@ func relay(args []string) {
 				LinkID: outFwdSend.LinkID(), Direction: linkmeter.Forward,
 				AfterBatchID: outFwdSend.QueryAfter(),
 			}
-			out, err := marshalBatchQueryFrame(q, 1200, keys.fwdOut, keys.outFwd)
+			out, err := marshalBatchQueryFrame(q, sessionControlFrameSize, keys.fwdOut, keys.outFwd)
 			if err != nil {
 				log.Printf("relay pos=%d forward query encode: %v", r.Position, err)
 			} else {
 				send(conn, out, r.Next)
+				rs.stats.recordControl(true, len(out))
 			}
 		}
 		if inRevSend != nil && !inRevSend.Complete() {
@@ -289,17 +299,20 @@ func relay(args []string) {
 				LinkID: inRevSend.LinkID(), Direction: linkmeter.Reverse,
 				AfterBatchID: inRevSend.QueryAfter(),
 			}
-			out, err := marshalBatchQueryFrame(q, 1200, keys.revOut, keys.outRev)
+			out, err := marshalBatchQueryFrame(q, sessionControlFrameSize, keys.revOut, keys.outRev)
 			if err != nil {
 				log.Printf("relay pos=%d reverse query encode: %v", r.Position, err)
 			} else if r.Position == 0 {
 				if a := rs.ClientAddr(); a != nil {
 					if _, err := conn.WriteToUDP(out, a); err != nil {
 						log.Printf("relay pos=%d reverse query send: %v", r.Position, err)
+					} else {
+						rs.stats.recordControl(true, len(out))
 					}
 				}
 			} else {
 				send(conn, out, r.Prev)
+				rs.stats.recordControl(true, len(out))
 			}
 		}
 	}
@@ -437,6 +450,13 @@ func relay(args []string) {
 				exitmeter.UnitIPBytes+"/"+exitmeter.UnitEgress+"/"+exitmeter.UnitIngress)
 		}
 		logSenders()
+		for _, line := range rs.stats.lines(fmt.Sprintf("relay pos=%d", r.Position)) {
+			fmt.Println(line)
+		}
+		fmt.Println(paddingPolicyLine(fmt.Sprintf("relay pos=%d", r.Position), rs.pad))
+		if r.IsExit() {
+			fmt.Printf("relay pos=%d session stats: %s\n", r.Position, rs.sessionStatsLine())
+		}
 		if outFwdSend != nil {
 			if err := outFwdSend.Close(); err != nil {
 				log.Printf("relay pos=%d forward receipt close: %v", r.Position, err)
@@ -486,34 +506,31 @@ func relay(args []string) {
 						log.Printf("relay pos=%d exit meter accepted reverse: %v", r.Position, err)
 					}
 				}
-				// Only an authenticated, decrypted exit frame can set this.
-				cp := rs.LastClientPub()
-				if cp == nil {
-					continue
-				}
-				enc, err := handshake.Seal(cp, buf[:n])
+				// The session reverse key is established by session-init/ack
+				// before any forward data can arrive. Without a session there is
+				// no reverse key and the packet is dropped, never sealed with an
+				// unauthenticated fallback.
+				enc, seq, err := rs.sealReverse(buf[:n], frame.TypeReply, revTag)
 				if err != nil {
 					continue
 				}
-				seq, err := rs.inRevSend.NextSeq(revTag, int64(len(enc)), enc)
+				out, err := encodePaddedFrame(rs.pad, enc, frame.TypeReply, revTag, seq, keys.revOut, keys.outRev)
 				if err != nil {
 					continue
 				}
-				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, revTag, seq, keys.revOut, keys.outRev)
-				if err != nil {
-					continue
-				}
+				rs.stats.recordData(false, true, n, len(enc), len(out))
 				send(conn, out, r.Prev)
 			}
 		}()
 	}
 
-	buf := make([]byte, 4096)
+	buf := make([]byte, 65535)
 	for {
 		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
+		frameLen := n
 		af, err := frame.DecodeAuth(buf[:n])
 		if err != nil {
 			continue
@@ -521,10 +538,10 @@ func relay(args []string) {
 		switch af.Type {
 		case frame.TypeSingle, frame.TypeForward:
 			// The MAC is verified before any relay state changes: clientAddr at
-			// position 0, the batch cache, lastClientPub and the exit usage
-			// counters all move only after af.Verify succeeds.
+			// position 0, the batch cache, the session replay window and the
+			// exit usage counters all move only after the frame authenticates.
 			if r.IsExit() {
-				batches, payload, cp, fresh, err := rs.acceptExitData(af)
+				batches, payload, fresh, err := rs.acceptExitData(af)
 				if err != nil {
 					log.Printf("relay pos=%d drop exit data seq=%d: %v", r.Position, af.Seq, err)
 					continue
@@ -548,6 +565,10 @@ func relay(args []string) {
 						pkt = pkt[:n]
 					}
 				}
+				// Record the plaintext IP bytes and the exact AEAD expansion
+				// before any TUN write. len(af.Inner)-len(payload) is the real
+				// per-frame session overhead, not a formula.
+				rs.stats.recordData(true, false, len(pkt), len(af.Inner), frameLen)
 				if exitMeter != nil {
 					if err := exitMeter.AddAcceptedIPForward(len(pkt)); err != nil {
 						log.Printf("relay pos=%d exit meter accepted forward: %v", r.Position, err)
@@ -564,19 +585,16 @@ func relay(args []string) {
 				}
 				// No exit TUN: echo the plaintext so the non-TUN client mode
 				// can still exercise the same single-layer path. The echo is
-				// reverse data and gets its own reverse sequence and batches.
-				enc, err := handshake.Seal(cp, payload)
+				// reverse session data and gets its own reverse sequence.
+				enc, seq, err := rs.sealReverse(payload, frame.TypeReply, af.Tag)
 				if err != nil {
 					continue
 				}
-				seq, err := rs.inRevSend.NextSeq(af.Tag, int64(len(enc)), enc)
+				out, err := encodePaddedFrame(rs.pad, enc, frame.TypeReply, af.Tag, seq, keys.revOut, keys.outRev)
 				if err != nil {
 					continue
 				}
-				out, err := frame.EncodeAuth(enc, 1200, frame.TypeReply, af.Tag, seq, keys.revOut, keys.outRev)
-				if err != nil {
-					continue
-				}
+				rs.stats.recordData(false, true, len(payload), len(enc), len(out))
 				send(conn, out, r.Prev)
 				continue
 			}
@@ -594,6 +612,7 @@ func relay(args []string) {
 				// and is never counted, re-signed or forwarded twice.
 				continue
 			}
+			rs.stats.recordData(true, false, -1, len(af.Inner), frameLen)
 			if outFwdSend == nil || r.Next == "" {
 				continue
 			}
@@ -604,11 +623,12 @@ func relay(args []string) {
 				continue
 			}
 			// Re-MAC the opaque inner cell with the *next* link's forward key.
-			out, err := frame.EncodeAuth(af.Inner, 1200, frame.TypeForward, af.Tag, lseq, keys.fwdOut, keys.outFwd)
+			out, err := encodePaddedFrame(rs.pad, af.Inner, frame.TypeForward, af.Tag, lseq, keys.fwdOut, keys.outFwd)
 			if err != nil {
 				log.Printf("relay pos=%d forward encode: %v", r.Position, err)
 				continue
 			}
+			rs.stats.recordData(true, true, -1, len(af.Inner), len(out))
 			send(conn, out, r.Next)
 		case frame.TypeReply:
 			if r.IsExit() {
@@ -626,13 +646,59 @@ func relay(args []string) {
 			if !fresh {
 				continue
 			}
+			rs.stats.recordData(false, false, -1, len(af.Inner), frameLen)
 			lseq, err := rs.inRevSend.NextSeq(af.Tag, int64(len(af.Inner)), af.Inner)
 			if err != nil {
 				log.Printf("relay pos=%d reverse seq: %v", r.Position, err)
 				continue
 			}
-			out, err := frame.EncodeAuth(af.Inner, 1200, af.Type, af.Tag, lseq, keys.revOut, keys.outRev)
+			out, err := encodePaddedFrame(rs.pad, af.Inner, af.Type, af.Tag, lseq, keys.revOut, keys.outRev)
 			if err != nil {
+				continue
+			}
+			rs.stats.recordData(false, true, -1, len(af.Inner), len(out))
+			if r.Position == 0 {
+				if addr := rs.ClientAddr(); addr != nil {
+					conn.WriteToUDP(out, addr)
+				}
+			} else if r.Prev != "" {
+				send(conn, out, r.Prev)
+			}
+		case frame.TypeSessionInit:
+			// Session-init is control plane, not metered data. The exit derives
+			// the session keys and answers with a session-ack; entry/middle
+			// relays only authenticate and re-MAC the opaque payload.
+			if r.IsExit() {
+				ack, err := rs.acceptSessionInit(af)
+				if err != nil {
+					log.Printf("relay pos=%d session init rejected: %v", r.Position, err)
+					continue
+				}
+				if sess := rs.sessionNow(); sess != nil {
+					sess.recordInit(len(af.Inner), n)
+					sess.recordAck(len(ack), sessionControlFrameSize)
+				}
+				out, err := frame.EncodeAuth(ack, sessionControlFrameSize, frame.TypeSessionAck, af.Tag, af.Seq, keys.revOut, keys.outRev)
+				if err != nil {
+					log.Printf("relay pos=%d session ack encode: %v", r.Position, err)
+					continue
+				}
+				send(conn, out, r.Prev)
+				continue
+			}
+			out, err := rs.forwardSessionInit(af, remote)
+			if err != nil {
+				log.Printf("relay pos=%d session init forward rejected: %v", r.Position, err)
+				continue
+			}
+			send(conn, out, r.Next)
+		case frame.TypeSessionAck:
+			if r.IsExit() {
+				continue
+			}
+			out, err := rs.forwardSessionAck(af)
+			if err != nil {
+				log.Printf("relay pos=%d session ack forward rejected: %v", r.Position, err)
 				continue
 			}
 			if r.Position == 0 {
@@ -646,6 +712,7 @@ func relay(args []string) {
 			// Forward batch receipts arrive from downstream on the reverse key;
 			// reverse batch receipts arrive from upstream on the forward key.
 			if rs.outFwdSend != nil && keys.revIn != nil && af.Verify(keys.revIn, keys.inRev) == nil {
+				rs.stats.recordControl(false, frameLen)
 				if err := rs.acceptForwardBatch(af); err != nil {
 					log.Printf("relay pos=%d forward batch rejected: %v", r.Position, err)
 				}
@@ -653,12 +720,15 @@ func relay(args []string) {
 			}
 			if err := rs.acceptReverseBatch(af); err != nil {
 				log.Printf("relay pos=%d reverse batch rejected: %v", r.Position, err)
+			} else {
+				rs.stats.recordControl(false, frameLen)
 			}
 		case frame.TypeReceiptQuery:
 			// Forward query from upstream asks this node for its forward
 			// receive batches. Reverse query from downstream asks for the
 			// reverse receive batches. Directions are never mixed.
 			if af.Verify(keys.fwdIn, keys.inFwd) == nil {
+				rs.stats.recordControl(false, frameLen)
 				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
 				if err != nil {
 					log.Printf("relay pos=%d bad forward query: %v", r.Position, err)
@@ -672,6 +742,7 @@ func relay(args []string) {
 				continue
 			}
 			if outRevRecv != nil && keys.revIn != nil && af.Verify(keys.revIn, keys.inRev) == nil {
+				rs.stats.recordControl(false, frameLen)
 				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
 				if err != nil {
 					log.Printf("relay pos=%d bad reverse query: %v", r.Position, err)
@@ -819,7 +890,22 @@ func client(args []string) {
 	receiptOut := fs.String("receipt-out", "", "verified L0 forward batch ledger (JSONL)")
 	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
 	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
+	sessionWait := fs.Duration("session-wait", 750*time.Millisecond, "wait for one session-ack before retrying session-init")
+	sessionAttempts := fs.Int("session-attempts", 8, "session-init attempts before failing (no unauthenticated fallback)")
+	tlsFramingFlag := fs.String("tls-framing", "auto", "TLS stream framing: auto|fixed|length (auto = length for probabilistic padding)")
+	padFlags := addPaddingFlags(fs)
 	fs.Parse(args)
+	padPolicy, err := padFlags.buildPolicy()
+	if err != nil {
+		log.Fatalf("client padding: %v", err)
+	}
+	tlsFraming, err := parseFraming(*tlsFramingFlag, padPolicy.Mode())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *tlsMode && tlsFraming == framingFixed && padPolicy.Mode() == padding.Probabilistic {
+		log.Fatal("client: -tls-framing fixed requires -padding-mode fixed; use length framing for variable frames")
+	}
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
 		log.Fatal(err)
@@ -840,9 +926,11 @@ func client(args []string) {
 		log.Fatal(err)
 	}
 
-	// One fixed frame size on both transports. UDP keeps datagram
-	// boundaries; TLS uses io.ReadFull over the stream.
-	const frameSize = 1200
+	// UDP keeps datagram boundaries naturally, so a variable datagram length
+	// is the frame length. TLS is a stream and therefore uses either the legacy
+	// fixed 1200-byte reads or the explicit 2-byte length framing, selected by
+	// -tls-framing (auto follows the padding mode).
+	maxFrame := maxEncodedFrame(padPolicy)
 	var conn transport.FrameConn
 	if *tlsMode {
 		var echConfig []byte
@@ -852,17 +940,23 @@ func client(args []string) {
 				log.Fatalf("ech config: %v", err)
 			}
 		}
-		conn, err = dialGateway(*tlsGate, *tlsName, *tlsInsecure, *tlsPin, frameSize, echConfig)
+		if tlsFraming == framingLength {
+			conn, err = dialTLSLengthFramed(*tlsGate, *tlsName, *tlsInsecure, *tlsPin, maxFrame, echConfig)
+		} else {
+			conn, err = dialGateway(*tlsGate, *tlsName, *tlsInsecure, *tlsPin, maxFrame, echConfig)
+		}
 	} else {
 		if *tlsPin != "" {
 			log.Printf("matrixlab: -tls-pin ignored without -tls")
 		}
-		conn, err = transport.DialUDP(c.Entry, frameSize)
+		conn, err = transport.DialUDP(c.Entry, 65535)
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer conn.Close()
+	fmt.Printf("matrix client padding: mode=%s sizes=%v fixed=%d tls_framing=%s max_frame=%d\n",
+		padPolicy.Mode(), padPolicy.Candidates(), padPolicy.FixedSize(), tlsFraming, maxFrame)
 
 	// The client is the sender of L0 forward (session/0) and the receiver of
 	// L0 reverse (session/0/reverse). It pins position 0's Ed25519 receipt key
@@ -892,6 +986,7 @@ func client(args []string) {
 	fmt.Printf("matrix client batch config: max_frames=%d max_interval=%s flow=%s\n",
 		cfg.Normalized().MaxBatchFrames, cfg.Normalized().MaxBatchInterval, flowID)
 
+	clientStats := newNodeStats()
 	// TLS allows one reader and one writer at a time. Queries, batch receipts
 	// and data frames are all writes, so serialize them here.
 	var writeMu sync.Mutex
@@ -902,13 +997,15 @@ func client(args []string) {
 	}
 	sendBatchReceipts := func(batches []linkmeter.BatchReceipt) {
 		for _, b := range batches {
-			out, err := marshalBatchReceiptFrame(b, frameSize, ck.fwd, ck.fwdCtx)
+			out, err := marshalBatchReceiptFrame(b, sessionControlFrameSize, ck.fwd, ck.fwdCtx)
 			if err != nil {
 				log.Printf("matrix client batch receipt encode: %v", err)
 				continue
 			}
 			if err := writeFrame(out); err != nil {
 				log.Printf("matrix client batch receipt send: %v", err)
+			} else {
+				clientStats.recordControl(true, len(out))
 			}
 		}
 	}
@@ -918,19 +1015,40 @@ func client(args []string) {
 		log.Fatal(err)
 	}
 	clientPub := clientECDH.PublicKey().Bytes()
-	// One sealing layer to the exit temporary public key. The client's
-	// temporary public key travels with it so the exit can seal replies.
-	seal := func(payload []byte) ([]byte, error) {
-		sealed, err := handshake.Seal(c.ExitPub, payload)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]byte, 0, len(clientPub)+len(sealed))
-		out = append(out, clientPub...)
-		out = append(out, sealed...)
-		return out, nil
-	}
 
+	// One session context for this process. The X25519 agreement is performed
+	// exactly once, after the client nonce and the exit nonce have been
+	// exchanged by session-init/session-ack. Data is never sent before the
+	// context is established and there is no unauthenticated fallback.
+	clientSess, err := newSessionState(*session, *usageEpoch)
+	if err != nil {
+		log.Fatal(err)
+	}
+	clientNonce := make([]byte, handshake.SessionNonceSize)
+	if _, err := rand.Read(clientNonce); err != nil {
+		log.Fatal(err)
+	}
+	clientShared, err := handshake.SessionSecret(c.ClientPriv, c.ExitPub)
+	if err != nil {
+		log.Fatal(err)
+	}
+	initProof, err := handshake.SessionInitProof(clientShared, *session, *usageEpoch, clientPub, clientNonce)
+	if err != nil {
+		log.Fatal(err)
+	}
+	initInner, err := handshake.MarshalSessionInit(clientPub, clientNonce, initProof)
+	if err != nil {
+		log.Fatal(err)
+	}
+	initFrame, err := frame.EncodeAuth(initInner, sessionControlFrameSize, frame.TypeSessionInit, 0, 0, ck.fwd, ck.fwdCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	type sessionAckMsg struct {
+		exitNonce []byte
+		proof     []byte
+	}
+	sessionAckCh := make(chan sessionAckMsg, 4)
 	var replies atomic.Int64
 	var tunDev *tun.Native
 	var usageBytes, usagePackets atomic.Int64
@@ -998,12 +1116,38 @@ func client(args []string) {
 				continue
 			}
 			switch af.Type {
+			case frame.TypeSessionAck:
+				// The ack must authenticate on L0 reverse and echo exactly the
+				// client nonce generated for this one handshake. Anything else
+				// is ignored; the client retries, it never installs a session
+				// from an unauthenticated reply.
+				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
+					continue
+				}
+				cn, exitNonce, ackProof, err := handshake.ParseSessionAck(af.Inner)
+				if err != nil {
+					log.Printf("matrix client bad session ack: %v", err)
+					continue
+				}
+				if !bytes.Equal(cn, clientNonce) {
+					log.Printf("matrix client session ack did not echo the client nonce")
+					continue
+				}
+				clientSess.recordAck(len(af.Inner), len(frameBytes))
+				if clientSess.establishedNow() {
+					continue
+				}
+				select {
+				case sessionAckCh <- sessionAckMsg{exitNonce: exitNonce, proof: ackProof}:
+				default:
+				}
 			case frame.TypeReceipt:
 				// A forward batch receipt is authenticated on L0 reverse
 				// before it is parsed or allowed near the sender's ledger.
 				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
 					continue
 				}
+				clientStats.recordControl(false, len(frameBytes))
 				b, err := linkmeter.UnmarshalBatchReceipt(af.Inner)
 				if err != nil {
 					log.Printf("matrix client bad batch receipt: %v", err)
@@ -1018,6 +1162,7 @@ func client(args []string) {
 				if err := af.Verify(ck.rev, ck.revCtx); err != nil {
 					continue
 				}
+				clientStats.recordControl(false, len(frameBytes))
 				q, err := linkmeter.UnmarshalBatchQuery(af.Inner)
 				if err != nil {
 					log.Printf("matrix client bad reverse batch query: %v", err)
@@ -1038,8 +1183,9 @@ func client(args []string) {
 				already := revRecv.Has(af.Seq)
 				var plain []byte
 				if !already {
-					plain, err = handshake.Open(c.ClientPriv, af.Inner)
+					plain, err = clientSess.openReverse(af.Inner, frame.TypeReply)
 					if err != nil {
+						log.Printf("matrix client session reply rejected: %v", err)
 						continue
 					}
 				}
@@ -1052,6 +1198,7 @@ func client(args []string) {
 				if already || !fresh {
 					continue
 				}
+				clientStats.recordData(false, false, len(plain), len(af.Inner), len(frameBytes))
 				if tunDev != nil {
 					tunDev.Write(plain)
 				} else {
@@ -1060,6 +1207,36 @@ func client(args []string) {
 			}
 		}
 	}()
+
+	// Establish the session before any data frame or TUN packet is sent. A
+	// retry retransmits the same init (same client nonce), so the exit can
+	// answer a lost ack idempotently instead of rebuilding the session.
+	fmt.Printf("matrix client session handshake: session=%s epoch=%d client_pub=%x\n",
+		*session, *usageEpoch, clientPub)
+	var ackMsg sessionAckMsg
+	var haveAck bool
+	for attempt := 1; attempt <= *sessionAttempts; attempt++ {
+		if err := writeFrame(initFrame); err != nil {
+			log.Fatalf("matrix client session init send: %v", err)
+		}
+		clientSess.recordInit(len(initInner), len(initFrame))
+		select {
+		case ackMsg = <-sessionAckCh:
+			haveAck = true
+		case <-time.After(*sessionWait):
+		}
+		if haveAck {
+			break
+		}
+		log.Printf("matrix client session init attempt %d/%d got no authenticated ack", attempt, *sessionAttempts)
+	}
+	if !haveAck {
+		log.Fatalf("matrix client session establishment failed after %d attempts: no authenticated session-ack (refusing unauthenticated fallback)", *sessionAttempts)
+	}
+	if err := clientSess.installAsClient(c.ClientPriv, clientPub, c.ExitPub, clientNonce, ackMsg.exitNonce, ackMsg.proof); err != nil {
+		log.Fatalf("matrix client session key agreement: %v", err)
+	}
+	fmt.Printf("matrix client session established: client_pub=%x exit_nonce=%x\n", clientPub, ackMsg.exitNonce)
 
 	// Two independent timers: close low-traffic reverse batches, and ask
 	// position 0 to retransmit any forward batch still missing. Both directions
@@ -1076,13 +1253,15 @@ func client(args []string) {
 			LinkID: sender.LinkID(), Direction: linkmeter.Forward,
 			AfterBatchID: sender.QueryAfter(),
 		}
-		out, err := marshalBatchQueryFrame(q, frameSize, ck.fwd, ck.fwdCtx)
+		out, err := marshalBatchQueryFrame(q, sessionControlFrameSize, ck.fwd, ck.fwdCtx)
 		if err != nil {
 			log.Printf("matrix client query encode: %v", err)
 			return
 		}
 		if err := writeFrame(out); err != nil {
 			log.Printf("matrix client query send: %v", err)
+		} else {
+			clientStats.recordControl(true, len(out))
 		}
 	}
 	go func() {
@@ -1127,6 +1306,16 @@ func client(args []string) {
 		rc := revRecv.Counters()
 		fmt.Printf("matrix client reverse meter link=%s frames=%d bytes=%d batches=%d\n",
 			revRecv.LinkID(), rc.Reverse.Frames, rc.Reverse.WireBytes, rc.Reverse.Batches)
+		initFrames, ackFrames, initInner, ackInner, initWire, ackWire := clientSess.handshakeSnapshot()
+		fwd := clientStats.direction(true, true)
+		fmt.Printf("matrix client stats: ip_bytes=%d data_frames=%d crypto_overhead=%d per_frame_overhead=%d session_handshake_frames=%d session_handshake_inner_bytes=%d session_handshake_wire_bytes=%d session_init_frames=%d session_ack_frames=%d\n",
+			fwd.plainBytes, fwd.frames, fwd.cryptoOverhead, fwd.perFrameOverhead(),
+			initFrames+ackFrames, initInner+ackInner, initWire+ackWire,
+			initFrames, ackFrames)
+		for _, line := range clientStats.lines("matrix client") {
+			fmt.Println(line)
+		}
+		fmt.Println(paddingPolicyLine("matrix client", padPolicy))
 		if err := sender.Close(); err != nil {
 			log.Printf("matrix client receipt close: %v", err)
 		}
@@ -1163,28 +1352,38 @@ func client(args []string) {
 			if nn == 0 {
 				continue
 			}
-			inner, err := seal(buf[:nn])
+			// The session nonce is the same L0 sequence number the linkmeter
+			// sender allocates, so one key never sees a reused nonce. No
+			// per-packet X25519 and no client public key prefix are added.
+			seq := sender.Sent() + 1
+			inner, err := clientSess.sealForward(buf[:nn], frame.TypeForward, seq)
 			if err != nil {
+				log.Printf("matrix client session seal: %v", err)
 				continue
 			}
 			// All three forward links meter the same wire ciphertext length.
 			// The client allocates that exact value on L0 and counts the same
 			// value in its grant; it never declares a separate metered field.
 			wireBytes := int64(len(inner))
-			seq, err := sender.NextSeq(tag, wireBytes, inner)
+			got, err := sender.NextSeq(tag, wireBytes, inner)
 			if err != nil {
 				log.Printf("matrix client next seq: %v", err)
 				continue
 			}
-			out, err := frame.EncodeAuth(inner, frameSize, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
+			if got != seq {
+				log.Fatalf("matrix client session nonce/seq diverged: nonce=%d linkmeter=%d", seq, got)
+			}
+			out, err := encodePaddedFrame(padPolicy, inner, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
 			if err != nil {
+				log.Printf("matrix client frame encode: %v", err)
 				continue
 			}
 			if err := writeFrame(out); err != nil {
 				break
 			}
-			// Count the wire ciphertext only after the frame carrying it was
-			// fully handed to the transport.
+			// Record exact bytes only after the frame carrying them was fully
+			// handed to the transport.
+			clientStats.recordData(true, true, nn, len(inner), len(out))
 			usageBytes.Add(wireBytes)
 			usagePackets.Add(1)
 		}
@@ -1199,19 +1398,27 @@ func client(args []string) {
 	for i := 0; i < *n; i++ {
 		payload := make([]byte, 64)
 		binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
-		inner, err := seal(payload)
+		seq := sender.Sent() + 1
+		inner, err := clientSess.sealForward(payload, frame.TypeForward, seq)
 		if err != nil {
 			log.Fatal(err)
 		}
-		seq, err := sender.NextSeq(tag, int64(len(inner)), inner)
+		got, err := sender.NextSeq(tag, int64(len(inner)), inner)
 		if err != nil {
 			log.Fatal(err)
 		}
-		out, err := frame.EncodeAuth(inner, frameSize, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
+		if got != seq {
+			log.Fatalf("matrix client session nonce/seq diverged: nonce=%d linkmeter=%d", seq, got)
+		}
+		out, err := encodePaddedFrame(padPolicy, inner, frame.TypeSingle, tag, seq, ck.fwd, ck.fwdCtx)
 		if err != nil {
 			log.Fatal(err)
 		}
-		writeFrame(out)
+		if err := writeFrame(out); err != nil {
+			log.Printf("matrix client data send: %v", err)
+			break
+		}
+		clientStats.recordData(true, true, len(payload), len(inner), len(out))
 	}
 	runShutdown()
 	transportName := "udp"

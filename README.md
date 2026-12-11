@@ -38,8 +38,8 @@ go test ./...
 - **门限解密**：任意 2 个 AS share 恢复共享点，还原 32 B pub；1 份不能。
 - **矩阵**：只有 client/relay 临时公钥；没有 id/地址/固定职责。
 - **DHT**：`subc:<token>`/`subr:<token>` 存密文，`matrix` 存矩阵。
-- **数据面**：client 用 exit 临时公钥加密一次；第一/第二跳转发 opaque 密文；
-  exit 解密并写 exit TUN；回复用 client 临时公钥加密。
+- **数据面**：首包 session init/ack，之后 session AEAD；不再每包 X25519；
+  概率 Padding + 可变帧（TLS 2 B 长度前缀）；第一/第二跳只转发。
 - **TLS/ECH + pin**：client 到 `cmd/matrixgate` 是 TLS 1.3 + ECH；VCA 签发
   leaf，client 用 `-tls-pin` 固定 leaf SHA-256；网关把固定 1200 B 帧转 UDP。
 - **L1 计量**：forward/reverse 独立 batch receipt、bitmap、双签、Flow/Session；
@@ -73,7 +73,8 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 - L1 是 batch receipt（256 帧/100ms），不是 per-frame；ExitMeter 是 exit 自报。
 - 一个进程仍一条 circuit；50% 生命周期未实现。
 - 选路元数据未认证，relay 运行时拒绝/reroute 未接。
-- 逐跳 MAC 已加（链路认证，不是 onion）；只计去程，双向 receipt/50% 重建未做。
+- 逐跳 MAC 已加（链路认证，不是 onion）；双向 receipt 已做，50% 重建未做。
+- Session AEAD 已做；概率 Padding 已做；Data Batch 未做。
 - `chaind` 是单进程模拟账本，没有共识/出块/重组；不是真链。
 - DHT 不是完整 Kademlia；提交 token 仍可能按网络层关联。
 - `cmd/torpathsim` 是早期矩阵模拟，不是当前主路径。

@@ -11,7 +11,30 @@ if [[ "${DVPN_MDIST:-}" != "1" ]]; then
 fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-TMP=/tmp/dvpn-mdist
+
+# Stage-3 padding comparison mode. Run the same topology/test twice:
+#   PADDING_MODE=fixed         bash scripts/run_matrix_dist.sh
+#   PADDING_MODE=probabilistic bash scripts/run_matrix_dist.sh
+# PADDING_SEED is for reproducible experiments only (0 = crypto/rand).
+PADDING_MODE="${PADDING_MODE:-fixed}"
+PADDING_SIZES="${PADDING_SIZES:-256,512,768,1024,1200}"
+PADDING_PROB="${PADDING_PROB:-}"
+PADDING_SEED="${PADDING_SEED:-0}"
+CURL_REPEATS="${CURL_REPEATS:-1}"
+case "$PADDING_MODE" in
+  fixed|probabilistic) ;;
+  *) echo "PADDING_MODE must be fixed or probabilistic (got $PADDING_MODE)" >&2; exit 2 ;;
+esac
+PADDING_ARGS=(-padding-mode "$PADDING_MODE" -padding-sizes "$PADDING_SIZES")
+if [[ -n "$PADDING_PROB" ]]; then PADDING_ARGS+=(-padding-prob "$PADDING_PROB"); fi
+if [[ "$PADDING_SEED" != "0" ]]; then PADDING_ARGS+=(-padding-seed "$PADDING_SEED"); fi
+if [[ "$PADDING_MODE" == "fixed" ]]; then
+  TLS_FRAMING=fixed
+else
+  TLS_FRAMING=length
+fi
+
+TMP="${DVPN_MDIST_TMP:-/tmp/dvpn-mdist-$PADDING_MODE}"
 rm -rf "$TMP"; mkdir -p "$TMP" bin
 NS=""; CPID=""; PIDS=()
 USAGE_SESSION=matrix
@@ -175,7 +198,7 @@ echo '== relays (all start with -tun; only position 2 creates the exit TUN and c
 declare -A RELAY_PID=()
 for lbl in relay-a relay-b relay-c; do
   if [[ "$lbl" == "$EXIT_LABEL" ]]; then
-    bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
+    bin/matrixlab relay -file "$TMP/$lbl.json" -tun "${PADDING_ARGS[@]}" \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
       -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
       -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
@@ -183,7 +206,7 @@ for lbl in relay-a relay-b relay-c; do
       -exit-meter-out "$TMP/exit-meter.json" \
       > "$TMP/$lbl.log" 2>&1 &
   else
-    bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
+    bin/matrixlab relay -file "$TMP/$lbl.json" -tun "${PADDING_ARGS[@]}" \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
       -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
       -usage-epoch "$USAGE_EPOCH" \
@@ -203,6 +226,7 @@ sleep .3
 echo '== TLS 1.3 + ECH gateway in front of position 0 =='
 ECH="$TMP/ech.bin"
 bin/matrixgate -listen 10.200.0.1:17443 -entry 10.200.0.1:18101 -frame 1200 \
+  -framing "$TLS_FRAMING" -max-frame 1200 \
   -cert "$TMP/vca/leaf.pem" -key "$TMP/vca/leaf-key.pem" \
   -tls-name dvpn.local -ech -ech-out "$ECH" > "$TMP/matrixgate.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 60); do
@@ -218,7 +242,9 @@ grep -q 'matrixgate listening on' "$TMP/matrixgate.log" || { echo 'gateway did n
 echo '== client (single-layer encrypt to exit; relays forward opaque; TLS/ECH to gateway) =='
 bin/chainclient -cmd keygen -out "$TMP/usage.key" >/dev/null
 USAGE_KEY=$(cat "$TMP/usage.key")
-nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun \
+CLIENT_START_NS=$(date +%s%N)
+nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun "${PADDING_ARGS[@]}" \
+  -tls-framing auto \
   -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-pin "$LEAF_SHA" \
   -ech-config "$ECH" -usage-key "$USAGE_KEY" \
   -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-client.jsonl" \
@@ -230,7 +256,13 @@ for _ in $(seq 1 60); do
   sleep .1
 done
 sleep .3
-OUT=$(nsenter -t "$NS" -n curl -sS --max-time 5 http://10.99.0.1:8080/ 2>&1) || { echo "curl failed: $OUT"; cat "$TMP"/*.log; exit 1; }
+CURL_START_NS=$(date +%s%N)
+for _ in $(seq 1 "$CURL_REPEATS"); do
+  OUT=$(nsenter -t "$NS" -n curl -sS --max-time 5 http://10.99.0.1:8080/ 2>&1) || { echo "curl failed: $OUT"; cat "$TMP"/*.log; exit 1; }
+done
+CURL_END_NS=$(date +%s%N)
+CURL_TOTAL_MS=$(( (CURL_END_NS-CURL_START_NS)/1000000 ))
+echo "curl requests=$CURL_REPEATS total_ms=$CURL_TOTAL_MS avg_ms=$(( CURL_TOTAL_MS/CURL_REPEATS ))"
 echo "$OUT" | head -3
 grep -q 'README.md' <<<"$OUT" || { echo 'bad body'; exit 1; }
 echo '== gateway TLS/ECH (actual handshake state) =='
@@ -261,6 +293,8 @@ if kill -0 "$CPID" 2>/dev/null; then
 fi
 wait "$CPID" 2>/dev/null || true
 CPID=""
+CLIENT_END_NS=$(date +%s%N)
+echo "client wall_ms=$(( (CLIENT_END_NS-CLIENT_START_NS)/1000000 ))"
 grep -q 'usage final grant' "$TMP/client.log" || { echo 'client did not write a final grant on SIGTERM'; cat "$TMP/client.log"; exit 1; }
 # The client drains L0 receipts before it exits. Assert the sender-side final
 # state, not just that a ledger file exists.
@@ -466,6 +500,47 @@ reverse = [s for s in st["settlements"] if s.get("direction") == "REVERSE"]
 assert sum(s["amount"] for s in forward) == sum(s["bytes"] for s in forward), forward
 assert sum(s["amount"] for s in reverse) == sum(s["bytes"] for s in reverse), reverse
 print("chain: node=%s paid=%d settlements=%d directions=%s" % (node, st["paid"], len(st["settlements"]), sorted(dirs)))
+PY
+echo '== padding/frame byte summary (Stage 3) =='
+grep -h 'matrix client stats:' "$TMP/client.log" | tail -1
+grep -h 'matrix client frame stats: dir=forward_sent' "$TMP/client.log" | tail -1
+grep -h 'padding policy:' "$TMP/client.log" | tail -1
+grep -h 'frame stats: dir=forward_sent' "$TMP/$POS0_LABEL.log" | tail -1 || true
+grep -h 'frame stats: dir=forward_sent' "$TMP/$POS1_LABEL.log" | tail -1 || true
+grep -h "relay pos=2 frame stats: dir=reverse_sent" "$TMP/$EXIT_LABEL.log" | tail -1 || true
+python3 - "$TMP" "$PADDING_MODE" <<'PY'
+import re, sys
+tmp, mode = sys.argv[1], sys.argv[2]
+text = open(tmp + "/client.log").read()
+lines = [l for l in text.splitlines() if "matrix client frame stats:" in l]
+fwd = [l for l in lines if "dir=forward_sent" in l]
+assert fwd, "no client forward_sent frame stats line"
+line = fwd[-1]
+def grab(k):
+    m = re.search(rf"(?:^| ){k}=(\d+)", line)
+    return int(m.group(1)) if m else None
+frames = grab("frames"); inner = grab("inner_bytes"); pad = grab("padding_bytes")
+padded = grab("padded_frames"); frame = grab("frame_bytes")
+assert frames and frames > 0, line
+assert inner and inner > 0, line
+assert pad is not None and padded is not None and frame is not None, line
+# frame = inner + 51-byte authenticated header + zero padding, exactly once.
+assert frame == inner + 51 * frames + pad, (line, frame, inner, pad, frames)
+assert 0 <= padded <= frames, line
+hist = re.search(r"frame_hist=([^ ]+)", line).group(1)
+sizes = sorted(int(x.split(":")[0]) for x in hist.split(",") if x != "-")
+if mode == "fixed":
+    assert frame == 1200 * frames, (frame, frames)
+    assert sizes == [1200], sizes
+    print("fixed: frames=%d inner_bytes=%d frame_bytes=%d padding_bytes=%d histogram=%s" % (frames, inner, frame, pad, hist))
+else:
+    # Probabilistic mode must actually reduce full-frame bytes relative to the
+    # fixed fallback for the same frame sequence, and must use more than one
+    # target size (overlap, not a single nearest bucket).
+    assert frame < 1200 * frames, (frame, frames)
+    assert pad < (1200 - 51) * frames - inner, (pad, inner, frames)
+    assert len(sizes) >= 2, sizes
+    print("probabilistic: frames=%d inner_bytes=%d frame_bytes=%d padding_bytes=%d histogram=%s" % (frames, inner, frame, pad, hist))
 PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"

@@ -7,9 +7,9 @@ import (
 	"sync"
 
 	"dvpn-sim/internal/frame"
-	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
+	"dvpn-sim/internal/padding"
 )
 
 // This file holds the per-link key schedule and the security-critical state
@@ -104,14 +104,25 @@ func deriveRelayLinkKeys(r matrix.RelayFile, session string, epoch int64) (relay
 }
 
 // relaySession owns the state that a spoofed or replayed frame must not be able
-// to advance: the L0 client address used for replies, the exit's last client
-// X25519 public key used to seal replies, and the per-direction batch meters.
+// to advance: the L0 client address used for replies, the exit's session
+// context (including the client X25519 public key learned from session-init),
+// and the per-direction batch meters.
 type relaySession struct {
 	position int
 	keys     relayLinkKeys
 	exitPriv []byte
 	prev     string
 	next     string
+
+	// session is the exit's session-level AEAD context. Entry/middle relays
+	// leave it nil; they only forward opaque session-init/ack frames.
+	session *sessionState
+	// revSeqMu serializes reverse sequence allocation + sealing so the
+	// explicit session nonce and the linkmeter sequence cannot diverge.
+	revSeqMu sync.Mutex
+	// sessionInitNonce is the first client nonce seen at position 0. It is
+	// used to avoid a replayed init redirecting replies to a spoofed source.
+	sessionInitNonce []byte
 
 	// inFwdRecv receives forward data on the in link.
 	inFwdRecv *linkmeter.Receiver
@@ -126,10 +137,21 @@ type relaySession struct {
 	clientAddr    *net.UDPAddr
 	lastClientPub []byte
 	peers         map[*linkmeter.Receiver]*net.UDPAddr
+
+	// pad chooses the target frame size for data frames this node sends. In
+	// fixed mode it always returns 1200; in probabilistic mode it samples the
+	// per-link policy. Control frames keep the fixed 1200-byte size.
+	pad *padding.Policy
+	// stats records exact plaintext, ciphertext, padding and full-frame byte
+	// counts per direction plus receipt/query control frames.
+	stats *nodeStats
 }
 
 func newRelaySession() *relaySession {
-	return &relaySession{peers: make(map[*linkmeter.Receiver]*net.UDPAddr)}
+	return &relaySession{
+		peers: make(map[*linkmeter.Receiver]*net.UDPAddr),
+		stats: newNodeStats(),
+	}
 }
 
 // ClientAddr returns the authenticated L0 client address, if any. It is only
@@ -149,6 +171,15 @@ func (s *relaySession) LastClientPub() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]byte(nil), s.lastClientPub...)
+}
+
+// sessionNow returns the exit's session context, if any. The session pointer is
+// written once by session-init and read by the data paths, so it is always
+// accessed under mu.
+func (s *relaySession) sessionNow() *sessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.session
 }
 
 func (s *relaySession) setPeer(r *linkmeter.Receiver, addr *net.UDPAddr) {
@@ -216,44 +247,44 @@ func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) ([]li
 	return batches, fresh, nil
 }
 
-// acceptExitData authenticates an exit-bound data frame, then decrypts it
-// before adding it to the L2 forward batch. lastClientPub is updated only after
-// both the MAC and decryption succeed. A replayed seq returns the cached batch
-// without decrypting or re-metering; a bad MAC touches no state.
-func (s *relaySession) acceptExitData(af frame.AuthFrame) (batches []linkmeter.BatchReceipt, payload, clientPub []byte, fresh bool, err error) {
+// acceptExitData authenticates an exit-bound data frame, then decrypts it with
+// the session forward key before adding it to the L2 forward batch.
+//
+// There is no per-packet X25519 and no client-public-key prefix in the inner
+// cell: the client public key was pinned by session-init. The session-level
+// replay window is checked on the nonce after AEAD authentication, so a replayed
+// inner cell is rejected even if a malicious forwarder re-MACs it with a fresh
+// outer sequence number. A replayed outer seq returns the cached batch without
+// decrypting or re-metering; a bad MAC touches no state.
+func (s *relaySession) acceptExitData(af frame.AuthFrame) (batches []linkmeter.BatchReceipt, payload []byte, fresh bool, err error) {
 	if af.Type != frame.TypeSingle && af.Type != frame.TypeForward {
-		return nil, nil, nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
+		return nil, nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
 	}
 	if err := s.verifyFromPrev(af); err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, false, err
+	}
+	if sess := s.sessionNow(); sess == nil || !sess.establishedNow() {
+		return nil, nil, false, errSessionNotEstablished
 	}
 	wireBytes := int64(len(af.Inner))
 	if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
-		return nil, nil, nil, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
+		return nil, nil, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
 			af.Seq, wireBytes, linkmeter.MaxReceiptBytes)
 	}
 	if s.inFwdRecv.Has(af.Seq) {
 		batches, _, err := s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
-		return batches, nil, nil, false, err
+		return batches, nil, false, err
 	}
-	if len(af.Inner) < 32+handshake.Overhead {
-		return nil, nil, nil, true, errors.New("matrixlab: exit payload too short")
-	}
-	cp := append([]byte(nil), af.Inner[:32]...)
-	plain, err := handshake.Open(s.exitPriv, af.Inner[32:])
+	sess := s.sessionNow()
+	plain, err := sess.openForward(af.Inner, frame.TypeForward)
 	if err != nil {
-		return nil, nil, nil, true, err
+		return nil, nil, true, err
 	}
 	batches, fresh, err = s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
 	if err != nil {
-		return nil, nil, nil, true, err
+		return nil, nil, true, err
 	}
-	if fresh {
-		s.mu.Lock()
-		s.lastClientPub = append([]byte(nil), cp...)
-		s.mu.Unlock()
-	}
-	return batches, plain, cp, fresh, nil
+	return batches, plain, fresh, nil
 }
 
 // acceptReverseData authenticates reverse data from the downstream neighbor

@@ -17,17 +17,28 @@ import (
 // compatible for the old in-repo data planes; the current single-layer matrix
 // path uses EncodeAuth/DecodeAuth below.
 //
-// Authenticated frame layout (fixed-size, 1200 bytes by default):
+// Authenticated frame layout (variable size; 1200 bytes in fixed mode):
 //
 //	[2-byte inner length][1-byte type][8-byte tag][8-byte seq]
 //	[32-byte HMAC-SHA256][inner][zero padding]
 //
 // HeaderSize (19) is the length/type/tag/seq prefix; MACOffset is the first
-// MAC byte; AuthHeaderSize (51) is the first inner byte. The MAC covers the
-// immutable header fields, the exact inner ciphertext, and the directed-link
-// context (session, epoch, link position, direction). It does not cover
-// padding, so the fixed frame size can change without changing the authenticated
-// bytes.
+// MAC byte; AuthHeaderSize (51) is the first inner byte. The 2-byte prefix is
+// the *inner* ciphertext length only: padding is never included in it, so the
+// metering layer keeps measuring exactly len(inner).
+//
+// The per-link HMAC covers the immutable header fields, the exact inner
+// ciphertext, the total frame size, and the directed-link context (session,
+// epoch, link position, direction). Binding the total frame size is what makes
+// trimmed trailing padding detectable: a receiver always authenticates against
+// the frame length it actually received (UDP datagram length or the explicit
+// TLS length prefix), so changing that length changes the MAC input.
+//
+// Padding bytes are therefore outside the authenticated *inner* but their
+// length is authenticated. They are also required to be zero by DecodeAuth,
+// so a modified padding byte is rejected before any relay acts on the frame.
+// This keeps the inner length independent of the target frame size while still
+// rejecting truncation and padding tampering; see TestAuthFrameLengthAndPadding.
 const (
 	MACSize   = 32
 	MACOffset = HeaderSize
@@ -194,22 +205,40 @@ func DeriveKey(localPriv, peerPub []byte, ctx Context) ([]byte, error) {
 }
 
 // AuthFrame is one decoded authenticated frame. Inner points into the caller's
-// receive buffer and is valid until that buffer is reused.
+// receive buffer and is valid until that buffer is reused. FrameSize is the
+// actual received frame length (header + inner + zero padding); it is part of
+// the authenticated bytes and must be used when re-encoding or re-verifying.
 type AuthFrame struct {
-	Type  byte
-	Tag   uint64
-	Seq   uint64
-	Inner []byte
+	Type      byte
+	Tag       uint64
+	Seq       uint64
+	Inner     []byte
+	FrameSize int
 
 	mac []byte
 }
 
-// EncodeAuth builds a fixed-size authenticated frame. The caller supplies the
-// per-link MAC key and the directed-link context; the receiver must use the
-// same key and context.
+// PaddingSize returns the number of zero padding bytes in a frame of
+// frameSize carrying innerLen ciphertext bytes. It is negative when the inner
+// cell does not fit.
+func PaddingSize(innerLen, frameSize int) int {
+	return frameSize - AuthHeaderSize - innerLen
+}
+
+// MinFrameSize is the smallest legal frame for an inner cell of innerLen bytes.
+func MinFrameSize(innerLen int) int { return AuthHeaderSize + innerLen }
+
+// EncodeAuth builds an authenticated frame of exactly size bytes. size may be
+// any value from AuthHeaderSize+len(inner) (no padding) up to 65535; the
+// caller's padding policy chooses it. The caller supplies the per-link MAC key
+// and the directed-link context; the receiver must use the same key, context
+// and actual frame length.
 func EncodeAuth(inner []byte, size int, typ byte, tag, seq uint64, key []byte, ctx Context) ([]byte, error) {
 	if size < AuthHeaderSize {
 		return nil, errors.New("frame: authenticated frame size too small")
+	}
+	if size > 0xffff {
+		return nil, errors.New("frame: authenticated frame size exceeds the 16-bit transport limit")
 	}
 	if len(inner) > 0xffff {
 		return nil, errors.New("frame: inner too large for the 16-bit length prefix")
@@ -217,7 +246,7 @@ func EncodeAuth(inner []byte, size int, typ byte, tag, seq uint64, key []byte, c
 	if len(inner)+AuthHeaderSize > size {
 		return nil, errors.New("frame: inner too large for authenticated frame")
 	}
-	mac, err := computeMAC(key, typ, tag, seq, inner, ctx)
+	mac, err := computeMAC(key, typ, tag, seq, inner, size, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -233,6 +262,12 @@ func EncodeAuth(inner []byte, size int, typ byte, tag, seq uint64, key []byte, c
 
 // DecodeAuth parses an authenticated frame without verifying it. Call Verify on
 // the result (or use VerifyAuth) before acting on Type, Inner, or Seq.
+//
+// DecodeAuth rejects nonzero padding. Padding is generated as zeros, and its
+// length is authenticated via the total frame size, so accepting arbitrary
+// padding bytes would give an unauthenticated byte range a chance to influence
+// framing decisions. Rejecting it early also makes a padding-byte tamper fail
+// even before the HMAC check.
 func DecodeAuth(buf []byte) (AuthFrame, error) {
 	if len(buf) < AuthHeaderSize {
 		return AuthFrame{}, errors.New("frame: short authenticated frame")
@@ -241,12 +276,18 @@ func DecodeAuth(buf []byte) (AuthFrame, error) {
 	if n > len(buf)-AuthHeaderSize {
 		return AuthFrame{}, errors.New("frame: authenticated frame length exceeds datagram")
 	}
+	for i := AuthHeaderSize + n; i < len(buf); i++ {
+		if buf[i] != 0 {
+			return AuthFrame{}, errors.New("frame: nonzero padding byte")
+		}
+	}
 	return AuthFrame{
-		Type:  buf[2],
-		Tag:   binary.BigEndian.Uint64(buf[3:11]),
-		Seq:   binary.BigEndian.Uint64(buf[11:19]),
-		Inner: buf[AuthHeaderSize : AuthHeaderSize+n],
-		mac:   buf[MACOffset:AuthHeaderSize],
+		Type:      buf[2],
+		Tag:       binary.BigEndian.Uint64(buf[3:11]),
+		Seq:       binary.BigEndian.Uint64(buf[11:19]),
+		Inner:     buf[AuthHeaderSize : AuthHeaderSize+n],
+		FrameSize: len(buf),
+		mac:       buf[MACOffset:AuthHeaderSize],
 	}, nil
 }
 
@@ -266,7 +307,10 @@ func VerifyAuth(buf []byte, key []byte, ctx Context) (AuthFrame, error) {
 // link context. It returns an error for a wrong key, a wrong link/direction/
 // session/epoch, or any modification of the header or inner cell.
 func (f AuthFrame) Verify(key []byte, ctx Context) error {
-	want, err := computeMAC(key, f.Type, f.Tag, f.Seq, f.Inner, ctx)
+	if f.FrameSize < AuthHeaderSize || f.FrameSize < AuthHeaderSize+len(f.Inner) {
+		return errors.New("frame: invalid frame size for MAC verification")
+	}
+	want, err := computeMAC(key, f.Type, f.Tag, f.Seq, f.Inner, f.FrameSize, ctx)
 	if err != nil {
 		return err
 	}
@@ -278,12 +322,13 @@ func (f AuthFrame) Verify(key []byte, ctx Context) error {
 
 // computeMAC is the canonical authenticated byte string:
 //
-//	domain || 0 || type || tag || seq || innerLen || inner
+//	domain || 0 || type || tag || seq || innerLen || frameLen || inner
 //	|| sessionLen || session || epoch || position || direction
 //
 // All variable-length fields are length-prefixed so a session or link ID cannot
-// make two different frames have the same authenticated bytes.
-func computeMAC(key []byte, typ byte, tag, seq uint64, inner []byte, ctx Context) ([]byte, error) {
+// make two different frames have the same authenticated bytes. frameLen is the
+// total frame size, which authenticates the amount of trailing zero padding.
+func computeMAC(key []byte, typ byte, tag, seq uint64, inner []byte, frameLen int, ctx Context) ([]byte, error) {
 	if err := ctx.Validate(); err != nil {
 		return nil, err
 	}
@@ -293,6 +338,9 @@ func computeMAC(key []byte, typ byte, tag, seq uint64, inner []byte, ctx Context
 	if uint64(len(inner)) > (1<<32)-1 {
 		return nil, errors.New("frame: inner too large for MAC length prefix")
 	}
+	if frameLen < AuthHeaderSize || frameLen < AuthHeaderSize+len(inner) || frameLen > 0xffff {
+		return nil, fmt.Errorf("frame: invalid total frame size %d for inner %d", frameLen, len(inner))
+	}
 	h := hmac.New(sha256.New, key)
 	h.Write([]byte(macDomain))
 	h.Write([]byte{0})
@@ -300,6 +348,7 @@ func computeMAC(key []byte, typ byte, tag, seq uint64, inner []byte, ctx Context
 	h.Write(appendUint64(nil, tag))
 	h.Write(appendUint64(nil, seq))
 	h.Write(appendUint32(nil, uint32(len(inner))))
+	h.Write(appendUint32(nil, uint32(frameLen)))
 	h.Write(inner)
 	h.Write(appendBytes(nil, []byte(ctx.Session)))
 	h.Write(appendUint64(nil, uint64(ctx.Epoch)))

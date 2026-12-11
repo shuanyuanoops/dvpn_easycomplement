@@ -199,8 +199,8 @@ client_pub | pos0_pub | pos1_pub | pos2_pub
 ### 4.1 去程
 
 1. client TUN 读一个 IP 包（明文）；
-2. client 用 exit 临时公钥加密一次，得到 exit 密文；
-3. 前面加 client 临时公钥，组成 1200 B 帧；
+2. 首包做一次 session init/ack；之后用 session key 做 AEAD（28 B/帧）；
+3. 不再每包带 client 公钥/临时公钥；
 4. 通过 TLS 1.3 + ECH 发给 matrixgate；
 5. gateway 解 TLS，拿到 exit 密文，UDP 给 pos0；
 6. pos0/pos1 按 runtime next 地址转发，不 peel；
@@ -226,11 +226,14 @@ X25519(本地, 邻居) -> HKDF(session, epoch, position, direction) -> MAC key
 - 6 个方向 key：L0/L1/L2 的 forward/reverse；
 - 数据帧/控制帧都带 MAC；
 - 每跳先验 MAC，再 peel/forward/签 receipt；
+- 概率型 Padding 可选候选 256/512/768/1024/1200，TLS 用 2 B 长度前缀；
+- MAC 绑定实际 frame 长度，padding 必须为 0；
 - MAC 失败不更新 clientAddr/receipt cache/lastClientPub；
 - 帧布局：旧 23 B 头 + 32 B MAC + inner，1200 B 仍兼容。
 
 限制：
 
+- 外层 1200 固定可切到概率 Padding，但长度隐藏不完美；
 - MAC 是相邻 hop 的对称认证，不是第三方签名；恶意相邻 hop 能伪造该链路；
 - 不隐藏 type/tag/seq/长度；
 - 反向 reply 的 seq=0，没有反向 anti-replay window（数据帧有）。

@@ -123,3 +123,48 @@ C Session AEAD + 概率 Padding
 - 下一步概率 Padding 才影响实际线上 1200 B；
 - 不能把 L1 WireBytes 当成线上字节；
 - 物理交付仍然不在优化范围内。
+
+## 9. 已做：Session 级 AEAD 实测
+
+- 去程 `950 → 566 B`（6 包，398 IP payload）；
+- 回程 `1646 → 1454 B`（6 包，1286 IP payload）；
+- 每帧 AEAD 开销 `92/60 → 28 B`；
+- Session init/ack 一次性 `2400 B` 线上（194 B inner）；
+- 短连接不划算，长连接会摊薄。
+
+## 10. 已做：概率型 Padding + 可变帧
+
+策略：
+
+- 候选 256/512/768/1024/1200；
+- 滑动窗口统计 inner 长度；
+- `P(T|L) = q(T) / sum(q(T') for T' >= L)`，T < L 概率为 0；
+- 平滑、更新步长上限、概率上下限；
+- 默认 `crypto/rand`，测试可用 seed；
+- 固定 1200 回退。
+
+传输：
+
+- UDP 用 datagram 长度；
+- TLS 用 2 B length prefix（fixed 模式保留）；
+- MAC 绑定实际 frame length，padding 必须为 0；
+- 截断/追加/改 padding 都失败。
+
+20 请求 / 120 数据帧实测：
+
+```text
+Forward fixed frame 144000 B -> probabilistic 约 52700~58700 B
+每链路降低约 55~63%
+Forward padding 126560 -> 41312 B
+平均 forward frame 1200 -> 489.6 B
+```
+
+L1 inner bytes、receipt、auditor、settlement 不变；padding 只影响外层 frame。
+
+## 11. 现在的结论
+
+- 最大收益来自“每包重新握手” → Session AEAD；
+- 第二收益来自“固定 1200 padding” → 概率 Padding；
+- 下一步才考虑 Data Batch；
+- 不能把 L1 WireBytes、frame bytes、TLS record bytes 混在一起；
+- 物理交付仍不证明。

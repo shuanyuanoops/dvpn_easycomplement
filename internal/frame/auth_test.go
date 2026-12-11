@@ -217,3 +217,112 @@ func TestAuthFrameRejectsShortAndOverlongLength(t *testing.T) {
 		t.Fatal("overlong authenticated length accepted")
 	}
 }
+
+// Variable frame sizes are first-class: the inner length prefix stays exact,
+// padding is excluded from it, and the MAC verifies for every target size.
+func TestAuthFrameVariableSizes(t *testing.T) {
+	priv, pub := xPair(t)
+	ctx := testCtx(1, Forward)
+	key, err := DeriveKey(priv.Bytes(), pub, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{256, 512, 768, 1024, 1200} {
+		for _, innerLen := range []int{1, 92, size - AuthHeaderSize} {
+			if innerLen <= 0 || MinFrameSize(innerLen) > size {
+				continue
+			}
+			inner := bytes.Repeat([]byte{byte(size)}, innerLen)
+			raw, err := EncodeAuth(inner, size, TypeForward, 7, 9, key, ctx)
+			if err != nil {
+				t.Fatalf("size=%d inner=%d: %v", size, innerLen, err)
+			}
+			if len(raw) != size {
+				t.Fatalf("size=%d: frame len=%d", size, len(raw))
+			}
+			if got := PaddingSize(innerLen, len(raw)); got != size-AuthHeaderSize-innerLen {
+				t.Fatalf("size=%d inner=%d: padding=%d", size, innerLen, got)
+			}
+			af, err := VerifyAuth(raw, key, ctx)
+			if err != nil {
+				t.Fatalf("size=%d inner=%d: %v", size, innerLen, err)
+			}
+			if af.FrameSize != size {
+				t.Fatalf("size=%d: decoded FrameSize=%d", size, af.FrameSize)
+			}
+			if len(af.Inner) != innerLen || !bytes.Equal(af.Inner, inner) {
+				t.Fatalf("size=%d inner=%d: decoded inner len=%d", size, innerLen, len(af.Inner))
+			}
+		}
+	}
+}
+
+// The total frame length is authenticated, so trimming or extending the
+// zero padding changes the MAC input. Padding bytes themselves are required to
+// be zero, so a padding byte flip is rejected at decode time.
+func TestAuthFrameLengthAndPaddingTamperRejected(t *testing.T) {
+	priv, pub := xPair(t)
+	ctx := testCtx(0, Reverse)
+	key, err := DeriveKey(priv.Bytes(), pub, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := bytes.Repeat([]byte{0x42}, 100)
+	raw, err := EncodeAuth(inner, 1200, TypeReply, 3, 4, key, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAuth(raw, key, ctx); err != nil {
+		t.Fatalf("baseline frame rejected: %v", err)
+	}
+
+	// Remove trailing padding but keep the inner cell intact: the frame still
+	// parses, but the authenticated total length changed.
+	trimmed := append([]byte(nil), raw[:MinFrameSize(len(inner))+17]...)
+	if _, err := DecodeAuth(trimmed); err != nil {
+		t.Fatalf("trimmed frame should still parse (zero padding): %v", err)
+	}
+	if _, err := VerifyAuth(trimmed, key, ctx); err == nil {
+		t.Fatal("trimmed padding accepted by MAC")
+	}
+	// Remove all padding.
+	if _, err := VerifyAuth(raw[:MinFrameSize(len(inner))], key, ctx); err == nil {
+		t.Fatal("zero-padding frame accepted")
+	}
+	// Append bytes: the frame length is no longer the one the sender MACed.
+	extended := append(append([]byte(nil), raw...), 0, 0, 0, 0)
+	if _, err := VerifyAuth(extended, key, ctx); err == nil {
+		t.Fatal("extended frame accepted")
+	}
+	// Flip one padding byte.
+	tampered := append([]byte(nil), raw...)
+	tampered[len(tampered)-1] ^= 0xff
+	if _, err := DecodeAuth(tampered); err == nil {
+		t.Fatal("nonzero padding accepted at decode")
+	}
+	if _, err := VerifyAuth(tampered, key, ctx); err == nil {
+		t.Fatal("padding byte tamper accepted")
+	}
+}
+
+// A frame exactly at the inner-capacity boundary has no padding; one byte more
+// is rejected. This is the boundary the padding policy must respect.
+func TestAuthFramePaddingBoundary(t *testing.T) {
+	priv, pub := xPair(t)
+	ctx := testCtx(2, Forward)
+	key, err := DeriveKey(priv.Bytes(), pub, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := make([]byte, 256-AuthHeaderSize)
+	raw, err := EncodeAuth(inner, 256, TypeForward, 1, 1, key, ctx)
+	if err != nil {
+		t.Fatalf("boundary inner rejected: %v", err)
+	}
+	if PaddingSize(len(inner), len(raw)) != 0 {
+		t.Fatalf("expected zero padding, got %d", PaddingSize(len(inner), len(raw)))
+	}
+	if _, err := EncodeAuth(make([]byte, len(inner)+1), 256, TypeForward, 1, 1, key, ctx); err == nil {
+		t.Fatal("oversize inner accepted")
+	}
+}

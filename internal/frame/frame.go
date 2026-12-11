@@ -14,6 +14,14 @@ const (
 	TypeReceipt      byte = 5 // one dual-signed L1 BatchReceipt (JSON)
 	TypeReceiptQuery byte = 6 // request retransmission of batches after a batch id
 
+	// Session-level AEAD control frames. TypeSessionInit carries the client
+	// X25519 public key and client nonce; TypeSessionAck echoes the client
+	// nonce and adds the exit nonce. Both are forwarded opaquely by entry/
+	// middle relays and are authenticated by the existing per-hop MAC. They are
+	// control frames: they are never counted in a data batch.
+	TypeSessionInit byte = 7
+	TypeSessionAck  byte = 8
+
 	// HeaderSize is 2 length + 1 type + 8 tag + 8 seq. The legacy
 	// Encode/Decode layout is still used by the old data planes; the current
 	// single-layer matrix path uses the authenticated envelope in auth.go,

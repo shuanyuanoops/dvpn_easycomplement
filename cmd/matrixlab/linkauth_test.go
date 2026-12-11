@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"net"
 	"testing"
 
 	"dvpn-sim/internal/frame"
-	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
 )
@@ -251,21 +249,22 @@ func TestRelayRejectsWrongDirectionLinkSession(t *testing.T) {
 	}
 }
 
-// The exit must authenticate before decrypting, and lastClientPub must not move
-// on a bad MAC. A valid frame updates it only after decryption succeeds and is
-// metered as a FORWARD L2 batch.
-func TestExitRejectsSpoofedFrameBeforeClientPubAndBatch(t *testing.T) {
+// The exit must authenticate the per-hop MAC and the session AEAD before any
+// state moves. There is no per-packet client public key: the client key comes
+// from session-init, and a tampered inner cell is rejected by AEAD.
+func TestExitRejectsSpoofedFrameBeforeBatch(t *testing.T) {
 	exit := newTestNode(t)
 	pos1 := newTestNode(t)
 	tr := newTestRelaySession(t, 2, exit, pos1.pub, nil, exit.key.Bytes())
 	rs := tr.rs
 
 	client := newTestNode(t)
-	sealed, err := handshake.Seal(exit.pub, []byte("http response"))
+	clientSess, exitSess := newTestSessionPair(t, client, exit)
+	rs.session = exitSess
+	inner, err := clientSess.sealForward([]byte("http response"), frame.TypeForward, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner := append(append([]byte(nil), client.pub...), sealed...)
 	ctx := frame.Context{Session: "matrix", Epoch: 1, Position: 2, Direction: frame.Forward}
 	key, err := frame.DeriveKey(pos1.key.Bytes(), exit.pub, ctx)
 	if err != nil {
@@ -277,8 +276,8 @@ func TestExitRejectsSpoofedFrameBeforeClientPubAndBatch(t *testing.T) {
 	}
 
 	bad := append([]byte(nil), raw...)
-	bad[frame.AuthHeaderSize] ^= 0xff // mutate the ciphertext/inner
-	if _, _, _, _, err := rs.acceptExitData(decode(t, bad)); err == nil {
+	bad[frame.AuthHeaderSize] ^= 0xff // mutate the session ciphertext
+	if _, _, _, err := rs.acceptExitData(decode(t, bad)); err == nil {
 		t.Fatal("tampered exit frame accepted")
 	}
 	if rs.LastClientPub() != nil {
@@ -288,23 +287,20 @@ func TestExitRejectsSpoofedFrameBeforeClientPubAndBatch(t *testing.T) {
 		t.Fatal("tampered frame poisoned the exit batch meter")
 	}
 
-	batches, plain, cp, fresh, err := rs.acceptExitData(decode(t, raw))
+	batches, plain, fresh, err := rs.acceptExitData(decode(t, raw))
 	if err != nil {
 		t.Fatalf("valid exit frame rejected: %v", err)
 	}
-	if !fresh || len(batches) != 0 || string(plain) != "http response" || !bytes.Equal(cp, client.pub) {
-		t.Fatalf("valid exit frame result: fresh=%v plain=%q cp=%x", fresh, plain, cp)
-	}
-	if !bytes.Equal(rs.LastClientPub(), client.pub) {
-		t.Fatal("lastClientPub was not set from the authenticated frame")
+	if !fresh || len(batches) != 0 || string(plain) != "http response" {
+		t.Fatalf("valid exit frame result: fresh=%v plain=%q", fresh, plain)
 	}
 	b := flushOne(t, rs.inFwdRecv)
 	if b.LinkID != "matrix/2" || b.Direction != linkmeter.Forward {
 		t.Fatalf("exit batch: %+v", b)
 	}
 
-	// Replaying the exit frame must not decrypt/meter again.
-	batches2, plain2, _, fresh2, err := rs.acceptExitData(decode(t, raw))
+	// Replaying the outer seq must not decrypt/meter again.
+	batches2, plain2, fresh2, err := rs.acceptExitData(decode(t, raw))
 	if err != nil {
 		t.Fatalf("exit replay: %v", err)
 	}
@@ -336,9 +332,14 @@ func TestPerHopReMACAndBidirectionalMetering(t *testing.T) {
 	r0 := newTestRelaySessionKeys(t, 0, pos0, client.pub, pos1.pub, nil, k0, clientK, k1)
 	r1 := newTestRelaySessionKeys(t, 1, pos1, pos0.pub, exit.pub, nil, k1, k0, k2)
 	r2 := newTestRelaySessionKeys(t, 2, exit, pos1.pub, nil, exit.key.Bytes(), k2, k1, linkmeter.Key{})
+	clientSess, exitSess := newTestSessionPair(t, client, exit)
+	r2.rs.session = exitSess
 
 	// ---- forward: L0 -> L1 -> L2 ----
-	inner := []byte("opaque inner cell")
+	inner, err := clientSess.sealForward([]byte("opaque inner cell"), frame.TypeForward, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rawL0 := clientFrame(t, ck, inner, frame.TypeSingle, 1, 1)
 	afL0 := decode(t, rawL0)
 	if _, fresh, err := r0.rs.acceptData(afL0, &net.UDPAddr{IP: net.ParseIP("10.200.0.2"), Port: 1}); err != nil || !fresh {
@@ -381,11 +382,11 @@ func TestPerHopReMACAndBidirectionalMetering(t *testing.T) {
 		t.Fatalf("pos0 forward sender incomplete: %+v", r0.rs.outFwdSend.Status())
 	}
 
-	sealed, err := handshake.Seal(exit.pub, []byte("payload"))
+	payloadCipher, err := clientSess.sealForward([]byte("payload"), frame.TypeForward, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exitInner := append(append([]byte(nil), client.pub...), sealed...)
+	exitInner := payloadCipher
 	seq2, err := r1.rs.outFwdSend.NextSeq(afL1.Tag, int64(len(exitInner)), exitInner)
 	if err != nil {
 		t.Fatal(err)
@@ -394,7 +395,7 @@ func TestPerHopReMACAndBidirectionalMetering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, plain, cp, fresh, err := r2.rs.acceptExitData(decode(t, out2)); err != nil || !fresh || string(plain) != "payload" || !bytes.Equal(cp, client.pub) {
+	if _, plain, fresh, err := r2.rs.acceptExitData(decode(t, out2)); err != nil || !fresh || string(plain) != "payload" {
 		t.Fatalf("L2 exit accept: fresh=%v plain=%q err=%v", fresh, plain, err)
 	}
 	l2Batch := flushOne(t, r2.rs.inFwdRecv)
@@ -403,12 +404,8 @@ func TestPerHopReMACAndBidirectionalMetering(t *testing.T) {
 	}
 
 	// ---- reverse: L2 -> L1 -> L0 ----
-	reply, err := handshake.Seal(client.pub, []byte("reply"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	revTag := uint64(1)
-	exitSeq, err := r2.rs.inRevSend.NextSeq(revTag, int64(len(reply)), reply)
+	reply, exitSeq, err := r2.rs.sealReverse([]byte("reply"), frame.TypeReply, revTag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +469,7 @@ func TestPerHopReMACAndBidirectionalMetering(t *testing.T) {
 	if err := afReply0.Verify(ck.rev, ck.revCtx); err != nil {
 		t.Fatalf("client rejected re-MACed reply: %v", err)
 	}
-	if plain, err := handshake.Open(client.key.Bytes(), afReply0.Inner); err != nil || string(plain) != "reply" {
+	if plain, err := clientSess.openReverse(afReply0.Inner, frame.TypeReply); err != nil || string(plain) != "reply" {
 		t.Fatalf("client could not open reply: %q err=%v", plain, err)
 	}
 	clientRev, err := linkmeter.NewReceiver(linkmeter.LinkSpec{
