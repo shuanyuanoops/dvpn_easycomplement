@@ -66,7 +66,7 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 
 ## 已知限制
 
-- DKG 是**进程内模拟**：`dkg.json` 里包含全部 share；生产必须每个 AS 只拿自己的一份。
+- 网络 DKG 已是 3 个 dkgd 进程；但 dkgd/asnode 无 mTLS/认证，1 个 AS 离线时 justification 的 share 可被被动协调者拼出。
 - dkgd/asnode 仍是本地 HTTP，无认证/TLS；publish 不读 share，但 AS partial 依赖 DLEQ 和本地 trust。
 - `verifier` 是独立进程，但 AS partial 的 2-of-3 信任假设仍是“最多一个 AS 合谋”。
 - TLS 只保护 client↔gateway；gateway→位置0、relay 之间仍是 UDP，payload 只有到 exit 的单层加密。
@@ -80,4 +80,4 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 - DHT 不是完整 Kademlia；提交 token 仍可能按网络层关联。
 - `cmd/torpathsim` 是早期矩阵模拟，不是当前主路径。
 
-完整设计：[docs/DESIGN.md](docs/DESIGN.md)。
+交接先读：[AGENTS.md](AGENTS.md)；完整设计与边界：[docs/DESIGN.md](docs/DESIGN.md)，交接状态：[docs/HANDOFF.md](docs/HANDOFF.md)。
