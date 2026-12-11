@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"dvpn-sim/internal/dhtnet"
+	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
@@ -133,6 +134,8 @@ func relay(args []string) {
 	usageSession := fs.String("usage-session", "matrix", "usage session id")
 	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "claim refresh interval")
+	exitMeterOut := fs.String("exit-meter-out", "", "signed per-session/flow exit meter JSON (exit position only)")
+	authorizedBytes := fs.Uint64("authorized-bytes", 0, "explicit forward byte authorization reported by the exit (0 = not available at the exit)")
 	session := fs.String("session", "matrix", "metering session shared by all links")
 	flow := fs.String("flow", "", "logical flow id (default: same as session)")
 	receiptOut := fs.String("receipt-out", "", "verified forward batch ledger for the out link (JSONL)")
@@ -343,6 +346,34 @@ func relay(args []string) {
 		claimWriter = startUsageWriter(*usageInterval, writeClaim)
 	}
 
+	// The exit owns a second, independent measurement body: per session/flow
+	// plaintext IP counters and local TUN send/receive results. It is never
+	// added to L1 WireBytes and never used as a settlement amount here.
+	var exitMeter *exitmeter.Meter
+	var exitMeterWriter *usageWriter
+	var writeExitMeter func() error
+	if r.IsExit() {
+		exitMeter, err = exitmeter.NewMeter(*session, flowID, *usageEpoch, *authorizedBytes)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if *exitMeterOut != "" {
+			writeExitMeter = func() error {
+				rec := exitMeter.Record()
+				if err := rec.Sign(recvKey.Priv); err != nil {
+					return err
+				}
+				return writeUsageJSON(*exitMeterOut, rec)
+			}
+			if err := writeExitMeter(); err != nil {
+				log.Fatalf("exit meter: %v", err)
+			}
+			exitMeterWriter = startUsageWriter(*usageInterval, writeExitMeter)
+			fmt.Printf("relay pos=%d exit meter out=%q (independent of L1 WireBytes)\n",
+				r.Position, *exitMeterOut)
+		}
+	}
+
 	// The flush ticker closes low-traffic batches; the query ticker repairs
 	// lost batch receipts. Both directions are handled independently.
 	stopTickers := make(chan struct{})
@@ -382,6 +413,9 @@ func relay(args []string) {
 		if claimWriter != nil {
 			claimWriter.stop()
 		}
+		if exitMeterWriter != nil {
+			exitMeterWriter.stop()
+		}
 		if writeClaim != nil {
 			if err := writeClaim(); err != nil {
 				log.Printf("usage final claim: %v", err)
@@ -389,6 +423,18 @@ func relay(args []string) {
 				fmt.Printf("relay pos=%d usage final claim bytes=%d packets=%d node=%s\n",
 					r.Position, exitBytes.Load(), exitPackets.Load(), claimNode)
 			}
+		}
+		if exitMeter != nil {
+			_ = exitMeter.Close("relay shutdown")
+			if writeExitMeter != nil {
+				if err := writeExitMeter(); err != nil {
+					log.Printf("exit meter final write: %v", err)
+				}
+			}
+			c := exitMeter.Counters()
+			fmt.Printf("relay pos=%d exit meter accepted_ip_forward=%d accepted_ip_reverse=%d egress=%d ingress=%d units=%s\n",
+				r.Position, c.AcceptedIPForward, c.AcceptedIPReverse, c.EgressBytes, c.IngressBytes,
+				exitmeter.UnitIPBytes+"/"+exitmeter.UnitEgress+"/"+exitmeter.UnitIngress)
 		}
 		logSenders()
 		if outFwdSend != nil {
@@ -428,6 +474,17 @@ func relay(args []string) {
 				}
 				if n == 0 {
 					continue
+				}
+				// Reverse ingress is the local TUN read result. It is a
+				// different boundary from L1 reverse WireBytes and is never
+				// min()-ed with it.
+				if exitMeter != nil {
+					if err := exitMeter.RecordIngress(n, nil); err != nil {
+						log.Printf("relay pos=%d exit meter ingress: %v", r.Position, err)
+					}
+					if err := exitMeter.AddAcceptedIPReverse(n); err != nil {
+						log.Printf("relay pos=%d exit meter accepted reverse: %v", r.Position, err)
+					}
 				}
 				// Only an authenticated, decrypted exit frame can set this.
 				cp := rs.LastClientPub()
@@ -481,15 +538,28 @@ func relay(args []string) {
 				// one settled byte is one ciphertext byte accepted on L2.
 				exitBytes.Add(wireBytes)
 				exitPackets.Add(1)
+				// AcceptedIPForward counts decrypted plaintext IP bytes, not
+				// wire bytes. Egress is only the local TUN write result and is
+				// counted after the write, never as proof of delivery.
+				pkt := payload
+				if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+					n := int(binary.BigEndian.Uint16(pkt[2:4]))
+					if n >= 20 && n <= len(pkt) {
+						pkt = pkt[:n]
+					}
+				}
+				if exitMeter != nil {
+					if err := exitMeter.AddAcceptedIPForward(len(pkt)); err != nil {
+						log.Printf("relay pos=%d exit meter accepted forward: %v", r.Position, err)
+					}
+				}
 				if tunDev != nil {
-					pkt := payload
-					if len(pkt) >= 20 && pkt[0]>>4 == 4 {
-						n := int(binary.BigEndian.Uint16(pkt[2:4]))
-						if n >= 20 && n <= len(pkt) {
-							pkt = pkt[:n]
+					n, werr := tunDev.Write(pkt)
+					if exitMeter != nil {
+						if err := exitMeter.RecordEgress(n, werr); err != nil {
+							log.Printf("relay pos=%d exit meter egress: %v", r.Position, err)
 						}
 					}
-					tunDev.Write(pkt)
 					continue
 				}
 				// No exit TUN: echo the plaintext so the non-TUN client mode

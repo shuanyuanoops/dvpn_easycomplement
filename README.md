@@ -42,8 +42,10 @@ go test ./...
   exit 解密并写 exit TUN；回复用 client 临时公钥加密。
 - **TLS/ECH + pin**：client 到 `cmd/matrixgate` 是 TLS 1.3 + ECH；VCA 签发
   leaf，client 用 `-tls-pin` 固定 leaf SHA-256；网关把固定 1200 B 帧转 UDP。
-- **usage**：client 签 grant，exit 签 claim；`cmd/settle` 得到
-  `paid_bytes = min(grant, claim)`。
+- **L1 计量**：forward/reverse 独立 batch receipt、bitmap、双签、Flow/Session；
+  Exit 四类计数器（AcceptedIP/Egress/Ingress）与 L1 WireBytes 分开。
+- **结算**：chaind 按 direction 幂等结算；reverse 需要 client-signed ReverseGrant；
+  `internal/chainadapter` 提供 tx id/status 抽象。
 - **本地模拟链**：`cmd/chaind` 注册 relay/质押/结算；`cmd/chainclient`
   提交注册和 usage 结算。它不是共识链，是可替换的真链适配器边界。
 
@@ -68,7 +70,8 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 - `verifier` 是独立进程，但 AS partial 的 2-of-3 信任假设仍是“最多一个 AS 合谋”。
 - TLS 只保护 client↔gateway；gateway→位置0、relay 之间仍是 UDP，payload 只有到 exit 的单层加密。
 - VCA 是虚拟 CA；client 用 leaf pin，不是公共 PKI；无 CRL/OCSP/轮换。
-- usage 计 wire bytes（内部密文 cell），不是 IP payload；per-frame receipt，未批量。
+- L1 是 batch receipt（256 帧/100ms），不是 per-frame；ExitMeter 是 exit 自报。
+- 一个进程仍一条 circuit；50% 生命周期未实现。
 - 选路元数据未认证，relay 运行时拒绝/reroute 未接。
 - 逐跳 MAC 已加（链路认证，不是 onion）；只计去程，双向 receipt/50% 重建未做。
 - `chaind` 是单进程模拟账本，没有共识/出块/重组；不是真链。

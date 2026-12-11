@@ -34,9 +34,20 @@ import (
 	"strings"
 	"time"
 
+	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/usage"
 )
+
+// stringList is a repeatable string flag: every -exit-meter occurrence appends
+// one path.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -58,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	requireReverse := fs.Bool("reverse", false, "require and verify all three reverse-direction ledgers")
 	keyPath := fs.String("key", "", "auditor Ed25519 key file (hex seed or private key); empty = fresh ephemeral key")
 	out := fs.String("out", "", "signed audit report JSON output")
+	var exitMeterPaths stringList
+	fs.Var(&exitMeterPaths, "exit-meter", "signed exit-meter JSON file (repeatable; separate evidence, never an L1 total)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -160,7 +173,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		PaidBytes:       paidBytes,
 		PaidPackets:     paidPackets,
 	}
-	report := linkmeter.VerifyLedgers(anchors, paths, timeNow())
+	exitRecords, err := loadExitMeters(exitMeterPaths)
+	if err != nil {
+		fmt.Fprintf(stderr, "auditor: %v\n", err)
+		return 1
+	}
+	report := linkmeter.VerifyLedgersWithExit(anchors, paths, exitRecords, timeNow())
 	if err := report.Sign(key.Priv); err != nil {
 		fmt.Fprintf(stderr, "auditor: sign report: %v\n", err)
 		return 2
@@ -198,6 +216,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "reverse_link=%s error=%s\n", link.LinkID, link.Error)
 		}
 	}
+	for _, ev := range report.ExitEvidence {
+		fmt.Fprintf(stdout, "exit_meter session=%s flow=%s epoch=%d status=%s accepted_ip_forward=%d accepted_ip_reverse=%d egress=%d ingress=%d record_hash=%s\n",
+			ev.Session, ev.FlowID, ev.Epoch, ev.Status,
+			ev.Counters.AcceptedIPForward, ev.Counters.AcceptedIPReverse,
+			ev.Counters.EgressBytes, ev.Counters.IngressBytes, ev.RecordHash)
+		if ev.Error != "" {
+			fmt.Fprintf(stdout, "exit_meter error=%s\n", ev.Error)
+		}
+		for _, note := range ev.Notes {
+			fmt.Fprintf(stdout, "exit_meter note=%s\n", note)
+		}
+	}
 	if report.Error != "" {
 		fmt.Fprintf(stdout, "auditor: error=%s\n", report.Error)
 	}
@@ -206,15 +236,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 		reverseStatus = fmt.Sprintf("bytes=%d packets=%d match=%v",
 			report.ReverseTotals.Bytes, report.ReverseTotals.Packets, report.ReverseTotals.Match)
 	}
-	fmt.Fprintf(stdout, "auditor: status=%s session=%s flow=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d bytes=%d packets=%d match=%v reverse=[%s] hash=%s out=%s\n",
+	fmt.Fprintf(stdout, "auditor: status=%s session=%s flow=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d exit_meters=%d bytes=%d packets=%d match=%v reverse=[%s] hash=%s out=%s\n",
 		report.Status, report.Session, flowID, report.Client, report.Node, report.Epoch,
-		grantHash, claimHash, len(report.Links),
+		grantHash, claimHash, len(report.Links), len(report.ExitEvidence),
 		report.Totals.Bytes, report.Totals.Packets, report.Totals.Match, reverseStatus, hash, *out)
 	if report.Status != linkmeter.AuditPass {
 		fmt.Fprintf(stderr, "auditor: FAIL (signed report written to %s)\n", *out)
 		return 1
 	}
 	return 0
+}
+
+// loadExitMeters reads zero or more signed exit-meter records. Malformed JSON
+// or an unreadable file is an input error. A structurally invalid record is
+// still passed to the report so the auditor can flag it as FAIL evidence rather
+// than silently dropping it.
+func loadExitMeters(paths []string) ([]exitmeter.Record, error) {
+	out := make([]exitmeter.Record, 0, len(paths))
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read exit meter %q: %w", path, err)
+		}
+		rec, err := exitmeter.Unmarshal(b)
+		if err != nil {
+			return nil, fmt.Errorf("decode exit meter %q: %w", path, err)
+		}
+		out = append(out, rec)
+	}
+	return out, nil
 }
 
 // loadGrantClaim reads and cryptographically verifies the two usage documents.

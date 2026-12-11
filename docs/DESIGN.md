@@ -354,13 +354,43 @@ paid = min(grant, claim)
 限制：
 
 - 这是**每帧一条 receipt**，不是 batch/Merkle；
-- 只计量去程，回程不计量；
+- forward/reverse 都计量；
 - 计费口径是 wire bytes（内部密文 cell），不是 IP payload；
 - 没有用 receipt 做链上逐跳付款；链上只结算 exit 的 grant/claim；
 - 逐跳 MAC 已加；但 MAC 是相邻 hop 对称认证，恶意相邻 hop 仍能伪造该链路，且不能归因到第三方；
 - receipt 公钥作为公开 metadata 发布，会把 X25519 临时公钥和 receipt 公钥关联；
 - sender 只能证明“我收到下游签名确认”，不能证明 exit 真的交付给 dest；
 - 没有可信第三方观察者时，仍无法在所有情况下区分网络丢包和接收方故意不确认。
+
+### 5.6 L1 Batch / 双向 / Exit 计量（已实现）
+
+当前实现已升级到 `docs/L1落地方案.md` 的 Stage 1-7：
+
+- `Direction = FORWARD/REVERSE`，双向独立 seq/batch/receipt/ledger；
+- `BatchReceipt`：tag/epoch/batch_id/direction/session/flow/link_id/seq 范围/
+  accepted frames/bytes/bitmap/payload hash/receiver sig/sender countersig；
+- Batch 阈值 256 帧或 100ms，低流量定时关闭；
+- Flow/Session 状态和 per-flow/per-direction counters；一个进程仍只有一条
+  circuit，多 flow 隔离在计量层，路由层未重写；
+- ExitMeter 四类数据：Authorized/AcceptedIPForward/AcceptedIPReverse/
+  Egress/Ingress；与 L1 wire bytes 分开，不取 min、不相加；
+- Auditor 分开验证 forward/reverse batch；exit meter 作为单独 evidence，
+  不改变 L1 totals/settlement；
+- chaind 结算方向独立，幂等键 `(session,node,epoch,direction)`；reverse 需要
+  client-signed ReverseGrant；
+- `internal/chainadapter` 抽象 + LocalHTTPAdapter，tx id/status/timeout；
+- `internal/observer` 只有接口/签名报告，不参与结算。
+
+仍有限制：
+
+- L1 只证明接收进程接受；双签不能防双方合谋；sender countersign 不是发送前
+  pre-commitment；
+- ExitMeter 是 exit 自报；`Egress/Ingress` 是 TUN 本地收发，不是物理网卡/网站证明；
+- 反向只审计/结算，未与 forward 的 grant/claim 合并；
+- 没有 Merkle，只有 hash-chain payload commitment；
+- 没有 per-hop 匿名 tag 轮换；
+- Observer 网络/采样/质押未实现；
+- 一个进程仍一条 circuit。
 
 
 
@@ -410,11 +440,14 @@ registry/stake/settlement hash/amount；先 Base Sepolia/Arbitrum Sepolia。
 | `internal/transport` | UDP/TLS FrameConn、ECH、pin |
 | `internal/tun` | TUN 设备 |
 | `internal/usage` | grant/claim/settle |
-| `internal/linkmeter` | 逐链路 receipt 签名/校验/ledger |
+| `internal/linkmeter` | 双向 batch receipt/Flow/Session/审计 |
+| `internal/exitmeter` | Exit 四类本地计量 |
+| `internal/chainadapter` | 链适配器抽象 + local HTTP |
+| `internal/observer` | Observer 接口/报告，仅预留 |
 | `internal/torpath/selection.go` | AS/质押/在线/容量/reuseCap 约束 |
 | `cmd/asnode` | 单 share AS HTTP partial + DLEQ |
 | `cmd/verifier` | 独立 DKG/Neff/DLEQ/矩阵验证 |
-| `cmd/auditor` | grant/claim 锚定的链路审计 |
+| `cmd/auditor` | grant/claim + forward/reverse batch + exit meter 审计 |
 | `cmd/metercheck` | 独立验证三条链路 ledger |
 | `internal/vca` | 虚拟 CA |
 | `internal/chainstore` | chaind 状态/校验/持久化 |
@@ -466,7 +499,7 @@ go test ./...
 - TLS 只保护 client↔gateway；
 - relay 之间 UDP；
 - usage 结算仍只到 exit；逐链路 receipt 已有，但还没有用于逐跳付款；
-- 逐链路 receipt 是每帧一条，不是 batch/Merkle；
+- receipt 已升级为 batch；payload commitment 是 hash-chain，不是 Merkle；
 - 没有 cover traffic/抗流量分析；
 - 没有真链、没有真 USDC 结算；
 - 没有 CA 撤销/轮换（CA 视为完全安全）。

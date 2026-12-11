@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,11 +10,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"dvpn-sim/internal/chainadapter"
 	"dvpn-sim/internal/chainstore"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/usage"
@@ -38,23 +39,6 @@ func loadKey(path string) (ed25519.PrivateKey, error) {
 	return nil, fmt.Errorf("bad key length %d", len(raw))
 }
 
-func post(url string, v any, out any) error {
-	b, _ := json.Marshal(v)
-	resp, err := http.Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("chaind: %s: %s", resp.Status, strings.TrimSpace(string(body)))
-	}
-	if out != nil {
-		return json.Unmarshal(body, out)
-	}
-	return nil
-}
-
 // loadAuditorPin reads the mandatory auditor trust anchor: the hex-encoded
 // Ed25519 public key (the "<out>.pub" sidecar written by keygen).
 func loadAuditorPin(path string) (ed25519.PublicKey, error) {
@@ -73,112 +57,202 @@ func loadAuditorPin(path string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
-// verifyAuditForSettlement checks a report against the mandatory trust anchor
-// and against the exact client-signed grant / exit-signed claim pair. It
-// returns the report hash that is signed into the settlement and stored by
-// chaind. A nil pin is an error: the client must never fall back to trusting
-// the key embedded in the report.
-func verifyAuditForSettlement(report linkmeter.AuditReport, g usage.Grant, c usage.Claim, pin ed25519.PublicKey) (string, error) {
+// parseSettlementDirection accepts the CLI spellings and returns the canonical
+// FORWARD/REVERSE value understood by chaind and the audit report.
+func parseSettlementDirection(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "forward":
+		return chainstore.DirectionForward, nil
+	case "reverse":
+		return chainstore.DirectionReverse, nil
+	default:
+		return "", fmt.Errorf("unknown direction %q (want forward or reverse)", s)
+	}
+}
+
+// verifyAuditForSettlementDirection checks a report against the mandatory
+// trust anchor and against the exact client-signed grant / exit-signed claim
+// pair. It returns the report hash that is signed into the settlement and the
+// eligible bytes/packets for the requested direction.
+//
+// Forward uses the report's paid/total WireBytes (already anchored to the usage
+// grant and claim). Reverse uses the independently verified ReverseTotals and
+// additionally requires a client-signed ReverseGrant. Exit evidence, if the
+// auditor attached any, is validated by CheckConsistency but never changes the
+// paid amount.
+func verifyAuditForSettlementDirection(report linkmeter.AuditReport, g usage.Grant, c usage.Claim, pin ed25519.PublicKey, direction string, reverse *chainstore.ReverseGrant) (string, int64, int64, error) {
 	if len(pin) == 0 {
-		return "", errors.New("auditor public key pin is required; refusing to trust the report's embedded key")
+		return "", 0, 0, errors.New("auditor public key pin is required; refusing to trust the report's embedded key")
 	}
 	if err := report.Verify(pin); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	if err := report.CheckConsistency(); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	if report.Session != g.Session || report.Client != g.Client ||
 		report.Node != g.Node || report.Epoch != g.Epoch {
-		return "", fmt.Errorf("report session=%q client=%q node=%q epoch=%d, usage session=%q client=%q node=%q epoch=%d",
+		return "", 0, 0, fmt.Errorf("report session=%q client=%q node=%q epoch=%d, usage session=%q client=%q node=%q epoch=%d",
 			report.Session, report.Client, report.Node, report.Epoch,
 			g.Session, g.Client, g.Node, g.Epoch)
 	}
 	grantHash, err := usage.GrantHash(g)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	claimHash, err := usage.ClaimHash(c)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	if report.GrantHash != grantHash || report.ClaimHash != claimHash {
-		return "", fmt.Errorf("report grant_hash=%q claim_hash=%q, usage grant_hash=%q claim_hash=%q",
+		return "", 0, 0, fmt.Errorf("report grant_hash=%q claim_hash=%q, usage grant_hash=%q claim_hash=%q",
 			report.GrantHash, report.ClaimHash, grantHash, claimHash)
 	}
 	// Defense in depth: the report's endpoint keys must be the same receipt
 	// keys named in the signed grant/claim, not merely internally continuous.
 	if !bytes.Equal(report.Links[0].SenderPub, g.ReceiptPub) {
-		return "", fmt.Errorf("report L0 sender_pub=%x, grant receipt_pub=%x",
+		return "", 0, 0, fmt.Errorf("report L0 sender_pub=%x, grant receipt_pub=%x",
 			report.Links[0].SenderPub, g.ReceiptPub)
 	}
 	if !bytes.Equal(report.Links[2].ReceiverPub, c.ReceiptPub) {
-		return "", fmt.Errorf("report L2 receiver_pub=%x, claim receipt_pub=%x",
+		return "", 0, 0, fmt.Errorf("report L2 receiver_pub=%x, claim receipt_pub=%x",
 			report.Links[2].ReceiverPub, c.ReceiptPub)
 	}
 	// The audit boundary requires the grant and claim to describe exactly the
 	// same run; a truncated prefix of either is a mismatch, not a discount.
 	if g.Bytes != c.Bytes || g.Packets != c.Packets {
-		return "", fmt.Errorf("grant bytes=%d packets=%d != claim bytes=%d packets=%d",
+		return "", 0, 0, fmt.Errorf("grant bytes=%d packets=%d != claim bytes=%d packets=%d",
 			g.Bytes, g.Packets, c.Bytes, c.Packets)
-	}
-	paidBytes, paidPackets, _, err := usage.Settle(g, c, 1)
-	if err != nil {
-		return "", err
-	}
-	if report.PaidBytes != paidBytes || report.PaidPackets != paidPackets ||
-		report.Totals.Bytes != paidBytes || report.Totals.Packets != paidPackets {
-		return "", fmt.Errorf("report paid bytes=%d packets=%d totals bytes=%d packets=%d, usage paid bytes=%d packets=%d",
-			report.PaidBytes, report.PaidPackets, report.Totals.Bytes, report.Totals.Packets,
-			paidBytes, paidPackets)
 	}
 	hash, err := report.Hash()
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
-	return hash, nil
+
+	switch direction {
+	case chainstore.DirectionForward:
+		paidBytes, paidPackets, _, err := usage.Settle(g, c, 1)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		if report.PaidBytes != paidBytes || report.PaidPackets != paidPackets ||
+			report.Totals.Bytes != paidBytes || report.Totals.Packets != paidPackets {
+			return "", 0, 0, fmt.Errorf("report paid bytes=%d packets=%d totals bytes=%d packets=%d, usage paid bytes=%d packets=%d",
+				report.PaidBytes, report.PaidPackets, report.Totals.Bytes, report.Totals.Packets,
+				paidBytes, paidPackets)
+		}
+		return hash, paidBytes, paidPackets, nil
+	case chainstore.DirectionReverse:
+		if reverse == nil {
+			return "", 0, 0, fmt.Errorf("%w: reverse settlement requires -reverse-grant", chainstore.ErrReverseAuthRequired)
+		}
+		if err := chainstore.VerifyReverseGrant(*reverse); err != nil {
+			return "", 0, 0, err
+		}
+		if reverse.Session != g.Session || reverse.Client != g.Client ||
+			reverse.Node != g.Node || reverse.Epoch != g.Epoch {
+			return "", 0, 0, fmt.Errorf("%w: reverse grant session=%q client=%q node=%q epoch=%d",
+				chainstore.ErrReverseAuthMismatch,
+				reverse.Session, reverse.Client, reverse.Node, reverse.Epoch)
+		}
+		if report.ReverseTotals == nil || !report.ReverseTotals.Match {
+			return "", 0, 0, errors.New("report has no verified reverse totals; run the auditor with reverse ledgers")
+		}
+		if report.ReverseTotals.Bytes <= 0 || report.ReverseTotals.Packets <= 0 {
+			return "", 0, 0, fmt.Errorf("report reverse totals bytes=%d packets=%d",
+				report.ReverseTotals.Bytes, report.ReverseTotals.Packets)
+		}
+		if report.ReverseTotals.Bytes > reverse.Bytes || report.ReverseTotals.Packets > reverse.Packets {
+			return "", 0, 0, fmt.Errorf("%w: audited reverse bytes=%d packets=%d exceed authorization bytes=%d packets=%d",
+				chainstore.ErrReverseAuthMismatch,
+				report.ReverseTotals.Bytes, report.ReverseTotals.Packets,
+				reverse.Bytes, reverse.Packets)
+		}
+		return hash, report.ReverseTotals.Bytes, report.ReverseTotals.Packets, nil
+	default:
+		return "", 0, 0, fmt.Errorf("unknown settlement direction %q", direction)
+	}
 }
 
-// loadSettlementAudit reads the report and enforces the checks required before
-// a settlement is submitted. auditorPubPath is mandatory.
-func loadSettlementAudit(path, auditorPubPath string, g usage.Grant, c usage.Claim) (linkmeter.AuditReport, string, error) {
+// verifyAuditForSettlement is the forward-only compatibility wrapper.
+func verifyAuditForSettlement(report linkmeter.AuditReport, g usage.Grant, c usage.Claim, pin ed25519.PublicKey) (string, error) {
+	hash, _, _, err := verifyAuditForSettlementDirection(report, g, c, pin, chainstore.DirectionForward, nil)
+	return hash, err
+}
+
+// loadSettlementAuditForDirection reads the report and enforces the checks
+// required before a settlement is submitted.
+func loadSettlementAuditForDirection(path, auditorPubPath string, g usage.Grant, c usage.Claim, direction string, reverse *chainstore.ReverseGrant) (linkmeter.AuditReport, string, int64, int64, error) {
 	if auditorPubPath == "" {
-		return linkmeter.AuditReport{}, "", errors.New("-auditor-pub is required for settlement")
+		return linkmeter.AuditReport{}, "", 0, 0, errors.New("-auditor-pub is required for settlement")
 	}
 	pin, err := loadAuditorPin(auditorPubPath)
 	if err != nil {
-		return linkmeter.AuditReport{}, "", err
+		return linkmeter.AuditReport{}, "", 0, 0, err
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return linkmeter.AuditReport{}, "", fmt.Errorf("read audit report %q: %w", path, err)
+		return linkmeter.AuditReport{}, "", 0, 0, fmt.Errorf("read audit report %q: %w", path, err)
 	}
 	var report linkmeter.AuditReport
 	if err := json.Unmarshal(b, &report); err != nil {
-		return linkmeter.AuditReport{}, "", fmt.Errorf("decode audit report %q: %w", path, err)
+		return linkmeter.AuditReport{}, "", 0, 0, fmt.Errorf("decode audit report %q: %w", path, err)
 	}
-	hash, err := verifyAuditForSettlement(report, g, c, pin)
+	hash, paidBytes, paidPackets, err := verifyAuditForSettlementDirection(report, g, c, pin, direction, reverse)
 	if err != nil {
-		return linkmeter.AuditReport{}, "", err
+		return linkmeter.AuditReport{}, "", 0, 0, err
 	}
-	return report, hash, nil
+	return report, hash, paidBytes, paidPackets, nil
+}
+
+// loadSettlementAudit is the forward-only compatibility wrapper.
+func loadSettlementAudit(path, auditorPubPath string, g usage.Grant, c usage.Claim) (linkmeter.AuditReport, string, error) {
+	report, hash, _, _, err := loadSettlementAuditForDirection(path, auditorPubPath, g, c, chainstore.DirectionForward, nil)
+	return report, hash, err
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func main() {
-	cmd := flag.String("cmd", "", "keygen|register|settle|state")
+	cmd := flag.String("cmd", "", "keygen|register|stake|settle|state|reverse-grant")
 	url := flag.String("url", "http://127.0.0.1:18080", "chaind base URL")
 	key := flag.String("key", "", "Ed25519 key file (hex seed or private key)")
-	out := flag.String("out", "", "keygen output")
+	out := flag.String("out", "", "keygen/reverse-grant output")
 	node := flag.String("node", "", "node id")
 	endpoint := flag.String("endpoint", "", "node endpoint")
 	region := flag.String("region", "r1", "node region")
 	price := flag.Int64("price", 1, "node/client price per byte")
 	stake := flag.Int64("stake", 500, "node stake")
+	session := flag.String("session", "", "usage session id (reverse-grant)")
+	client := flag.String("client", "client", "client id (reverse-grant)")
+	epoch := flag.Int64("epoch", 1, "usage epoch (reverse-grant)")
+	bytesFlag := flag.Int64("bytes", 0, "authorized bytes (reverse-grant)")
+	packetsFlag := flag.Int64("packets", 0, "authorized packets (reverse-grant)")
 	grantPath := flag.String("grant", "", "usage grant JSON")
 	claimPath := flag.String("claim", "", "usage claim JSON")
 	auditPath := flag.String("audit", "", "signed auditor PASS report JSON (required for settle)")
 	auditorPubPath := flag.String("auditor-pub", "", "pinned auditor Ed25519 public key file (hex; required for settle)")
+	direction := flag.String("direction", "forward", "settlement direction: forward|reverse")
+	reverseGrantPath := flag.String("reverse-grant", "", "client-signed reverse authorization JSON (required for reverse settlement)")
 	flag.Parse()
+
+	var adapter chainadapter.ChainAdapter = chainadapter.NewLocalHTTPAdapter(*url)
+	wait := func(tx chainadapter.Transaction) (chainadapter.Transaction, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return adapter.WaitForTransaction(ctx, tx.ID)
+	}
 
 	switch *cmd {
 	case "keygen":
@@ -208,11 +282,63 @@ func main() {
 		}
 		req := chainstore.RegisterRequest{Node: *node, Endpoint: *endpoint, Region: *region, Price: *price, Stake: *stake}
 		chainstore.SignRegister(&req, priv)
-		var resp map[string]any
-		if err := post(*url+"/register", req, &resp); err != nil {
+		tx, err := adapter.RegisterNode(context.Background(), chainadapter.NodeRegistration{Register: req})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: register: %v\n", err)
+			os.Exit(1)
+		}
+		done, err := wait(tx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: register tx=%s status=%s: %v\n", done.ID, done.Status, err)
+			os.Exit(1)
+		}
+		fmt.Printf("register: node=%s endpoint=%s stake=%d price=%d tx=%s status=%s\n",
+			*node, *endpoint, *stake, *price, done.ID, done.Status)
+	case "stake":
+		priv, err := loadKey(*key)
+		if err != nil {
 			panic(err)
 		}
-		fmt.Printf("register: node=%s endpoint=%s stake=%d price=%d\n", *node, *endpoint, *stake, *price)
+		req := chainstore.StakeRequest{Node: *node, Stake: *stake}
+		chainstore.SignStake(&req, priv)
+		tx, err := adapter.UpdateStake(context.Background(), chainadapter.StakeUpdate{Stake: req})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: stake: %v\n", err)
+			os.Exit(1)
+		}
+		done, err := wait(tx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: stake tx=%s status=%s: %v\n", done.ID, done.Status, err)
+			os.Exit(1)
+		}
+		fmt.Printf("stake: node=%s stake=%d tx=%s status=%s\n", *node, *stake, done.ID, done.Status)
+	case "reverse-grant":
+		if *out == "" {
+			fmt.Fprintln(os.Stderr, "chainclient: reverse-grant requires -out")
+			os.Exit(2)
+		}
+		if *session == "" || *node == "" {
+			fmt.Fprintln(os.Stderr, "chainclient: reverse-grant requires -session and -node")
+			os.Exit(2)
+		}
+		priv, err := loadKey(*key)
+		if err != nil {
+			panic(err)
+		}
+		rg := chainstore.ReverseGrant{
+			Session: *session, Client: *client, Node: *node, Epoch: *epoch,
+			Bytes: *bytesFlag, Packets: *packetsFlag,
+		}
+		chainstore.SignReverseGrant(&rg, priv)
+		if err := writeJSON(*out, rg); err != nil {
+			panic(err)
+		}
+		hash, err := chainstore.ReverseGrantHash(rg)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("reverse-grant: session=%s client=%s node=%s epoch=%d bytes=%d packets=%d hash=%s out=%s\n",
+			rg.Session, rg.Client, rg.Node, rg.Epoch, rg.Bytes, rg.Packets, hash, *out)
 	case "settle":
 		if *auditPath == "" {
 			fmt.Fprintln(os.Stderr, "chainclient: settle requires -audit <signed auditor report.json>")
@@ -224,6 +350,11 @@ func main() {
 		}
 		if *auditorPubPath == "" {
 			fmt.Fprintln(os.Stderr, "chainclient: settle requires -auditor-pub <pinned auditor pubkey>")
+			os.Exit(2)
+		}
+		dir, err := parseSettlementDirection(*direction)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: %v\n", err)
 			os.Exit(2)
 		}
 		priv, err := loadKey(*key)
@@ -246,23 +377,51 @@ func main() {
 		if err := json.Unmarshal(cb, &c); err != nil {
 			panic(err)
 		}
-		paid, pkts, cost, err := usage.Settle(g, c, *price)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "chainclient: usage rejected: %v\n", err)
-			os.Exit(1)
-		}
 		if g.Bytes != c.Bytes || g.Packets != c.Packets {
 			fmt.Fprintf(os.Stderr, "chainclient: grant/claim totals differ: grant bytes=%d packets=%d, claim bytes=%d packets=%d\n",
 				g.Bytes, g.Packets, c.Bytes, c.Packets)
 			os.Exit(1)
 		}
-		// Independent check before submitting: the auditor report must be
-		// signed by the pinned key, describe exactly this grant/claim pair,
-		// and its paid/total bytes and packets must equal the settlement.
-		report, auditHash, err := loadSettlementAudit(*auditPath, *auditorPubPath, g, c)
+
+		var reverse *chainstore.ReverseGrant
+		if dir == chainstore.DirectionReverse {
+			if *reverseGrantPath == "" {
+				// This is the honest interface-only path: reverse service can
+				// be audited, but without a client-signed reverse authorization
+				// it must not be settled.
+				fmt.Printf("settle: direction=REVERSE NOT SETTLED: reverse authorization is missing (provide -reverse-grant signed by the client)\n")
+				os.Exit(3)
+			}
+			rb, err := os.ReadFile(*reverseGrantPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "chainclient: read reverse grant: %v\n", err)
+				os.Exit(1)
+			}
+			var rg chainstore.ReverseGrant
+			if err := json.Unmarshal(rb, &rg); err != nil {
+				fmt.Fprintf(os.Stderr, "chainclient: decode reverse grant: %v\n", err)
+				os.Exit(1)
+			}
+			if err := chainstore.VerifyReverseGrant(rg); err != nil {
+				fmt.Fprintf(os.Stderr, "chainclient: reverse grant rejected: %v\n", err)
+				os.Exit(1)
+			}
+			reverse = &rg
+		}
+
+		report, auditHash, paid, pkts, err := loadSettlementAuditForDirection(
+			*auditPath, *auditorPubPath, g, c, dir, reverse)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "chainclient: audit rejected: %v\n", err)
 			os.Exit(1)
+		}
+		if *price < 0 {
+			fmt.Fprintln(os.Stderr, "chainclient: negative price")
+			os.Exit(2)
+		}
+		if paid != 0 && *price > (int64(^uint64(0)>>1))/paid {
+			fmt.Fprintln(os.Stderr, "chainclient: amount overflow")
+			os.Exit(2)
 		}
 		grantHash, err := usage.GrantHash(g)
 		if err != nil {
@@ -274,26 +433,43 @@ func main() {
 		}
 		req := chainstore.SettleRequest{
 			Session: g.Session, Client: g.Client, Node: g.Node, Epoch: g.Epoch,
-			Bytes: paid, Packets: pkts, Amount: cost,
+			Direction: dir,
+			Bytes:     paid, Packets: pkts, Amount: paid * *price,
 			GrantHash: grantHash, ClaimHash: claimHash,
 			Audit: &report, AuditHash: auditHash,
 		}
-		chainstore.SignSettle(&req, priv)
-		var resp map[string]any
-		if err := post(*url+"/settle", req, &resp); err != nil {
-			panic(err)
+		if reverse != nil {
+			hash, err := chainstore.ReverseGrantHash(*reverse)
+			if err != nil {
+				panic(err)
+			}
+			req.ReverseGrant = reverse
+			req.ReverseGrantHash = hash
 		}
-		fmt.Printf("settle: node=%s epoch=%d paid_bytes=%d packets=%d amount=%d grant_hash=%s claim_hash=%s audit_hash=%s\n",
-			g.Node, g.Epoch, paid, pkts, cost, grantHash, claimHash, auditHash)
+		chainstore.SignSettle(&req, priv)
+		tx, err := adapter.SubmitSettlement(context.Background(), chainadapter.SettlementSubmission{Settlement: req})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: settle submit: %v\n", err)
+			os.Exit(1)
+		}
+		done, err := wait(tx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: settle tx=%s status=%s: %v\n", done.ID, done.Status, err)
+			os.Exit(1)
+		}
+		fmt.Printf("settle: direction=%s node=%s epoch=%d paid_bytes=%d packets=%d amount=%d grant_hash=%s claim_hash=%s audit_hash=%s tx=%s status=%s\n",
+			dir, g.Node, g.Epoch, paid, pkts, req.Amount, grantHash, claimHash, auditHash, done.ID, done.Status)
 	case "state":
-		resp, err := http.Get(*url + "/state")
+		state, err := adapter.GetState(context.Background())
 		if err != nil {
 			panic(err)
 		}
-		defer resp.Body.Close()
-		io.Copy(os.Stdout, resp.Body)
-		fmt.Println()
+		b, err := json.MarshalIndent(state, "", "  ")
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(string(b))
 	default:
-		panic("usage: -cmd keygen|register|settle|state")
+		panic("usage: -cmd keygen|register|stake|settle|state|reverse-grant")
 	}
 }

@@ -110,6 +110,24 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 		t.Fatalf("settle: status=%d body=%s", status, body)
 	}
 
+	// Settlement lookup is direction-aware: the forward record exists, the
+	// reverse key for the same session/node/epoch does not.
+	status, body := getJSON(t, srv.URL+"/settlement?session=session-1&node=exit-0&epoch=1&direction=FORWARD")
+	if status != http.StatusOK || !strings.Contains(string(body), `"status":"SETTLED"`) {
+		t.Fatalf("forward settlement status: status=%d body=%s", status, body)
+	}
+	status, body = getJSON(t, srv.URL+"/settlement?session=session-1&node=exit-0&epoch=1&direction=REVERSE")
+	if status != http.StatusOK || !strings.Contains(string(body), `"status":"NOT_FOUND"`) {
+		t.Fatalf("reverse settlement status: status=%d body=%s", status, body)
+	}
+
+	// The adapter's UpdateStake path is exposed and signed by the node key.
+	stake := chainstore.StakeRequest{Node: "exit-0", Stake: 800}
+	chainstore.SignStake(&stake, nodePriv)
+	if status, body := postJSON(t, srv.URL+"/stake", stake); status != http.StatusOK {
+		t.Fatalf("stake: status=%d body=%s", status, body)
+	}
+
 	bad := settle
 	bad.Epoch = 2
 	bad.Amount++
@@ -125,7 +143,7 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 		t.Fatalf("unknown node: status=%d body=%s", status, body)
 	}
 
-	status, body := getJSON(t, srv.URL+"/state")
+	status, body = getJSON(t, srv.URL+"/state")
 	if status != http.StatusOK {
 		t.Fatalf("state: status=%d body=%s", status, body)
 	}
@@ -137,7 +155,7 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 		t.Fatalf("decode state: %v\n%s", err, body)
 	}
 	if len(before.Nodes) != 1 || len(before.Settlements) != 1 ||
-		before.Paid != 4096 || before.Treasury != 500 ||
+		before.Paid != 4096 || before.Treasury != 800 ||
 		before.Nodes["exit-0"].Earned != 4096 {
 		t.Fatalf("unexpected live state: %+v", before)
 	}

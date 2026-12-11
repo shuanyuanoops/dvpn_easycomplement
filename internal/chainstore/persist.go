@@ -90,18 +90,29 @@ func normalize(st *State) error {
 	}
 
 	type settlementKey struct {
-		session string
-		node    string
-		epoch   int64
+		session   string
+		node      string
+		epoch     int64
+		direction string
 	}
 	seen := make(map[settlementKey]struct{}, len(st.Settlements))
-	seenAudit := make(map[string]struct{}, len(st.Settlements))
+	type auditKey struct {
+		hash      string
+		direction string
+	}
+	seenAudit := make(map[auditKey]struct{}, len(st.Settlements))
 	for i := range st.Settlements {
 		settlement := st.Settlements[i]
 		if settlement.Epoch <= 0 || settlement.Bytes < 0 ||
 			settlement.Packets < 0 || settlement.Amount < 0 {
 			return fmt.Errorf("settlement %d has an invalid epoch or negative field", i)
 		}
+		dir, err := NormalizeDirection(settlement.Direction)
+		if err != nil {
+			return fmt.Errorf("settlement %d: %w", i, err)
+		}
+		settlement.Direction = dir
+		st.Settlements[i] = settlement
 		if settlement.AuditHash != "" && !linkmeter.IsAuditHash(settlement.AuditHash) {
 			return fmt.Errorf("settlement %d has a malformed audit hash", i)
 		}
@@ -110,6 +121,9 @@ func normalize(st *State) error {
 		}
 		if settlement.ClaimHash != "" && !linkmeter.IsAuditHash(settlement.ClaimHash) {
 			return fmt.Errorf("settlement %d has a malformed claim hash", i)
+		}
+		if settlement.ReverseGrantHash != "" && !linkmeter.IsAuditHash(settlement.ReverseGrantHash) {
+			return fmt.Errorf("settlement %d has a malformed reverse grant hash", i)
 		}
 		node, ok := st.Nodes[settlement.Node]
 		if !ok {
@@ -122,17 +136,19 @@ func normalize(st *State) error {
 			return fmt.Errorf("settlement %d amount %d != bytes %d * node price %d",
 				i, settlement.Amount, settlement.Bytes, node.Price)
 		}
-		key := settlementKey{session: settlement.Session, node: settlement.Node, epoch: settlement.Epoch}
+		key := settlementKey{session: settlement.Session, node: settlement.Node,
+			epoch: settlement.Epoch, direction: dir}
 		if _, duplicate := seen[key]; duplicate {
-			return fmt.Errorf("duplicate settlement for session %q node %q epoch %d",
-				settlement.Session, settlement.Node, settlement.Epoch)
+			return fmt.Errorf("duplicate settlement for session %q node %q epoch %d direction %s",
+				settlement.Session, settlement.Node, settlement.Epoch, dir)
 		}
 		seen[key] = struct{}{}
 		if settlement.AuditHash != "" {
-			if _, duplicate := seenAudit[settlement.AuditHash]; duplicate {
-				return fmt.Errorf("settlement %d reuses audit hash %s", i, settlement.AuditHash)
+			ak := auditKey{hash: settlement.AuditHash, direction: dir}
+			if _, duplicate := seenAudit[ak]; duplicate {
+				return fmt.Errorf("settlement %d reuses audit hash %s direction %s", i, settlement.AuditHash, dir)
 			}
-			seenAudit[settlement.AuditHash] = struct{}{}
+			seenAudit[ak] = struct{}{}
 		}
 		node.Earned += settlement.Amount
 		st.Nodes[settlement.Node] = node

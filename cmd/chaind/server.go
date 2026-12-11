@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"dvpn-sim/internal/chainstore"
 )
@@ -52,6 +53,49 @@ func newMux(store *chainstore.Store) *http.ServeMux {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settlement": settlement})
+	})
+	mux.HandleFunc("/stake", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req chainstore.StakeRequest
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		node, err := store.UpdateStake(req)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": node})
+	})
+	mux.HandleFunc("/settlement", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		q := r.URL.Query()
+		session, node := q.Get("session"), q.Get("node")
+		if session == "" || node == "" {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("session and node are required"))
+			return
+		}
+		epoch, err := strconv.ParseInt(q.Get("epoch"), 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid epoch %q", q.Get("epoch")))
+			return
+		}
+		status, err := store.SettlementStatus(session, node, epoch, q.Get("direction"))
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"found":      status.Found,
+			"status":     status.Status,
+			"settlement": status.Settlement,
+		})
 	})
 	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodGet) {
@@ -114,6 +158,9 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		errors.Is(err, chainstore.ErrAuditRequired),
 		errors.Is(err, chainstore.ErrAuditMismatch),
 		errors.Is(err, chainstore.ErrInvalidEpoch),
+		errors.Is(err, chainstore.ErrInvalidDirection),
+		errors.Is(err, chainstore.ErrReverseAuthRequired),
+		errors.Is(err, chainstore.ErrReverseAuthMismatch),
 		errors.Is(err, chainstore.ErrAmountMismatch),
 		errors.Is(err, chainstore.ErrOverflow):
 		status = http.StatusBadRequest

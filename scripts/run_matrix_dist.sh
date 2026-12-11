@@ -180,6 +180,7 @@ for lbl in relay-a relay-b relay-c; do
       -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
       -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
       -usage-epoch "$USAGE_EPOCH" -usage-interval "$USAGE_INTERVAL" \
+      -exit-meter-out "$TMP/exit-meter.json" \
       > "$TMP/$lbl.log" 2>&1 &
   else
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun \
@@ -306,6 +307,9 @@ EXIT_PID="${RELAY_PID[$EXIT_LABEL]}"
 kill -TERM "$EXIT_PID" 2>/dev/null || true
 wait "$EXIT_PID" 2>/dev/null || true
 grep -q 'usage final claim' "$TMP/$EXIT_LABEL.log" || { echo 'exit did not write a final claim on SIGTERM'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
+[[ -s "$TMP/exit-meter.json" ]] || { echo 'exit meter file missing'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
+grep -q 'exit meter accepted_ip_forward=' "$TMP/$EXIT_LABEL.log" \
+  || { echo 'exit did not log final exit meter counters'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
 # Stop the two forwarding relays after their downstream receipt work is done.
 for lbl in "$POS0_LABEL" "$POS1_LABEL"; do
   pid="${RELAY_PID[$lbl]:-}"
@@ -392,10 +396,35 @@ bin/auditor -session "$USAGE_SESSION" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
   -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -reverse \
+  -exit-meter "$TMP/exit-meter.json" \
   -key "$TMP/auditor.key" -out "$TMP/audit.json"
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
   -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub"
+echo '== reverse settlement: explicit direction + client-signed reverse authorization =='
+REV_BYTES=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reverse_totals"]["bytes"])' "$TMP/audit.json")
+REV_PACKETS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reverse_totals"]["packets"])' "$TMP/audit.json")
+[[ "$REV_BYTES" -gt 0 && "$REV_PACKETS" -gt 0 ]] || { echo 'reverse totals missing'; exit 1; }
+# Without an authorization the client must say NOT SETTLED, not submit a
+# reverse settlement that the chain cannot properly authorize.
+set +e
+bin/chainclient -url http://127.0.0.1:18080 -cmd settle -direction reverse -key "$TMP/usage.key" \
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
+  -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub" \
+  > "$TMP/reverse-noauth.out" 2>&1
+REV_NOAUTH_RC=$?
+set -e
+[[ $REV_NOAUTH_RC -eq 3 ]] || { echo "reverse without authorization exit=$REV_NOAUTH_RC, want 3"; cat "$TMP/reverse-noauth.out"; exit 1; }
+grep -q 'NOT SETTLED' "$TMP/reverse-noauth.out" \
+  || { echo 'reverse no-auth path did not report NOT SETTLED'; cat "$TMP/reverse-noauth.out"; exit 1; }
+cat "$TMP/reverse-noauth.out"
+bin/chainclient -url http://127.0.0.1:18080 -cmd reverse-grant -key "$TMP/usage.key" \
+  -session "$USAGE_SESSION" -client client -node "$NODE" -epoch "$USAGE_EPOCH" \
+  -bytes "$REV_BYTES" -packets "$REV_PACKETS" -out "$TMP/reverse-grant.json"
+bin/chainclient -url http://127.0.0.1:18080 -cmd settle -direction reverse -key "$TMP/usage.key" \
+  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
+  -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub" \
+  -reverse-grant "$TMP/reverse-grant.json"
 bin/chainclient -url http://127.0.0.1:18080 -cmd state > "$TMP/chain-state.json"
 python3 - "$TMP/audit.json" <<'PY'
 import json, sys
@@ -403,10 +432,22 @@ r = json.load(open(sys.argv[1]))
 assert r["status"] == "PASS", r
 assert len(r["links"]) == 3 and len(r.get("reverse_links", [])) == 3, r
 assert r["reverse_totals"]["match"] is True, r
-print("audit: forward batches=%s reverse batches=%s reverse_bytes=%d" % (
+ev = r.get("exit_evidence", [])
+assert len(ev) == 1, ev
+assert ev[0]["status"] == "PASS", ev
+c = ev[0]["counters"]
+assert c["accepted_ip_forward"] > 0, ev
+assert c["accepted_ip_reverse"] > 0, ev
+assert c["ingress_bytes"] >= c["accepted_ip_reverse"], ev
+assert c["egress_bytes"] <= c["accepted_ip_forward"], ev
+# Exit evidence is separate: L1 totals must remain the wire-byte totals.
+assert r["totals"]["bytes"] == r["paid_bytes"], r
+print("audit: forward batches=%s reverse batches=%s reverse_bytes=%d exit_ip_fwd=%d exit_egress=%d exit_ip_rev=%d exit_ingress=%d" % (
     [l["batches"] for l in r["links"]],
     [l["batches"] for l in r["reverse_links"]],
-    r["reverse_totals"]["bytes"]))
+    r["reverse_totals"]["bytes"],
+    c["accepted_ip_forward"], c["egress_bytes"],
+    c["accepted_ip_reverse"], c["ingress_bytes"]))
 PY
 python3 - "$TMP/chain-state.json" "$NODE" <<'PY'
 import json,sys
@@ -414,7 +455,17 @@ st=json.load(open(sys.argv[1])); node=sys.argv[2]
 assert st["paid"] > 0, st
 assert node in st["nodes"], st
 assert any(s["node"]==node for s in st["settlements"]), st
-print("chain: node=%s paid=%d settlements=%d" % (node, st["paid"], len(st["settlements"])))
+dirs = {s.get("direction") for s in st["settlements"] if s["node"] == node}
+assert dirs >= {"FORWARD", "REVERSE"}, dirs
+# The chain stores reduced settlements, never raw receipts, audit bodies or
+# reverse authorizations.
+for s in st["settlements"]:
+    assert "audit" not in s and "reverse_grant" not in s and "payload" not in s, s
+forward = [s for s in st["settlements"] if s.get("direction") == "FORWARD"]
+reverse = [s for s in st["settlements"] if s.get("direction") == "REVERSE"]
+assert sum(s["amount"] for s in forward) == sum(s["bytes"] for s in forward), forward
+assert sum(s["amount"] for s in reverse) == sum(s["bytes"] for s in reverse), reverse
+print("chain: node=%s paid=%d settlements=%d directions=%s" % (node, st["paid"], len(st["settlements"]), sorted(dirs)))
 PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
