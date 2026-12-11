@@ -29,7 +29,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -50,6 +54,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "report-pub" {
+		return runReportPub(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("observer", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "127.0.0.1:8089", "HTTP listen address")
@@ -179,6 +186,90 @@ func run(args []string, stdout, stderr io.Writer) int {
 			emit(stderr, *observerID, key, store, collector.Collect(time.Now().UnixNano()))
 		}
 	}
+}
+
+// runReportPub derives the observer's Ed25519 public key from a signed report
+// JSONL file and checks that at least one valid OBSERVED window is present.
+//
+// This is the E2E trust-anchor bridge: the auditor is pinned with the key that
+// the observer actually signed reports with, never with a key read from the
+// observer's private-key file. Every report in the file must share that key and
+// verify (structure, sample hash, report hash, signature); a tampered or mixed
+// file fails. Verifying under the embedded key is only a self-consistency
+// check here; the auditor re-verifies against the pinned hex key, and an
+// observer report is never a settlement input.
+func runReportPub(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("observer report-pub", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonlPath := fs.String("jsonl", "", "signed observer report JSONL file (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *jsonlPath == "" {
+		fmt.Fprintln(stderr, "observer report-pub: -jsonl is required")
+		return 2
+	}
+	data, err := os.ReadFile(*jsonlPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "observer report-pub: read %s: %v\n", *jsonlPath, err)
+		return 1
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		fmt.Fprintf(stderr, "observer report-pub: %s contains no observer report\n", *jsonlPath)
+		return 1
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var reports []observer.Report
+	for {
+		var report observer.Report
+		if err := dec.Decode(&report); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			fmt.Fprintf(stderr, "observer report-pub: decode %s: %v\n", *jsonlPath, err)
+			return 1
+		}
+		reports = append(reports, report)
+	}
+	if len(reports) == 0 {
+		fmt.Fprintf(stderr, "observer report-pub: %s contains no observer report\n", *jsonlPath)
+		return 1
+	}
+	// Establish the single reported identity first. A file with reports from
+	// two keys cannot be pinned as one observer.
+	var pub ed25519.PublicKey
+	for i, report := range reports {
+		if len(report.ObserverPub) != ed25519.PublicKeySize {
+			fmt.Fprintf(stderr, "observer report-pub: report %d has no 32-byte observer_pub\n", i+1)
+			return 1
+		}
+		if pub == nil {
+			pub = ed25519.PublicKey(append([]byte(nil), report.ObserverPub...))
+			continue
+		}
+		if !bytes.Equal(pub, report.ObserverPub) {
+			fmt.Fprintf(stderr, "observer report-pub: report %d uses observer_pub %x, not %x\n",
+				i+1, report.ObserverPub, pub)
+			return 1
+		}
+	}
+	observed := 0
+	for i, report := range reports {
+		if err := report.Verify(pub); err != nil {
+			fmt.Fprintf(stderr, "observer report-pub: report %d does not verify: %v\n", i+1, err)
+			return 1
+		}
+		if report.Status == observer.StatusObserved {
+			observed++
+		}
+	}
+	if observed == 0 {
+		fmt.Fprintf(stderr, "observer report-pub: %s has no valid OBSERVED report (%d reports)\n", *jsonlPath, len(reports))
+		return 1
+	}
+	fmt.Fprintf(stdout, "observer_report: reports=%d valid=%d observed=%d pub=%s jsonl=%s\n",
+		len(reports), len(reports), observed, hex.EncodeToString(pub), *jsonlPath)
+	return 0
 }
 
 // emit builds, signs and stores the window reports. A failure to persist one

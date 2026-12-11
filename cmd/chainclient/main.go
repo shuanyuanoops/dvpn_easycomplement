@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -68,6 +69,33 @@ func parseSettlementDirection(s string) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown direction %q (want forward or reverse)", s)
 	}
+}
+
+// resolveAuditSummaryHash resolves the optional client-signed key-audit summary
+// reference for a settlement. -audit-summary carries a precomputed lowercase
+// 64-hex hash; -audit-summary-file reduces a summary evidence file to
+// SHA256(file bytes), so raw evidence is never submitted to chaind. The two
+// inputs are mutually exclusive, and an empty result means "no summary
+// binding" (optional for backward compatibility).
+func resolveAuditSummaryHash(summary, summaryFile string) (string, error) {
+	if summary != "" && summaryFile != "" {
+		return "", errors.New("-audit-summary and -audit-summary-file are mutually exclusive")
+	}
+	if summary != "" {
+		if !linkmeter.IsAuditHash(summary) {
+			return "", fmt.Errorf("-audit-summary must be 64 lowercase hex characters")
+		}
+		return summary, nil
+	}
+	if summaryFile != "" {
+		b, err := os.ReadFile(summaryFile)
+		if err != nil {
+			return "", fmt.Errorf("read audit summary file %q: %w", summaryFile, err)
+		}
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:]), nil
+	}
+	return "", nil
 }
 
 // verifyAuditForSettlementDirection checks a report against the mandatory
@@ -243,6 +271,8 @@ func main() {
 	claimPath := flag.String("claim", "", "usage claim JSON")
 	auditPath := flag.String("audit", "", "signed auditor PASS report JSON (required for settle)")
 	auditorPubPath := flag.String("auditor-pub", "", "pinned auditor Ed25519 public key file (hex; required for settle)")
+	auditSummary := flag.String("audit-summary", "", "optional key-audit summary SHA-256 (64 lowercase hex) bound into the signed settlement")
+	auditSummaryFile := flag.String("audit-summary-file", "", "optional audit summary file; SHA-256 of its bytes is bound into the signed settlement")
 	direction := flag.String("direction", "forward", "settlement direction: forward|reverse")
 	reverseGrantPath := flag.String("reverse-grant", "", "client-signed reverse authorization JSON (required for reverse settlement)")
 	flag.Parse()
@@ -357,6 +387,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "chainclient: %v\n", err)
 			os.Exit(2)
 		}
+		auditSummaryHash, err := resolveAuditSummaryHash(*auditSummary, *auditSummaryFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chainclient: %v\n", err)
+			os.Exit(2)
+		}
 		priv, err := loadKey(*key)
 		if err != nil {
 			panic(err)
@@ -437,6 +472,7 @@ func main() {
 			Bytes:     paid, Packets: pkts, Amount: paid * *price,
 			GrantHash: grantHash, ClaimHash: claimHash,
 			Audit: &report, AuditHash: auditHash,
+			AuditSummaryHash: auditSummaryHash,
 		}
 		if reverse != nil {
 			hash, err := chainstore.ReverseGrantHash(*reverse)
@@ -457,8 +493,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "chainclient: settle tx=%s status=%s: %v\n", done.ID, done.Status, err)
 			os.Exit(1)
 		}
-		fmt.Printf("settle: direction=%s node=%s epoch=%d paid_bytes=%d packets=%d amount=%d grant_hash=%s claim_hash=%s audit_hash=%s tx=%s status=%s\n",
-			dir, g.Node, g.Epoch, paid, pkts, req.Amount, grantHash, claimHash, auditHash, done.ID, done.Status)
+		fmt.Printf("settle: direction=%s node=%s epoch=%d paid_bytes=%d packets=%d amount=%d grant_hash=%s claim_hash=%s audit_hash=%s audit_summary_hash=%s tx=%s status=%s\n",
+			dir, g.Node, g.Epoch, paid, pkts, req.Amount, grantHash, claimHash, auditHash, auditSummaryHash, done.ID, done.Status)
 	case "state":
 		state, err := adapter.GetState(context.Background())
 		if err != nil {

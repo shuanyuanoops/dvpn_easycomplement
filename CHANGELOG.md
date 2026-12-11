@@ -1,3 +1,19 @@
+## [0.69.0] - 2026-12-11
+
+### Fixed
+- Open Manifest now registered before any data; open mode does not require/fabricate
+  a claim hash; final manifest registers claim/ranges at close.
+- Independent Observer is started in the main E2E after exit TUN and before HTTP;
+  its signed JSONL is pinned/verified by Auditor (`observer=OBSERVED`).
+- `audit_summary_hash` (evidence audit SHA256) is client-signed into
+  forward/reverse settlements and persisted by chaind.
+
+### Verified
+- ordering log `open_before_data=true`.
+- observer reports=32 observed=32, TUN forward bytes >0.
+- evidence CONSISTENT, observer OBSERVED, settlement still amount from L1/audit.
+- fixed/probabilistic padding and all prior tests pass.
+
 ## [0.68.0] - 2026-12-11
 
 ### Added

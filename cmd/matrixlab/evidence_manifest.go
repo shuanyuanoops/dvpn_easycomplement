@@ -8,11 +8,15 @@ package main
 //
 // Example:
 //
+// The claim does not exist yet when the session opens, so the open manifest is
+// created with -grant only: it carries the grant hash and no claim hash. The
+// final manifest is created after the data plane closes and requires -claim.
+//
 //	matrixlab evidence-manifest -priv client.json -matrix matrix.json -row 0 \
-//	  -session matrix -epoch 1 -grant grant.json -claim claim.json \
+//	  -session matrix -epoch 1 -grant grant.json \
 //	  -mode open -ttl 15m -out open-manifest.json
 //
-//	matrixlab evidence-manifest ... -mode final \
+//	matrixlab evidence-manifest ... -mode final -claim claim.json \
 //	  -l0 receipts-client.jsonl -l1 receipts-relay-a.jsonl -l2 receipts-relay-b.jsonl \
 //	  -r0 receipts-relay-a-rev.jsonl -r1 receipts-relay-b-rev.jsonl -r2 receipts-relay-c-rev.jsonl \
 //	  -out final-manifest.json
@@ -24,6 +28,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -47,7 +52,17 @@ type manifestMatrixView struct {
 }
 
 func evidenceManifest(args []string) {
-	fs := flag.NewFlagSet("evidence-manifest", flag.ExitOnError)
+	os.Exit(runEvidenceManifest(args, os.Stdout, os.Stderr))
+}
+
+// runEvidenceManifest implements the CLI and returns a process exit code. The
+// open manifest runs before any user data is sent, when the exit claim does not
+// exist yet: -claim is optional and the manifest deliberately carries an empty
+// claim hash. The final manifest runs after the data plane closes: -claim is
+// required and its hash is registered.
+func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("evidence-manifest", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	privPath := fs.String("priv", "", "client runtime JSON (contains receipt_priv; required)")
 	matrixPath := fs.String("matrix", "", "matrix JSON with receipt_pubs (required)")
 	row := fs.Int("row", 0, "matrix row index")
@@ -55,7 +70,7 @@ func evidenceManifest(args []string) {
 	flow := fs.String("flow", "", "flow id (default: session)")
 	epoch := fs.Int64("epoch", 0, "epoch (required)")
 	grantPath := fs.String("grant", "", "client usage grant JSON (required)")
-	claimPath := fs.String("claim", "", "exit usage claim JSON (required)")
+	claimPath := fs.String("claim", "", "exit usage claim JSON (required in final mode; optional in open mode)")
 	mode := fs.String("mode", "open", "open|final")
 	ttl := fs.Duration("ttl", 15*time.Minute, "evidence deadline, now + ttl, when -deadline is empty")
 	deadline := fs.String("deadline", "", "evidence deadline RFC3339Nano (overrides -ttl)")
@@ -67,11 +82,16 @@ func evidenceManifest(args []string) {
 	r1 := fs.String("r1", "", "reverse L1 ledger (optional, final mode)")
 	r2 := fs.String("r2", "", "reverse L2 ledger (optional, final mode)")
 	out := fs.String("out", "", "manifest JSON output (required)")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	fail := func(code int, format string, a ...any) int {
+		fmt.Fprintf(stderr, "matrixlab evidence-manifest: "+format+"\n", a...)
+		return code
+	}
 	if *privPath == "" || *matrixPath == "" || *session == "" || *epoch <= 0 ||
-		*grantPath == "" || *claimPath == "" || *out == "" {
-		fmt.Fprintln(os.Stderr, "matrixlab evidence-manifest: -priv -matrix -session -epoch -grant -claim -out are required")
-		os.Exit(2)
+		*grantPath == "" || *out == "" {
+		return fail(2, "-priv -matrix -session -epoch -grant -out are required")
 	}
 	if *flow == "" {
 		*flow = *session
@@ -82,53 +102,47 @@ func evidenceManifest(args []string) {
 	case "final":
 		final = true
 	default:
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: -mode must be open or final, got %q\n", *mode)
-		os.Exit(2)
+		return fail(2, "-mode must be open or final, got %q", *mode)
+	}
+	if final && *claimPath == "" {
+		return fail(2, "-claim is required in final mode; an open manifest has no claim hash")
 	}
 	clientKey, err := manifestClientKey(*privPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: %v\n", err)
-		os.Exit(1)
+		return fail(1, "%v", err)
 	}
 	mb, err := os.ReadFile(*matrixPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: read matrix: %v\n", err)
-		os.Exit(1)
+		return fail(1, "read matrix: %v", err)
 	}
 	var mv manifestMatrixView
 	if err := json.Unmarshal(mb, &mv); err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: decode matrix: %v\n", err)
-		os.Exit(1)
+		return fail(1, "decode matrix: %v", err)
 	}
 	if *row < 0 || *row >= len(mv.Rows) {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: row %d out of range (%d rows)\n", *row, len(mv.Rows))
-		os.Exit(2)
+		return fail(2, "row %d out of range (%d rows)", *row, len(mv.Rows))
 	}
 	entryPub := mv.Rows[*row].EntryPub
 	middlePub := mv.Rows[*row].MiddlePub
 	exitPub := mv.Rows[*row].ExitPub
 	entryRcpt, err := manifestReceiptPub(mv, entryPub)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: entry: %v\n", err)
-		os.Exit(1)
+		return fail(1, "entry: %v", err)
 	}
 	middleRcpt, err := manifestReceiptPub(mv, middlePub)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: middle: %v\n", err)
-		os.Exit(1)
+		return fail(1, "middle: %v", err)
 	}
 	exitRcpt, err := manifestReceiptPub(mv, exitPub)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: exit: %v\n", err)
-		os.Exit(1)
+		return fail(1, "exit: %v", err)
 	}
 	clientID := evidence.EncodeKey(clientKey.Pub)
 	entryID := evidence.EncodeKey(entryRcpt)
 	middleID := evidence.EncodeKey(middleRcpt)
 	exitID := evidence.EncodeKey(exitRcpt)
 	if clientID == entryID || entryID == middleID || middleID == exitID {
-		fmt.Fprintln(os.Stderr, "matrixlab evidence-manifest: degenerate matrix row (duplicate receipt keys)")
-		os.Exit(1)
+		return fail(1, "degenerate matrix row (duplicate receipt keys)")
 	}
 	links := []string{
 		linkmeter.LinkID(*session, 0), linkmeter.LinkID(*session, 1), linkmeter.LinkID(*session, 2),
@@ -142,20 +156,27 @@ func evidenceManifest(args []string) {
 		{LinkID: linkmeter.ReverseLinkID(*session, 1), Direction: evidence.DirectionReverse, SenderNodeID: middleID, ReceiverNodeID: entryID},
 		{LinkID: linkmeter.ReverseLinkID(*session, 0), Direction: evidence.DirectionReverse, SenderNodeID: entryID, ReceiverNodeID: clientID},
 	}
-	// Trusted client/exit identities are the grant/claim receipt keys. Refuse a
-	// matrix row that contradicts the signed usage documents.
-	grant, claim, grantHash, claimHash, err := loadManifestUsage(*grantPath, *claimPath, *session, *epoch)
+	// The grant is always available. The client receipt key in the grant must
+	// match the matrix row's client identity.
+	grant, grantHash, err := loadManifestGrant(*grantPath, *session, *epoch)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: %v\n", err)
-		os.Exit(1)
+		return fail(1, "%v", err)
 	}
 	if hex.EncodeToString(grant.ReceiptPub) != clientID {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: client receipt key %x != grant receipt key %x\n", clientKey.Pub, grant.ReceiptPub)
-		os.Exit(1)
+		return fail(1, "client receipt key %x != grant receipt key %x", clientKey.Pub, grant.ReceiptPub)
 	}
-	if hex.EncodeToString(claim.ReceiptPub) != exitID {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: matrix exit receipt key %s != claim receipt key %x\n", exitID, claim.ReceiptPub)
-		os.Exit(1)
+	// The claim exists only after close. In open mode it is ignored even if a
+	// path is supplied: the open manifest must not fabricate a claim hash.
+	claimHash := ""
+	if final {
+		claim, ch, err := loadManifestClaim(*claimPath, *session, *epoch)
+		if err != nil {
+			return fail(1, "%v", err)
+		}
+		if hex.EncodeToString(claim.ReceiptPub) != exitID {
+			return fail(1, "matrix exit receipt key %s != claim receipt key %x", exitID, claim.ReceiptPub)
+		}
+		claimHash = ch
 	}
 	now := time.Now().UTC()
 	created := now
@@ -163,16 +184,14 @@ func evidenceManifest(args []string) {
 	if *deadline != "" {
 		deadlineAt, err = time.Parse(time.RFC3339Nano, *deadline)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: -deadline: %v\n", err)
-			os.Exit(2)
+			return fail(2, "-deadline: %v", err)
 		}
 	}
 	var ranges []evidence.EvidenceRange
 	if final {
 		ranges, err = manifestRanges(*session, *flow, *epoch, [3]string{*l0, *l1, *l2}, [3]string{*r0, *r1, *r2})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: %v\n", err)
-			os.Exit(1)
+			return fail(1, "%v", err)
 		}
 	}
 	phase := "open"
@@ -206,19 +225,17 @@ func evidenceManifest(args []string) {
 		CreatedAt:             evidence.FormatTime(created),
 	}
 	if err := m.Sign(clientKey.Priv); err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: sign: %v\n", err)
-		os.Exit(1)
+		return fail(1, "sign: %v", err)
 	}
 	body, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: encode: %v\n", err)
-		os.Exit(1)
+		return fail(1, "encode: %v", err)
 	}
 	if err := os.WriteFile(*out, append(body, '\n'), 0o600); err != nil {
-		fmt.Fprintf(os.Stderr, "matrixlab evidence-manifest: write %s: %v\n", *out, err)
-		os.Exit(1)
+		return fail(1, "write %s: %v", *out, err)
 	}
-	fmt.Printf("manifest: %s out=%s\n", m.SummaryLine(), *out)
+	fmt.Fprintf(stdout, "manifest: %s out=%s\n", m.SummaryLine(), *out)
+	return 0
 }
 
 // manifestClientKey reads the client's Ed25519 receipt seed from either the
@@ -258,44 +275,54 @@ func manifestReceiptPub(mv manifestMatrixView, pub []byte) ([]byte, error) {
 	return nil, fmt.Errorf("no receipt_pub entry for matrix key %x", pub)
 }
 
-func loadManifestUsage(grantPath, claimPath, session string, epoch int64) (usage.Grant, usage.Claim, string, string, error) {
+func loadManifestGrant(grantPath, session string, epoch int64) (usage.Grant, string, error) {
 	var g usage.Grant
-	var c usage.Claim
 	gb, err := os.ReadFile(grantPath)
 	if err != nil {
-		return g, c, "", "", fmt.Errorf("read grant: %w", err)
+		return g, "", fmt.Errorf("read grant: %w", err)
 	}
 	if err := json.Unmarshal(gb, &g); err != nil {
-		return g, c, "", "", fmt.Errorf("decode grant: %w", err)
+		return g, "", fmt.Errorf("decode grant: %w", err)
 	}
 	if !usage.VerifyGrant(g) {
-		return g, c, "", "", fmt.Errorf("grant signature invalid")
+		return g, "", fmt.Errorf("grant signature invalid")
 	}
-	cb, err := os.ReadFile(claimPath)
-	if err != nil {
-		return g, c, "", "", fmt.Errorf("read claim: %w", err)
+	if g.Session != session {
+		return g, "", fmt.Errorf("grant session does not match -session")
 	}
-	if err := json.Unmarshal(cb, &c); err != nil {
-		return g, c, "", "", fmt.Errorf("decode claim: %w", err)
-	}
-	if !usage.VerifyClaim(c) {
-		return g, c, "", "", fmt.Errorf("claim signature invalid")
-	}
-	if g.Session != session || c.Session != session {
-		return g, c, "", "", fmt.Errorf("grant/claim session does not match -session")
-	}
-	if g.Epoch != epoch || c.Epoch != epoch {
-		return g, c, "", "", fmt.Errorf("grant/claim epoch does not match -epoch")
+	if g.Epoch != epoch {
+		return g, "", fmt.Errorf("grant epoch does not match -epoch")
 	}
 	gh, err := usage.GrantHash(g)
 	if err != nil {
-		return g, c, "", "", err
+		return g, "", err
+	}
+	return g, gh, nil
+}
+
+func loadManifestClaim(claimPath, session string, epoch int64) (usage.Claim, string, error) {
+	var c usage.Claim
+	cb, err := os.ReadFile(claimPath)
+	if err != nil {
+		return c, "", fmt.Errorf("read claim: %w", err)
+	}
+	if err := json.Unmarshal(cb, &c); err != nil {
+		return c, "", fmt.Errorf("decode claim: %w", err)
+	}
+	if !usage.VerifyClaim(c) {
+		return c, "", fmt.Errorf("claim signature invalid")
+	}
+	if c.Session != session {
+		return c, "", fmt.Errorf("claim session does not match -session")
+	}
+	if c.Epoch != epoch {
+		return c, "", fmt.Errorf("claim epoch does not match -epoch")
 	}
 	ch, err := usage.ClaimHash(c)
 	if err != nil {
-		return g, c, "", "", err
+		return c, "", err
 	}
-	return g, c, gh, ch, nil
+	return c, ch, nil
 }
 
 func parseEvidenceTypes(csv string) []evidence.EvidenceType {

@@ -1434,3 +1434,51 @@ func TestUploaderCloseDrainsQueue(t *testing.T) {
 		t.Fatalf("delivered=%d, want 5", got)
 	}
 }
+
+// TestOpenManifestHasNoClaimHash covers the pre-data registration point: the
+// exit claim does not exist when the open manifest is signed, so an open
+// manifest is valid with an empty claim hash and must not invent one.
+func TestOpenManifestHasNoClaimHash(t *testing.T) {
+	client, pos0, pos1, exit := newKey(t), newKey(t), newKey(t), newKey(t)
+	m := buildManifest(t, client, pos0, pos1, exit, false, nil, fixedNow().Add(30*time.Minute))
+	m.ClaimHash = ""
+	if err := m.Sign(client.Priv); err != nil {
+		t.Fatalf("open manifest without claim hash was rejected: %v", err)
+	}
+	if m.ClaimHash != "" {
+		t.Fatalf("open manifest claim_hash = %q, want empty", m.ClaimHash)
+	}
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"claim_hash":""`)) {
+		t.Fatalf("open manifest body does not carry an empty claim_hash: %s", body)
+	}
+	// The collector runs ParseEvidence on upload, so the open document must be
+	// accepted there too, not only by Manifest.Sign.
+	parsed, err := ParseEvidence(TypeManifest, body)
+	if err != nil {
+		t.Fatalf("collector rejected an open manifest without a claim hash: %v", err)
+	}
+	var got Manifest
+	if err := json.Unmarshal(parsed.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Final || got.ClaimHash != "" {
+		t.Fatalf("stored open manifest final=%v claim_hash=%q", got.Final, got.ClaimHash)
+	}
+}
+
+// TestFinalManifestRequiresClaimHash is the close-time counterpart: once a
+// manifest claims Final=true it must register the real claim hash.
+func TestFinalManifestRequiresClaimHash(t *testing.T) {
+	client, pos0, pos1, exit := newKey(t), newKey(t), newKey(t), newKey(t)
+	m := buildManifest(t, client, pos0, pos1, exit, true, nil, fixedNow().Add(30*time.Minute))
+	m.ClaimHash = ""
+	if err := m.Sign(client.Priv); err == nil {
+		t.Fatal("final manifest without a claim hash was signed")
+	} else if !strings.Contains(err.Error(), "claim_hash") {
+		t.Fatalf("final manifest error = %v, want a claim_hash error", err)
+	}
+}

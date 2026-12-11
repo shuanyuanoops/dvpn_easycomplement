@@ -9,12 +9,14 @@
 //
 // What is stored: relay registration (public key, endpoint, region, price,
 // stake), usage settlements (client/node ids, epoch, paid bytes/packets, amount,
-// grant/claim hashes, mandatory auditor report hash) and aggregate counters.
-// What is never accepted or stored: payload, target addresses, raw grant/claim
-// documents, raw audit reports or per-link ledgers, per-packet logs or
-// temporary keys. Every settlement must carry an auditor report; it is
-// verified against the provisioned trust anchor before acceptance and then
-// reduced to its single-use hash.
+// grant/claim hashes, mandatory auditor report hash, optional client-signed
+// audit summary hash) and aggregate counters. What is never accepted or stored:
+// payload, target addresses, raw grant/claim documents, raw audit reports or
+// per-link ledgers, raw audit summary evidence, per-packet logs or temporary
+// keys. Every settlement must carry an auditor report; it is verified against
+// the provisioned trust anchor before acceptance and then reduced to its
+// single-use hash. The audit summary hash is an independent, optional binding;
+// it never replaces the mandatory audit report hash.
 package chainstore
 
 import (
@@ -200,6 +202,12 @@ func ReverseGrantHash(g ReverseGrant) (string, error) {
 // message whenever it is non-empty, so it cannot be altered in transit. The
 // same report hash may be used once per direction; a second use in the same
 // direction is rejected.
+//
+// AuditSummaryHash is an optional, separately client-signed reference to the
+// key-audit summary. It is validated as lowercase 64-hex when present and
+// persisted verbatim; the summary evidence itself is never accepted on chain.
+// It is an additional binding, not a replacement for AuditHash: a settlement
+// still fails closed without a verified auditor report and matching AuditHash.
 type SettleRequest struct {
 	Session   string                 `json:"session"`
 	Client    string                 `json:"client"`
@@ -213,6 +221,9 @@ type SettleRequest struct {
 	ClaimHash string                 `json:"claim_hash"`
 	Audit     *linkmeter.AuditReport `json:"audit,omitempty"`
 	AuditHash string                 `json:"audit_hash,omitempty"`
+	// AuditSummaryHash is the optional SHA-256 of the key-audit summary. The
+	// raw summary is never submitted or persisted.
+	AuditSummaryHash string `json:"audit_summary_hash,omitempty"`
 	// ReverseGrant is the client-signed reverse-direction authorization. It is
 	// verified and reduced to ReverseGrantHash; the raw document is never
 	// persisted or put on chain.
@@ -236,9 +247,11 @@ type Node struct {
 }
 
 // Settlement is the persisted result of one accepted POST /settle. It stores
-// only hashes and aggregates, never the raw grant/claim, audit report or
-// payload. AuditHash is the report id (SHA-256 of the signed audit claim); the
-// per-link ledgers and the report body are not retained.
+// only hashes and aggregates, never the raw grant/claim, audit report, audit
+// summary evidence or payload. AuditHash is the report id (SHA-256 of the
+// signed audit claim); the per-link ledgers and the report body are not
+// retained. AuditSummaryHash is the optional client-signed key-audit summary
+// hash and is stored next to, not instead of, AuditHash.
 type Settlement struct {
 	Session   string `json:"session"`
 	Client    string `json:"client"`
@@ -251,6 +264,10 @@ type Settlement struct {
 	GrantHash string `json:"grant_hash"`
 	ClaimHash string `json:"claim_hash"`
 	AuditHash string `json:"audit_hash,omitempty"`
+	// AuditSummaryHash is the optional client-signed SHA-256 of the key-audit
+	// summary. It is independent of AuditHash and the raw summary is never
+	// persisted.
+	AuditSummaryHash string `json:"audit_summary_hash,omitempty"`
 	// ReverseGrantHash is present for reverse settlements; the raw grant is
 	// never persisted.
 	ReverseGrantHash string `json:"reverse_grant_hash,omitempty"`
@@ -344,16 +361,22 @@ func NormalizeDirection(s string) (string, error) {
 //	chaind-settle-v1|<session>|<client>|<node>|<epoch>|<bytes>|<packets>|<amount>|<grant_hash>|<claim_hash>|<hex pub>
 //
 // When AuditHash is non-empty it is appended as "|<hash>", so a client-signed
-// settlement cannot have its audit reference swapped. When Direction is
-// non-empty it is appended as "|direction=FORWARD|REVERSE", and a reverse
-// settlement also appends "|reverse_grant=<hash>". An empty direction produces
-// the historical message, keeping old signatures valid for forward-only stores.
+// settlement cannot have its audit reference swapped. When AuditSummaryHash is
+// non-empty it is appended as "|audit_summary=<hash>"; the explicit tag keeps
+// it distinct from AuditHash and binds the optional summary to the client
+// signature. When Direction is non-empty it is appended as
+// "|direction=FORWARD|REVERSE", and a reverse settlement also appends
+// "|reverse_grant=<hash>". An empty optional field produces the historical
+// message, keeping old signatures valid for forward-only stores.
 func SettleMessage(req SettleRequest) []byte {
 	msg := fmt.Sprintf("chaind-settle-v1|%s|%s|%s|%d|%d|%d|%d|%s|%s|%x",
 		req.Session, req.Client, req.Node, req.Epoch, req.Bytes, req.Packets,
 		req.Amount, req.GrantHash, req.ClaimHash, req.Pub)
 	if req.AuditHash != "" {
 		msg += "|" + req.AuditHash
+	}
+	if req.AuditSummaryHash != "" {
+		msg += "|audit_summary=" + req.AuditSummaryHash
 	}
 	if req.Direction != "" {
 		msg += "|direction=" + req.Direction
@@ -424,7 +447,10 @@ func (s *Store) Register(req RegisterRequest) (Node, error) {
 // settlement settles the report's verified reverse totals and additionally
 // requires a client-signed ReverseGrant. The amount is exactly eligible bytes
 // * node.Price. The report and reverse grant themselves are discarded; only
-// their hashes are stored. The amount is credited to the node's Earned counter.
+// their hashes are stored. An optional AuditSummaryHash is carried through to
+// the persisted Settlement only after shape validation and client signature
+// verification; it never substitutes for the mandatory audit report. The
+// amount is credited to the node's Earned counter.
 func (s *Store) Settle(req SettleRequest) (Settlement, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -490,6 +516,7 @@ func (s *Store) Settle(req SettleRequest) (Settlement, error) {
 		GrantHash:        req.GrantHash,
 		ClaimHash:        req.ClaimHash,
 		AuditHash:        auditHash,
+		AuditSummaryHash: req.AuditSummaryHash,
 		ReverseGrantHash: req.ReverseGrantHash,
 	}
 	node.Earned += req.Amount
@@ -777,6 +804,10 @@ func validateSettle(req SettleRequest) error {
 	}
 	if !linkmeter.IsAuditHash(req.GrantHash) || !linkmeter.IsAuditHash(req.ClaimHash) {
 		return fmt.Errorf("%w: grant_hash and claim_hash must be %d lowercase hex characters",
+			ErrInvalidRequest, 64)
+	}
+	if req.AuditSummaryHash != "" && !linkmeter.IsAuditHash(req.AuditSummaryHash) {
+		return fmt.Errorf("%w: audit_summary_hash must be %d lowercase hex characters",
 			ErrInvalidRequest, 64)
 	}
 	if len(req.Pub) != ed25519.PublicKeySize || len(req.Sig) != ed25519.SignatureSize {

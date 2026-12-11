@@ -270,8 +270,20 @@ func (m Manifest) validateStatic() error {
 	if m.SequencePolicy.StartSeq > 0 && m.SequencePolicy.StartSeq != 1 {
 		return fmt.Errorf("evidence: manifest sequence start_seq %d must be 1", m.SequencePolicy.StartSeq)
 	}
-	if !IsHash(m.GrantHash) || !IsHash(m.ClaimHash) {
-		return fmt.Errorf("evidence: manifest grant_hash/claim_hash must be hex SHA-256")
+	// The grant hash is always available: the client signs the grant before it
+	// sends data. The claim hash cannot be known when the open manifest is
+	// registered, so an open manifest must leave it empty rather than invent a
+	// value. A final manifest registers the actual claim and therefore requires
+	// a real claim hash.
+	if !IsHash(m.GrantHash) {
+		return fmt.Errorf("evidence: manifest grant_hash must be a hex SHA-256")
+	}
+	if m.Final {
+		if !IsHash(m.ClaimHash) {
+			return fmt.Errorf("evidence: final manifest claim_hash must be a hex SHA-256")
+		}
+	} else if m.ClaimHash != "" && !IsHash(m.ClaimHash) {
+		return fmt.Errorf("evidence: manifest claim_hash must be empty or a hex SHA-256")
 	}
 	created, err := ParseTime(m.CreatedAt)
 	if err != nil {

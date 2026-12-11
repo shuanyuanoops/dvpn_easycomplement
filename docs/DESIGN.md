@@ -400,20 +400,28 @@ paid = min(grant, claim)
 - Evidence Collector 是 Auditor 内部模块（`cmd/auditor serve`），接收节点签名的
   BatchReceipt/ExitMeter/SessionEvent/Manifest；应用层 Ed25519 请求签名、
   nonce/timestamp、RequestID 幂等、注册节点 pub 校验；JSONL 持久化。
-- Session Manifest：open 声明预期节点/六条方向链路/映射/grant-claim hash/截止；
-  final 登记实际范围；Auditor 用它判断缺失。
+- Session Manifest：**open 在发数据前**登记（grant hash、预期节点/六条方向链路/
+  映射/截止；claim hash 为空），发 Session START，然后才发数据；final 在关闭时
+  登记 claim hash 和实际范围；Auditor 用它判断缺失。
 - Auditor 输出 `CONSISTENT/INCOMPLETE/CONFLICT/UNVERIFIED`，不是 PASS；
   `settlement_eligible=false`。
 - Independent Observer（`cmd/observer`）独立进程，读 Exit TUN 和公网接口的
   sysfs kernel counters，按窗口生成签名报告；两个观测点分开，不混加。
+- 主脚本会在 exit TUN 建立后、HTTP 前启动 Observer，报告经
+  `-observer-report`/`-observer-pub` 进入 Auditor；evidence audit 显示
+  `observer=OBSERVED`。
 - Auditor 用 `-observer-pub` pin 验 ObserverReport；报告只进入证据审计 findings，
   不改变结算金额/资格。
+- 关键审计摘要：`audit_summary_hash`（evidence-audit 文件 SHA256）作为
+  client-signed 字段进入 forward/reverse settlement，chaind 持久化；原始证据不上链。
 
 限制：
 
 - Collector 只验证节点提交的证据，不是独立观测；节点不交就看不到。
 - Observer 是 sysfs 接口级计数，不是包捕获；不能关联到 session，也不证明网站收到。
 - 没有 TLS/HTTPS 监听；应用层签名认证；部署时需在前面加 TLS。
+- Observer 的 public 接口在 netns 测试里用 `lo`，真实部署应换真实 egress；
+  Observer 仍是接口级、无 session 关联。
 - Observer 离线不影响转发/结算；Observer 报告不是结算输入。
 
 

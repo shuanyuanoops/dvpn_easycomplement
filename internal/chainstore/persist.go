@@ -116,6 +116,9 @@ func normalize(st *State) error {
 		if settlement.AuditHash != "" && !linkmeter.IsAuditHash(settlement.AuditHash) {
 			return fmt.Errorf("settlement %d has a malformed audit hash", i)
 		}
+		if settlement.AuditSummaryHash != "" && !linkmeter.IsAuditHash(settlement.AuditSummaryHash) {
+			return fmt.Errorf("settlement %d has a malformed audit summary hash", i)
+		}
 		if settlement.GrantHash != "" && !linkmeter.IsAuditHash(settlement.GrantHash) {
 			return fmt.Errorf("settlement %d has a malformed grant hash", i)
 		}
