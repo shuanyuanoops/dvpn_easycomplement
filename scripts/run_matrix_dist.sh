@@ -53,6 +53,7 @@ go build -o bin/chainclient ./cmd/chainclient
 go build -o bin/asnode ./cmd/asnode
 go build -o bin/verifier ./cmd/verifier
 go build -o bin/auditor ./cmd/auditor
+go build -o bin/evidence-uploader ./cmd/evidence-uploader
 go build -o bin/dkgd ./cmd/dkgd
 go build -o bin/dkgctl ./cmd/dkgctl
 go build -o bin/dkgexport ./cmd/dkgexport
@@ -426,12 +427,102 @@ NODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node"])'
 bin/chainclient -url http://127.0.0.1:18080 -cmd keygen -out "$TMP/exit-chain.key" >/dev/null
 bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.key" \
   -node "$NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
+# ---- Stage-1 evidence collection (auditor-internal module) ----
+# The data plane never imports internal/evidence; the uploader is a separate
+# process. DVPN_EVIDENCE=0 skips only this stage.
+EVIDENCE_ARGS=()
+EVIDENCE_DIR="$TMP/evidence"
+if [[ "${DVPN_EVIDENCE:-1}" == "1" ]]; then
+  echo '== evidence collection: collector, signed manifests, best-effort uploads =='
+  EVIDENCE_PORT="${DVPN_EVIDENCE_PORT:-19190}"
+  rm -rf "$EVIDENCE_DIR"; mkdir -p "$EVIDENCE_DIR/data"
+  bin/evidence-uploader registry -out "$EVIDENCE_DIR/nodes.json" \
+    -participant "client:$TMP/client.json" \
+    -participant "relay:$TMP/$POS0_LABEL.json" \
+    -participant "relay:$TMP/$POS1_LABEL.json" \
+    -participant "exit:$TMP/$EXIT_LABEL.json"
+  bin/auditor serve -listen "127.0.0.1:$EVIDENCE_PORT" -data "$EVIDENCE_DIR/data" \
+    -nodes "$EVIDENCE_DIR/nodes.json" > "$EVIDENCE_DIR/collector.log" 2>&1 & PIDS+=($!)
+  for _ in $(seq 1 50); do
+    curl -sf "http://127.0.0.1:$EVIDENCE_PORT/healthz" >/dev/null 2>&1 && break
+    sleep .1
+  done
+  curl -sf "http://127.0.0.1:$EVIDENCE_PORT/healthz" >/dev/null \
+    || { echo 'evidence collector did not start'; cat "$EVIDENCE_DIR/collector.log"; exit 1; }
+  cat "$EVIDENCE_DIR/collector.log"
+  # Open manifest: expected nodes/links/directions and a deadline, no invented
+  # batch count. Final manifest: actual sequence ranges registered at close.
+  bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
+    -mode open -ttl 30m -out "$EVIDENCE_DIR/open-manifest.json"
+  bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
+    -mode final -ttl 30m \
+    -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
+    -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
+    -out "$EVIDENCE_DIR/final-manifest.json"
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -kind manifest -file "$EVIDENCE_DIR/open-manifest.json" -require-all
+  bin/evidence-uploader event -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" -event START \
+    -out "$EVIDENCE_DIR/session-start.json"
+  bin/evidence-uploader event -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" -event CLOSE \
+    -out "$EVIDENCE_DIR/session-close.json"
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -kind receipt -file "$TMP/receipts-client.jsonl" -require-all
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/$POS0_LABEL.json" \
+    -kind receipt -file "$TMP/receipts-$POS0_LABEL.jsonl" -file "$TMP/receipts-$POS0_LABEL-rev.jsonl" -require-all
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/$POS1_LABEL.json" \
+    -kind receipt -file "$TMP/receipts-$POS1_LABEL.jsonl" -file "$TMP/receipts-$POS1_LABEL-rev.jsonl" -require-all
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/$EXIT_LABEL.json" \
+    -kind receipt -file "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -require-all
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/$EXIT_LABEL.json" \
+    -kind exit-meter -file "$TMP/exit-meter.json" -require-all
+  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -kind manifest -file "$EVIDENCE_DIR/final-manifest.json" -require-all
+  bin/evidence-uploader query -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
+    -session "$USAGE_SESSION" -out "$EVIDENCE_DIR/view.json"
+  python3 - "$EVIDENCE_DIR/view.json" <<'PYEVID'
+import json, sys
+v = json.load(open(sys.argv[1]))
+print("evidence query: counts=%s conflicts=%d" % (v["counts"], len(v.get("conflicts", []))))
+assert v["counts"]["receipts"] > 0, v
+assert v["counts"]["exit_meters"] == 1, v
+assert v["counts"]["session_events"] == 2, v
+assert v["counts"]["manifests"] == 2, v
+assert not v.get("conflicts"), v
+PYEVID
+  EVIDENCE_ARGS=(-evidence-dir "$EVIDENCE_DIR/data" -manifest "$EVIDENCE_DIR/final-manifest.json" \
+    -evidence-out "$EVIDENCE_DIR/evidence-audit.json" -evidence-require-final)
+fi
 bin/auditor -session "$USAGE_SESSION" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
   -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -reverse \
   -exit-meter "$TMP/exit-meter.json" \
-  -key "$TMP/auditor.key" -out "$TMP/audit.json"
+  -key "$TMP/auditor.key" -out "$TMP/audit.json" "${EVIDENCE_ARGS[@]}"
+if [[ "${DVPN_EVIDENCE:-1}" == "1" ]]; then
+  python3 - "$EVIDENCE_DIR/evidence-audit.json" <<'PYEVID2'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print("evidence audit: status=%s expected=%d received=%d missing=%d late=%d conflicts=%d settlement_eligible=%s" % (
+    r["status"], r["expected_evidence_count"], r["received_evidence_count"],
+    r["missing_evidence_count"], r["late_evidence_count"], r["conflict_count"],
+    r["settlement_eligible"]))
+assert r["status"] == "CONSISTENT", r
+assert r["settlement_eligible"] is False, r
+assert r["missing_evidence_count"] == 0, r
+assert r["late_evidence_count"] == 0, r
+assert r["conflict_count"] == 0, r
+assert r["receipt_batches"] >= 6, r
+assert r["exit_meters"] == 1, r
+assert r["session_events"] == 2, r
+assert r["auditor_sig"], r
+PYEVID2
+fi
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
   -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub"

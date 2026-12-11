@@ -54,6 +54,14 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve":
+			return runServe(args[1:], stdout, stderr)
+		case "audit-evidence":
+			return runAuditEvidence(args[1:], stdout, stderr)
+		}
+	}
 	fs := flag.NewFlagSet("auditor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	session := fs.String("session", "", "run session used in link_id = session/position; must match the grant when set")
@@ -71,6 +79,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	out := fs.String("out", "", "signed audit report JSON output")
 	var exitMeterPaths stringList
 	fs.Var(&exitMeterPaths, "exit-meter", "signed exit-meter JSON file (repeatable; separate evidence, never an L1 total)")
+	evidenceDir := fs.String("evidence-dir", "", "collector store directory; enables the separate evidence audit")
+	evidenceManifest := fs.String("manifest", "", "explicit manifest JSON (default: select final/open from the evidence store)")
+	evidenceOut := fs.String("evidence-out", "", "signed evidence-audit report output (required with evidence flags)")
+	evidenceRequireFinal := fs.Bool("evidence-require-final", false, "require a final session evidence manifest")
+	var observerPaths stringList
+	fs.Var(&observerPaths, "observer-report", "observer report file; hashed only (observer evaluation is out of scope)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -179,6 +193,37 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	report := linkmeter.VerifyLedgersWithExit(anchors, paths, exitRecords, timeNow())
+	evidenceCode := 0
+	if *evidenceDir != "" || *evidenceManifest != "" {
+		if *evidenceOut == "" {
+			fmt.Fprintln(stderr, "auditor: -evidence-out is required when evidence flags are set")
+			return 2
+		}
+		observerHashes, err := hashObserverReports(observerPaths)
+		if err != nil {
+			fmt.Fprintf(stderr, "auditor: %v\n", err)
+			return 1
+		}
+		cfg := evidenceAuditConfig{
+			Session: runSession, Flow: flowID, Epoch: grant.Epoch,
+			DataDir: *evidenceDir, ManifestPath: *evidenceManifest, OutPath: *evidenceOut,
+			GrantHash: grantHash, ClaimHash: claimHash,
+			ClientKey: grant.ReceiptPub, ExitKey: claim.ReceiptPub,
+			ForwardL1Bytes: report.Totals.Bytes,
+			RequireFinal:   *evidenceRequireFinal,
+			ObserverHashes: observerHashes,
+			Key:            key,
+		}
+		if report.ReverseTotals != nil {
+			cfg.ReverseL1Bytes = report.ReverseTotals.Bytes
+			cfg.ReverseChecked = true
+		}
+		var code int
+		code, _ = runEvidenceAuditCore(cfg, stdout, stderr)
+		if code != 0 {
+			evidenceCode = code
+		}
+	}
 	if err := report.Sign(key.Priv); err != nil {
 		fmt.Fprintf(stderr, "auditor: sign report: %v\n", err)
 		return 2
@@ -243,6 +288,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if report.Status != linkmeter.AuditPass {
 		fmt.Fprintf(stderr, "auditor: FAIL (signed report written to %s)\n", *out)
 		return 1
+	}
+	if evidenceCode != 0 {
+		fmt.Fprintf(stderr, "auditor: evidence audit is not CONSISTENT (exit=%d, settlement report unchanged)\n", evidenceCode)
+		return evidenceCode
 	}
 	return 0
 }

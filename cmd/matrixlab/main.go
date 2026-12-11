@@ -38,7 +38,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matrixlab init|dkg|publish|tuple|resolve|as-share|relay|client ...")
+		log.Fatal("usage: matrixlab init|dkg|publish|tuple|resolve|as-share|evidence-manifest|relay|client ...")
 	}
 	switch os.Args[1] {
 	case "relay":
@@ -57,6 +57,8 @@ func main() {
 		makeTuple(os.Args[2:])
 	case "resolve":
 		resolve(os.Args[2:])
+	case "evidence-manifest":
+		evidenceManifest(os.Args[2:])
 	default:
 		log.Fatalf("unknown mode %q", os.Args[1])
 	}
