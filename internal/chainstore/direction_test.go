@@ -76,7 +76,7 @@ func reverseReportFor(t *testing.T, req chainstore.SettleRequest, auditorPriv ed
 // reverseRequest builds a reverse settlement request with a signed
 // authorization and a reverse-aware audit report. It signs the request last so
 // every field (including the audit hash and reverse grant hash) is covered.
-func reverseRequest(t *testing.T, clientPriv ed25519.PrivateKey, auditorPriv ed25519.PrivateKey, node string, epoch int64, capBytes, capPackets int64) chainstore.SettleRequest {
+func reverseRequest(t *testing.T, store *chainstore.Store, clientPriv ed25519.PrivateKey, auditorPriv ed25519.PrivateKey, node string, epoch int64, capBytes, capPackets int64) chainstore.SettleRequest {
 	t.Helper()
 	req := settleRequest(clientPriv, node, epoch)
 	req.Direction = chainstore.DirectionReverse
@@ -90,6 +90,7 @@ func reverseRequest(t *testing.T, clientPriv ed25519.PrivateKey, auditorPriv ed2
 		t.Fatal(err)
 	}
 	req.ReverseGrantHash = hash
+	prepareLegacyGrant(t, store, &req, clientPriv)
 	report, auditHash := reverseReportFor(t, req, auditorPriv)
 	req.Audit, req.AuditHash = report, auditHash
 	chainstore.SignSettle(&req, clientPriv)
@@ -105,12 +106,12 @@ func TestSettleDirectionIsPartOfIdempotencyKey(t *testing.T) {
 	_, clientPriv := newKey(t)
 
 	forward := settleRequest(clientPriv, "exit-0", 3)
-	attachAudit(t, &forward, clientPriv, auditorPriv)
+	attachAudit(t, store, &forward, clientPriv, auditorPriv)
 	if _, err := store.Settle(forward); err != nil {
 		t.Fatalf("forward settle: %v", err)
 	}
 
-	reverse := reverseRequest(t, clientPriv, auditorPriv, "exit-0", 3, 4096, 32)
+	reverse := reverseRequest(t, store, clientPriv, auditorPriv, "exit-0", 3, 4096, 32)
 	if _, err := store.Settle(reverse); err != nil {
 		t.Fatalf("reverse settle with its own authorization: %v", err)
 	}
@@ -128,7 +129,7 @@ func TestSettleDirectionIsPartOfIdempotencyKey(t *testing.T) {
 
 	// A second reverse settlement is a duplicate even with a fresh report and
 	// a fresh authorization.
-	again := reverseRequest(t, clientPriv, auditorPriv, "exit-0", 3, 4096, 32)
+	again := reverseRequest(t, store, clientPriv, auditorPriv, "exit-0", 3, 4096, 32)
 	if _, err := store.Settle(again); !errors.Is(err, chainstore.ErrDuplicateEpoch) {
 		t.Fatalf("duplicate reverse error=%v, want ErrDuplicateEpoch", err)
 	}
@@ -167,7 +168,7 @@ func TestReverseSettlementOverAuthorizationCapIsRejected(t *testing.T) {
 	_, clientPriv := newKey(t)
 
 	// The settlement is for 2048 bytes but the client authorized only 1000.
-	req := reverseRequest(t, clientPriv, auditorPriv, "exit-0", 1, 1000, 32)
+	req := reverseRequest(t, store, clientPriv, auditorPriv, "exit-0", 1, 1000, 32)
 	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrReverseAuthMismatch) {
 		t.Fatalf("over-cap reverse error=%v, want ErrReverseAuthMismatch", err)
 	}
@@ -182,7 +183,7 @@ func TestForwardSettlementRejectsReverseAuthorization(t *testing.T) {
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
 	req.ReverseGrant = &chainstore.ReverseGrant{Session: req.Session, Client: req.Client, Node: req.Node, Epoch: req.Epoch, Bytes: 1, Packets: 1}
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrInvalidRequest) {
 		t.Fatalf("forward with reverse auth error=%v, want ErrInvalidRequest", err)
 	}
@@ -201,11 +202,11 @@ func TestSettlementsPersistPerDirectionAcrossRestart(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	forward := settleRequest(clientPriv, "exit-0", 9)
-	attachAudit(t, &forward, clientPriv, auditorPriv)
+	attachAudit(t, store, &forward, clientPriv, auditorPriv)
 	if _, err := store.Settle(forward); err != nil {
 		t.Fatalf("forward: %v", err)
 	}
-	reverse := reverseRequest(t, clientPriv, auditorPriv, "exit-0", 9, 4096, 32)
+	reverse := reverseRequest(t, store, clientPriv, auditorPriv, "exit-0", 9, 4096, 32)
 	if _, err := store.Settle(reverse); err != nil {
 		t.Fatalf("reverse: %v", err)
 	}
@@ -237,7 +238,7 @@ func TestSettlementStatusAndUpdateStake(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); err != nil {
 		t.Fatal(err)
 	}

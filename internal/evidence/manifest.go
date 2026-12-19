@@ -17,7 +17,7 @@ import (
 // registered only when the session closes, in a separate final manifest.
 //
 // The manifest is deliberately not a settlement document. It never contains an
-// amount, a batch count known in advance, or an observer verdict.
+// amount or a batch count known in advance.
 
 // ManifestVersion is the manifest schema version.
 const ManifestVersion = 1
@@ -71,6 +71,16 @@ type EvidenceRange struct {
 	LastSeq   uint64 `json:"last_seq"`
 }
 
+// GrantRef records one pre-session client grant for a node/link/direction. The
+// open manifest must name every grant the session will spend; the singular
+// GrantHash field is kept for the legacy exit grant and backward compatibility.
+type GrantRef struct {
+	Node      string `json:"node"`
+	Link      string `json:"link"`
+	Direction string `json:"direction"`
+	GrantHash string `json:"grant_hash"`
+}
+
 // Manifest is the signed expected-evidence declaration for one session/epoch.
 //
 // Open manifest: expected nodes/links/directions/mapping + deadline, no actual
@@ -91,13 +101,15 @@ type Manifest struct {
 	SenderReceiverMapping []LinkMapping  `json:"sender_receiver_mapping"`
 	SequencePolicy        SequencePolicy `json:"sequence_policy"`
 
-	// ExpectedEvidenceTypes is an optional explicit list. Empty means:
-	// BatchReceipt for every expected link/direction, plus ExitMeter when an
-	// expected node has role "exit".
+	// ExpectedEvidenceTypes is an optional explicit list. Empty means
+	// BatchReceipt for every expected link/direction.
 	ExpectedEvidenceTypes []EvidenceType `json:"expected_evidence_types,omitempty"`
 
 	GrantHash string `json:"grant_hash"`
 	ClaimHash string `json:"claim_hash"`
+	// GrantRefs names every pre-session grant (one per node/link/direction).
+	// The singular GrantHash above is still required for the legacy exit grant.
+	GrantRefs []GrantRef `json:"grant_refs,omitempty"`
 
 	EvidenceDeadline string          `json:"evidence_deadline"`
 	ActualRanges     []EvidenceRange `json:"actual_ranges,omitempty"`
@@ -151,9 +163,9 @@ func (m Manifest) ExpectedPairs() []LinkMapping {
 }
 
 // ExpectedTypes returns the explicit expected evidence types or the default:
-// receipts always, exit meters when an exit role is expected. Session events are
-// only required when explicitly listed, so an external manifest cannot fail a
-// run just because the collector did not receive an optional event.
+// receipts for every expected link/direction. Session events are only required
+// when explicitly listed, so an external manifest cannot fail a run just because
+// the collector did not receive an optional event.
 func (m Manifest) ExpectedTypes() map[EvidenceType]bool {
 	out := map[EvidenceType]bool{}
 	if len(m.ExpectedEvidenceTypes) > 0 {
@@ -163,9 +175,6 @@ func (m Manifest) ExpectedTypes() map[EvidenceType]bool {
 		return out
 	}
 	out[TypeBatchReceipt] = true
-	if m.HasNodeRole("exit") {
-		out[TypeExitMeter] = true
-	}
 	return out
 }
 
@@ -277,6 +286,29 @@ func (m Manifest) validateStatic() error {
 	// a real claim hash.
 	if !IsHash(m.GrantHash) {
 		return fmt.Errorf("evidence: manifest grant_hash must be a hex SHA-256")
+	}
+	seenGrantRef := map[string]bool{}
+	for i, ref := range m.GrantRefs {
+		if ref.Node == "" || ref.Link == "" || ref.Direction == "" {
+			return fmt.Errorf("evidence: grant_ref %d is missing node/link/direction", i)
+		}
+		if !seenNode[ref.Node] {
+			return fmt.Errorf("evidence: grant_ref %d names unknown node %q", i, ref.Node)
+		}
+		if !seenLink[ref.Link] {
+			return fmt.Errorf("evidence: grant_ref %d names unknown link %q", i, ref.Link)
+		}
+		if !seenDir[ref.Direction] {
+			return fmt.Errorf("evidence: grant_ref %d names unknown direction %q", i, ref.Direction)
+		}
+		if !IsHash(ref.GrantHash) {
+			return fmt.Errorf("evidence: grant_ref %d grant_hash is not a hex SHA-256", i)
+		}
+		key := ref.Node + "\x00" + ref.Link + "\x00" + ref.Direction
+		if seenGrantRef[key] {
+			return fmt.Errorf("evidence: manifest repeats grant_ref for %s/%s/%s", ref.Node, ref.Link, ref.Direction)
+		}
+		seenGrantRef[key] = true
 	}
 	if m.Final {
 		if !IsHash(m.ClaimHash) {

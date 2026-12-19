@@ -10,13 +10,33 @@ import (
 	"time"
 )
 
+const (
+	// DefaultRecordTTL is the default lifetime of stored DHT records when a
+	// caller does not specify an explicit expiration duration.
+	DefaultRecordTTL = 1 * time.Hour
+
+	// defaultGetHops bounds recursive peer forwarding for missing keys.
+	defaultGetHops = 3
+
+	// maxConcurrentGetForwards bounds goroutines spawned by serve() for
+	// forwarding cache misses so a flood cannot exhaust goroutines.
+	maxConcurrentGetForwards = 64
+
+	// defaultGCInterval controls periodic eviction of expired records.
+	defaultGCInterval = 10 * time.Second
+)
+
 type message struct {
-	Op    string   `json:"op"`
-	Key   string   `json:"key"`
-	Val   []byte   `json:"val,omitempty"`
-	TTL   int      `json:"ttl,omitempty"`
-	K     int      `json:"k,omitempty"`
-	Peers []string `json:"peers,omitempty"`
+	Op        string   `json:"op"`
+	Key       string   `json:"key,omitempty"`
+	Val       []byte   `json:"val,omitempty"`
+	Addr      string   `json:"addr,omitempty"`
+	TTL       int      `json:"ttl,omitempty"`
+	ExpireSec int64    `json:"expire_sec,omitempty"`
+	Hops      int      `json:"hops,omitempty"`
+	Visited   []string `json:"visited,omitempty"`
+	K         int      `json:"k,omitempty"`
+	Peers     []string `json:"peers,omitempty"`
 }
 
 type response struct {
@@ -25,15 +45,23 @@ type response struct {
 	Peers []string `json:"peers,omitempty"`
 }
 
-type Node struct {
-	ID    [32]byte
-	Addr  string
-	Peers []string
+type record struct {
+	val       []byte
+	expiresAt time.Time
+}
 
-	conn  *net.UDPConn
-	mu    sync.RWMutex
-	store map[string][]byte
-	done  chan struct{}
+type Node struct {
+	ID        [32]byte
+	Addr      string
+	Peers     []string
+	RecordTTL time.Duration
+
+	conn      *net.UDPConn
+	mu        sync.RWMutex
+	store     map[string]record
+	done      chan struct{}
+	closeOnce sync.Once
+	fwdSem    chan struct{}
 }
 
 func New(addr string, peers []string) (*Node, error) {
@@ -45,21 +73,104 @@ func New(addr string, peers []string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	listenAddr := c.LocalAddr().String()
 	n := &Node{
-		ID:    sha256.Sum256([]byte(addr)),
-		Addr:  addr,
-		Peers: append([]string(nil), peers...),
-		conn:  c,
-		store: map[string][]byte{},
-		done:  make(chan struct{}),
+		ID:        sha256.Sum256([]byte(listenAddr)),
+		Addr:      listenAddr,
+		RecordTTL: DefaultRecordTTL,
+		conn:      c,
+		store:     map[string]record{},
+		done:      make(chan struct{}),
+		fwdSem:    make(chan struct{}, maxConcurrentGetForwards),
 	}
+	n.addPeersLocked(peers)
 	go n.serve()
+	go n.gcLoop()
 	return n, nil
 }
 
 func (n *Node) Close() error {
-	close(n.done)
+	n.closeOnce.Do(func() {
+		close(n.done)
+	})
 	return n.conn.Close()
+}
+
+func (n *Node) defaultTTL() time.Duration {
+	if n.RecordTTL > 0 {
+		return n.RecordTTL
+	}
+	return DefaultRecordTTL
+}
+
+func (n *Node) addPeersLocked(candidates []string) {
+	seen := make(map[string]struct{}, len(n.Peers)+len(candidates))
+	for _, p := range n.Peers {
+		seen[p] = struct{}{}
+	}
+	for _, p := range candidates {
+		if p == "" || p == n.Addr {
+			continue
+		}
+		if _, err := net.ResolveUDPAddr("udp", p); err != nil {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		n.Peers = append(n.Peers, p)
+	}
+}
+
+func (n *Node) putLocal(key string, val []byte, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = n.defaultTTL()
+	}
+	n.mu.Lock()
+	n.store[key] = record{
+		val:       append([]byte(nil), val...),
+		expiresAt: time.Now().Add(ttl),
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) getLocal(key string) ([]byte, bool) {
+	now := time.Now()
+	n.mu.RLock()
+	rec, ok := n.store[key]
+	n.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if !rec.expiresAt.IsZero() && now.After(rec.expiresAt) {
+		n.mu.Lock()
+		if cur, exists := n.store[key]; exists && !cur.expiresAt.IsZero() && now.After(cur.expiresAt) {
+			delete(n.store, key)
+		}
+		n.mu.Unlock()
+		return nil, false
+	}
+	return append([]byte(nil), rec.val...), true
+}
+
+func (n *Node) gcLoop() {
+	ticker := time.NewTicker(defaultGCInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.done:
+			return
+		case now := <-ticker.C:
+			n.mu.Lock()
+			for k, rec := range n.store {
+				if !rec.expiresAt.IsZero() && now.After(rec.expiresAt) {
+					delete(n.store, k)
+				}
+			}
+			n.mu.Unlock()
+		}
+	}
 }
 
 func (n *Node) serve() {
@@ -76,60 +187,105 @@ func (n *Node) serve() {
 		switch m.Op {
 		case "join":
 			n.mu.Lock()
-			peer := remote.String()
-			found := false
-			for _, p := range n.Peers {
-				if p == peer {
-					found = true
-				}
-			}
-			if !found {
-				n.Peers = append(n.Peers, peer)
+			if m.Addr != "" {
+				n.addPeersLocked([]string{m.Addr})
 			}
 			peers := append([]string(nil), n.Peers...)
 			n.mu.Unlock()
 			peers = append(peers, n.Addr)
 			writeResp(n.conn, remote, response{Peers: peers})
 		case "put":
-			n.mu.Lock()
-			n.store[m.Key] = append([]byte(nil), m.Val...)
-			n.mu.Unlock()
+			ttl := n.defaultTTL()
+			if m.ExpireSec > 0 {
+				ttl = time.Duration(m.ExpireSec) * time.Second
+			}
+			n.putLocal(m.Key, m.Val, ttl)
 			writeResp(n.conn, remote, response{Found: true})
 			if m.TTL > 0 {
+				expSec := int64(ttl / time.Second)
+				if expSec <= 0 {
+					expSec = 1
+				}
 				for _, p := range n.closest(m.Key, m.K) {
 					if p == n.Addr {
 						continue
 					}
-					go rpc(p, message{Op: "put", Key: m.Key, Val: m.Val, TTL: m.TTL - 1, K: m.K}, 200*time.Millisecond)
+					go rpc(p, message{
+						Op:        "put",
+						Key:       m.Key,
+						Val:       m.Val,
+						TTL:       m.TTL - 1,
+						ExpireSec: expSec,
+						K:         m.K,
+					}, 200*time.Millisecond)
 				}
 			}
 		case "get":
-			n.mu.RLock()
-			v, ok := n.store[m.Key]
-			n.mu.RUnlock()
-			if ok {
+			if v, ok := n.getLocal(m.Key); ok {
 				writeResp(n.conn, remote, response{Found: true, Val: v})
 				continue
 			}
-			n.mu.RLock()
-			peers := append([]string(nil), n.Peers...)
-			n.mu.RUnlock()
-			for _, p := range peers {
-				if p == n.Addr {
-					continue
-				}
-				if r, ok := rpc(p, message{Op: "get", Key: m.Key, K: m.K}, 200*time.Millisecond); ok && r.Found {
-					writeResp(n.conn, remote, r)
-					break
-				}
+			hops := m.Hops
+			if hops <= 0 {
+				writeResp(n.conn, remote, response{Found: false})
+				continue
+			}
+			// Forward asynchronously with hop limit and visited set so serve()
+			// never deadlocks on mutually recursive peer lookups.
+			select {
+			case n.fwdSem <- struct{}{}:
+				msgCopy := m
+				remoteCopy := *remote
+				go func() {
+					defer func() { <-n.fwdSem }()
+					n.forwardGet(&remoteCopy, msgCopy)
+				}()
+			default:
+				writeResp(n.conn, remote, response{Found: false})
 			}
 		}
 	}
 }
 
+func (n *Node) forwardGet(remote *net.UDPAddr, m message) {
+	visited := make(map[string]struct{}, len(m.Visited)+1)
+	nextVisited := make([]string, 0, len(m.Visited)+1)
+	for _, v := range m.Visited {
+		if _, ok := visited[v]; !ok {
+			visited[v] = struct{}{}
+			nextVisited = append(nextVisited, v)
+		}
+	}
+	if _, ok := visited[n.Addr]; !ok {
+		visited[n.Addr] = struct{}{}
+		nextVisited = append(nextVisited, n.Addr)
+	}
+
+	n.mu.RLock()
+	peers := append([]string(nil), n.Peers...)
+	n.mu.RUnlock()
+
+	for _, p := range peers {
+		if _, seen := visited[p]; seen {
+			continue
+		}
+		if r, ok := rpc(p, message{
+			Op:      "get",
+			Key:     m.Key,
+			Hops:    m.Hops - 1,
+			Visited: nextVisited,
+			K:       m.K,
+		}, 200*time.Millisecond); ok && r.Found {
+			writeResp(n.conn, remote, r)
+			return
+		}
+	}
+	writeResp(n.conn, remote, response{Found: false})
+}
+
 func writeResp(c *net.UDPConn, addr *net.UDPAddr, r response) {
 	b, _ := json.Marshal(r)
-	c.WriteToUDP(b, addr)
+	_, _ = c.WriteToUDP(b, addr)
 }
 
 func rpc(addr string, m message, timeout time.Duration) (response, bool) {
@@ -142,7 +298,7 @@ func rpc(addr string, m message, timeout time.Duration) (response, bool) {
 		return response{}, false
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(timeout))
+	_ = c.SetDeadline(time.Now().Add(timeout))
 	b, _ := json.Marshal(m)
 	if _, err := c.Write(b); err != nil {
 		return response{}, false
@@ -159,33 +315,52 @@ func rpc(addr string, m message, timeout time.Duration) (response, bool) {
 	return r, true
 }
 
-// Join asks a bootstrap node for its peers and adopts them.
+// Join asks a bootstrap node for its peers and advertises this node's actual
+// listening address (not the ephemeral RPC source port).
 func (n *Node) Join(bootstrap string) error {
-	r, ok := rpc(bootstrap, message{Op: "join"}, 500*time.Millisecond)
+	r, ok := rpc(bootstrap, message{Op: "join", Addr: n.Addr}, 500*time.Millisecond)
 	if !ok {
 		return errors.New("dhtnet: join failed")
 	}
 	n.mu.Lock()
-	n.Peers = append(n.Peers, r.Peers...)
+	n.addPeersLocked(r.Peers)
 	n.mu.Unlock()
 	return nil
 }
 
 // PutReliable writes locally and waits for at least one peer to acknowledge.
 func (n *Node) PutReliable(key string, val []byte, k int) error {
-	n.mu.Lock()
-	n.store[key] = append([]byte(nil), val...)
-	n.mu.Unlock()
+	return n.PutReliableWithTTL(key, val, k, n.defaultTTL())
+}
+
+// PutReliableWithTTL writes locally with an explicit record TTL and waits for
+// at least one peer to acknowledge.
+func (n *Node) PutReliableWithTTL(key string, val []byte, k int, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = n.defaultTTL()
+	}
+	n.putLocal(key, val, ttl)
 	n.mu.RLock()
 	peers := append([]string(nil), n.Peers...)
 	n.mu.RUnlock()
+	expSec := int64(ttl / time.Second)
+	if expSec <= 0 {
+		expSec = 1
+	}
 	acks := 0
 	var last error
 	for _, p := range peers {
 		if p == n.Addr {
 			continue
 		}
-		if _, ok := rpc(p, message{Op: "put", Key: key, Val: val, TTL: 0, K: k}, 500*time.Millisecond); ok {
+		if _, ok := rpc(p, message{
+			Op:        "put",
+			Key:       key,
+			Val:       val,
+			TTL:       0,
+			ExpireSec: expSec,
+			K:         k,
+		}, 500*time.Millisecond); ok {
 			acks++
 		} else {
 			last = errors.New("dhtnet: peer ack failed")
@@ -201,32 +376,54 @@ func (n *Node) PutReliable(key string, val []byte, k int) error {
 }
 
 func (n *Node) Put(key string, val []byte, k int) {
-	n.mu.Lock()
-	n.store[key] = append([]byte(nil), val...)
-	n.mu.Unlock()
+	n.PutWithTTL(key, val, k, n.defaultTTL())
+}
+
+// PutWithTTL stores a record locally with an explicit expiration lifetime and
+// replicates it asynchronously to the k closest peers.
+func (n *Node) PutWithTTL(key string, val []byte, k int, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = n.defaultTTL()
+	}
+	n.putLocal(key, val, ttl)
+	expSec := int64(ttl / time.Second)
+	if expSec <= 0 {
+		expSec = 1
+	}
 	for _, p := range n.closest(key, k) {
 		if p == n.Addr {
 			continue
 		}
-		go rpc(p, message{Op: "put", Key: key, Val: val, TTL: 1, K: k}, 300*time.Millisecond)
+		go rpc(p, message{
+			Op:        "put",
+			Key:       key,
+			Val:       val,
+			TTL:       1,
+			ExpireSec: expSec,
+			K:         k,
+		}, 300*time.Millisecond)
 	}
 }
 
 func (n *Node) Get(key string, k int) ([]byte, error) {
-	n.mu.RLock()
-	v, ok := n.store[key]
-	n.mu.RUnlock()
-	if ok {
-		return append([]byte(nil), v...), nil
+	if v, ok := n.getLocal(key); ok {
+		return v, nil
 	}
 	n.mu.RLock()
 	peers := append([]string(nil), n.Peers...)
 	n.mu.RUnlock()
+	visited := []string{n.Addr}
 	for _, p := range peers {
 		if p == n.Addr {
 			continue
 		}
-		if r, ok := rpc(p, message{Op: "get", Key: key, K: k}, 300*time.Millisecond); ok && r.Found {
+		if r, ok := rpc(p, message{
+			Op:      "get",
+			Key:     key,
+			Hops:    defaultGetHops,
+			Visited: visited,
+			K:       k,
+		}, 400*time.Millisecond); ok && r.Found {
 			return r.Val, nil
 		}
 	}
@@ -234,9 +431,23 @@ func (n *Node) Get(key string, k int) ([]byte, error) {
 }
 
 func (n *Node) closest(key string, k int) []string {
+	if k <= 0 {
+		return nil
+	}
 	target := sha256.Sum256([]byte(key))
-	all := append([]string(nil), n.Peers...)
-	all = append(all, n.Addr)
+	n.mu.RLock()
+	seen := make(map[string]struct{}, len(n.Peers)+1)
+	all := make([]string, 0, len(n.Peers)+1)
+	for _, p := range n.Peers {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			all = append(all, p)
+		}
+	}
+	n.mu.RUnlock()
+	if _, ok := seen[n.Addr]; !ok {
+		all = append(all, n.Addr)
+	}
 	sort.Slice(all, func(i, j int) bool {
 		hi := sha256.Sum256([]byte(all[i]))
 		hj := sha256.Sum256([]byte(all[j]))

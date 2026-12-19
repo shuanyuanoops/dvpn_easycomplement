@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -114,6 +115,11 @@ type relaySession struct {
 	prev     string
 	next     string
 
+	// quotaFwd/quotaRev are the relay's local Grant quota guards. They are set
+	// by relay() after loading the pre-session Grants; tests may leave them nil.
+	quotaFwd *usageQuota
+	quotaRev *usageQuota
+
 	// session is the exit's session-level AEAD context. Entry/middle relays
 	// leave it nil; they only forward opaque session-init/ack frames.
 	session *sessionState
@@ -182,6 +188,85 @@ func (s *relaySession) sessionNow() *sessionState {
 	return s.session
 }
 
+// authorizeNewSession rejects a new session when either configured direction's
+// Grant has passed its data-plane Expiry. SettlementGrace is never consulted.
+// It must be called before any session/address/nonce state is mutated.
+func (s *relaySession) authorizeNewSession() error {
+	if s.quotaFwd != nil && s.quotaFwd.ExpiredNow() {
+		return errors.New("matrixlab: forward grant expired; refusing new session")
+	}
+	if s.quotaRev != nil && s.quotaRev.ExpiredNow() {
+		return errors.New("matrixlab: reverse grant expired; refusing new session")
+	}
+	return nil
+}
+
+// acceptForwardWithQuota is the non-exit forward data path with the unified
+// Reserve/Commit/Release lifecycle. A MAC-invalid frame never touches quota. A
+// cached replay of an already accepted seq is routed through the receiver cache
+// without a new Reserve/deduction (even if quota is exhausted or expired). A
+// fresh frame reserves before acceptData; Accept errors or !fresh release; only
+// a fresh accepted frame commits. Downstream forwarding failures happen after
+// this hop accepted and signed the receipt, so they do not refund quota.
+func (s *relaySession) acceptForwardWithQuota(af frame.AuthFrame, remote *net.UDPAddr, quota *usageQuota) ([]linkmeter.BatchReceipt, bool, error) {
+	verified := af.Verify(s.keys.fwdIn, s.keys.inFwd) == nil
+	var reservation *usageQuotaReservation
+	if quota != nil && verified && !s.inFwdRecv.Has(af.Seq) {
+		var ok bool
+		reservation, ok = quota.Reserve(int64(len(af.Inner)), 1)
+		if !ok {
+			return nil, false, fmt.Errorf("matrixlab: forward quota exhausted or expired for seq %d bytes=%d", af.Seq, len(af.Inner))
+		}
+	}
+	batches, fresh, err := s.acceptData(af, remote)
+	if err != nil {
+		if reservation != nil {
+			reservation.Release()
+		}
+		return nil, false, err
+	}
+	if !fresh {
+		if reservation != nil {
+			reservation.Release()
+		}
+		return batches, false, nil
+	}
+	if reservation != nil {
+		reservation.Commit()
+	}
+	return batches, true, nil
+}
+
+// acceptReverseWithQuota mirrors acceptForwardWithQuota for reverse data.
+func (s *relaySession) acceptReverseWithQuota(af frame.AuthFrame, remote *net.UDPAddr, quota *usageQuota) ([]linkmeter.BatchReceipt, bool, error) {
+	verified := s.keys.revIn != nil && af.Verify(s.keys.revIn, s.keys.inRev) == nil
+	var reservation *usageQuotaReservation
+	if quota != nil && verified && !s.outRevRecv.Has(af.Seq) {
+		var ok bool
+		reservation, ok = quota.Reserve(int64(len(af.Inner)), 1)
+		if !ok {
+			return nil, false, fmt.Errorf("matrixlab: reverse quota exhausted or expired for seq %d bytes=%d", af.Seq, len(af.Inner))
+		}
+	}
+	batches, fresh, err := s.acceptReverseData(af, remote)
+	if err != nil {
+		if reservation != nil {
+			reservation.Release()
+		}
+		return nil, false, err
+	}
+	if !fresh {
+		if reservation != nil {
+			reservation.Release()
+		}
+		return batches, false, nil
+	}
+	if reservation != nil {
+		reservation.Commit()
+	}
+	return batches, true, nil
+}
+
 func (s *relaySession) setPeer(r *linkmeter.Receiver, addr *net.UDPAddr) {
 	if r == nil || addr == nil {
 		return
@@ -239,7 +324,7 @@ func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) ([]li
 	// Only a fresh authenticated seq may move clientAddr. A replay with a
 	// valid MAC is answered from the cache but must not redirect replies to the
 	// replayer's source address.
-	if fresh && s.position == 0 && af.Type == frame.TypeSingle {
+	if fresh && s.position == 0 && af.Type == frame.TypeSingle && remote != nil {
 		s.mu.Lock()
 		s.clientAddr = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port, Zone: remote.Zone}
 		s.mu.Unlock()
@@ -247,44 +332,244 @@ func (s *relaySession) acceptData(af frame.AuthFrame, remote *net.UDPAddr) ([]li
 	return batches, fresh, nil
 }
 
-// acceptExitData authenticates an exit-bound data frame, then decrypts it with
-// the session forward key before adding it to the L2 forward batch.
+// exitPacketWriter is the local delivery surface for one decrypted exit
+// forward packet. The production implementation is the native TUN device;
+// tests inject a fake writer to exercise write errors and short writes without
+// touching /dev/net/tun.
+type exitPacketWriter interface {
+	Write(p []byte) (int, error)
+}
+
+// exitForwardPlan is the validated/decrypted form of an exit forward frame
+// before its confirmation point. Preparing a plan deliberately does NOT call
+// the linkmeter receiver Accept, sign a receipt, or consume quota.
+type exitForwardPlan struct {
+	tag       uint64
+	seq       uint64
+	wireBytes int64
+	inner     []byte
+	payload   []byte
+}
+
+// exitForwardConfig controls the Exit forward confirmation boundary. A nil
+// writer selects the non-TUN echo/test path; its echo callback returns nil only
+// after the same path's send completed in full. drop marks the intentional
+// -drop-forward path, which never commits confirmation or metering.
+type exitForwardConfig struct {
+	quota       *usageQuota
+	writer      exitPacketWriter
+	drop        bool
+	echo        func([]byte) error
+	frameLen    int
+	onDelivered func(exitForwardResult)
+}
+
+// exitForwardResult reports which exit forward path ran. Batches contains
+// cached receipts for an outer sequence replay, or newly closed receipts after
+// a successful delivery commit.
+type exitForwardResult struct {
+	Batches    []linkmeter.BatchReceipt
+	Delivered  bool
+	Replayed   bool
+	Dropped    bool
+	WireBytes  int64
+	PlainBytes int
+	FrameLen   int
+}
+
+// validateExitForwardFrame performs the existing exit input checks: frame type,
+// per-hop MAC, established session and inner wire range. It does not mutate
+// receiver, replay, quota or claim state.
+func (s *relaySession) validateExitForwardFrame(af frame.AuthFrame) (int64, error) {
+	if af.Type != frame.TypeSingle && af.Type != frame.TypeForward {
+		return 0, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
+	}
+	if err := s.verifyFromPrev(af); err != nil {
+		return 0, err
+	}
+	if sess := s.sessionNow(); sess == nil || !sess.establishedNow() {
+		return 0, errSessionNotEstablished
+	}
+	wireBytes := int64(len(af.Inner))
+	if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
+		return 0, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
+			af.Seq, wireBytes, linkmeter.MaxReceiptBytes)
+	}
+	return wireBytes, nil
+}
+
+// prepareExitData performs the existing MAC/session/replay/AEAD/range validation
+// for a fresh exit forward frame. It decrypts with the session forward key and
+// advances the session replay window, but it does not add the frame to the L2
+// linkmeter receiver, issue a receipt, or touch quota/claim counters. The
+// receiver Accept and all success accounting happen in commitExitData only
+// after local delivery has fully succeeded.
 //
 // There is no per-packet X25519 and no client-public-key prefix in the inner
 // cell: the client public key was pinned by session-init. The session-level
 // replay window is checked on the nonce after AEAD authentication, so a replayed
 // inner cell is rejected even if a malicious forwarder re-MACs it with a fresh
-// outer sequence number. A replayed outer seq returns the cached batch without
-// decrypting or re-metering; a bad MAC touches no state.
-func (s *relaySession) acceptExitData(af frame.AuthFrame) (batches []linkmeter.BatchReceipt, payload []byte, fresh bool, err error) {
-	if af.Type != frame.TypeSingle && af.Type != frame.TypeForward {
-		return nil, nil, false, fmt.Errorf("matrixlab: type %d is not a data frame", af.Type)
-	}
-	if err := s.verifyFromPrev(af); err != nil {
-		return nil, nil, false, err
-	}
-	if sess := s.sessionNow(); sess == nil || !sess.establishedNow() {
-		return nil, nil, false, errSessionNotEstablished
-	}
-	wireBytes := int64(len(af.Inner))
-	if wireBytes <= 0 || wireBytes > linkmeter.MaxReceiptBytes {
-		return nil, nil, false, fmt.Errorf("matrixlab: data seq %d has %d inner bytes outside (0,%d]",
-			af.Seq, wireBytes, linkmeter.MaxReceiptBytes)
+// outer sequence number.
+func (s *relaySession) prepareExitData(af frame.AuthFrame) (exitForwardPlan, error) {
+	wireBytes, err := s.validateExitForwardFrame(af)
+	if err != nil {
+		return exitForwardPlan{}, err
 	}
 	if s.inFwdRecv.Has(af.Seq) {
-		batches, _, err := s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
-		return batches, nil, false, err
+		return exitForwardPlan{}, fmt.Errorf("matrixlab: exit data seq %d is already accepted; replay must use the cached-receipt path", af.Seq)
 	}
 	sess := s.sessionNow()
 	plain, err := sess.openForward(af.Inner, frame.TypeForward)
 	if err != nil {
-		return nil, nil, true, err
+		return exitForwardPlan{}, err
 	}
-	batches, fresh, err = s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
+	return exitForwardPlan{
+		tag:       af.Tag,
+		seq:       af.Seq,
+		wireBytes: wireBytes,
+		inner:     af.Inner,
+		payload:   plain,
+	}, nil
+}
+
+// commitExitData is the only point where an exit forward frame is added to the
+// linkmeter receiver. Callers must invoke it only after the local delivery
+// success point: a complete TUN write (err == nil and n == len(pkt)) or a
+// complete non-TUN echo send. The returned batches are newly closed receipts.
+func (s *relaySession) commitExitData(p exitForwardPlan) ([]linkmeter.BatchReceipt, bool, error) {
+	return s.inFwdRecv.Accept(p.tag, p.seq, p.wireBytes, p.inner)
+}
+
+// replayExitData handles an outer-sequence replay of a frame that was already
+// committed after a successful local delivery. Receiver Accept is idempotent
+// for an accepted seq: it returns the immutable cached receipt (when the batch
+// has closed) without decrypting, metering or accepting a second time, and
+// still rejects a conflicting duplicate digest.
+func (s *relaySession) replayExitData(af frame.AuthFrame) ([]linkmeter.BatchReceipt, error) {
+	wireBytes, err := s.validateExitForwardFrame(af)
+	if err != nil {
+		return nil, err
+	}
+	if !s.inFwdRecv.Has(af.Seq) {
+		return nil, fmt.Errorf("matrixlab: exit data seq %d is not an accepted replay", af.Seq)
+	}
+	batches, fresh, err := s.inFwdRecv.Accept(af.Tag, af.Seq, wireBytes, af.Inner)
+	if err != nil {
+		return nil, err
+	}
+	if fresh {
+		return nil, fmt.Errorf("matrixlab: exit replay seq %d unexpectedly metered a new frame", af.Seq)
+	}
+	return batches, nil
+}
+
+// handleExitForward is the Exit forward confirmation pipeline:
+//
+//	prepare/validate -> reserve quota -> local delivery -> receiver Accept/receipt
+//	-> commit quota and claim counters.
+//
+// TUN delivery succeeds only when Write returns err == nil AND n == len(pkt); a
+// short write is a failure. Write errors, short writes, echo send failures and
+// the intentional -drop-forward path release the quota reservation and leave no
+// success receipt/ack and no claim or Verified-input meter for that seq. An
+// outer replay of an already successful seq only resends cached receipts.
+//
+// A Receipt/ACK produced here confirms only that the exit wrote the packet to
+// its local TUN device (or completed its non-TUN echo send in tests). It does
+// not claim that any public destination application received the data.
+func (s *relaySession) handleExitForward(af frame.AuthFrame, cfg exitForwardConfig) (exitForwardResult, error) {
+	if s.inFwdRecv.Has(af.Seq) {
+		batches, err := s.replayExitData(af)
+		if err != nil {
+			return exitForwardResult{}, err
+		}
+		return exitForwardResult{Batches: batches, Replayed: true}, nil
+	}
+	if cfg.quota.ExpiredNow() {
+		return exitForwardResult{}, fmt.Errorf("matrixlab: exit forward grant expired for seq %d", af.Seq)
+	}
+	plan, err := s.prepareExitData(af)
+	if err != nil {
+		return exitForwardResult{}, err
+	}
+	reservation, ok := cfg.quota.Reserve(plan.wireBytes, 1)
+	if !ok {
+		return exitForwardResult{}, fmt.Errorf("matrixlab: exit forward quota exhausted for seq %d bytes=%d", plan.seq, plan.wireBytes)
+	}
+	if cfg.drop {
+		reservation.Release()
+		return exitForwardResult{Dropped: true}, nil
+	}
+	pkt := plan.payload
+	if len(pkt) >= 20 && pkt[0]>>4 == 4 {
+		n := int(binary.BigEndian.Uint16(pkt[2:4]))
+		if n >= 20 && n <= len(pkt) {
+			pkt = pkt[:n]
+		}
+	}
+	if cfg.writer != nil {
+		n, werr := cfg.writer.Write(pkt)
+		if werr != nil || n != len(pkt) {
+			reservation.Release()
+			if werr != nil {
+				return exitForwardResult{}, fmt.Errorf("matrixlab: exit TUN write seq %d: %w", plan.seq, werr)
+			}
+			return exitForwardResult{}, fmt.Errorf("matrixlab: exit TUN short write seq %d: wrote %d of %d bytes", plan.seq, n, len(pkt))
+		}
+	} else {
+		if cfg.echo == nil {
+			reservation.Release()
+			return exitForwardResult{}, fmt.Errorf("matrixlab: exit has no delivery writer or echo path for seq %d", plan.seq)
+		}
+		if eerr := cfg.echo(plan.payload); eerr != nil {
+			reservation.Release()
+			return exitForwardResult{}, fmt.Errorf("matrixlab: exit non-TUN echo send seq %d: %w", plan.seq, eerr)
+		}
+	}
+	batches, fresh, err := s.commitExitData(plan)
+	if err != nil {
+		reservation.Release()
+		return exitForwardResult{}, fmt.Errorf("matrixlab: exit commit after local delivery seq %d: %w", plan.seq, err)
+	}
+	if !fresh {
+		reservation.Release()
+		return exitForwardResult{}, fmt.Errorf("matrixlab: exit commit seq %d was not fresh", plan.seq)
+	}
+	reservation.Commit()
+	res := exitForwardResult{
+		Batches:    batches,
+		Delivered:  true,
+		WireBytes:  plan.wireBytes,
+		PlainBytes: len(pkt),
+		FrameLen:   cfg.frameLen,
+	}
+	if cfg.onDelivered != nil {
+		cfg.onDelivered(res)
+	}
+	return res, nil
+}
+
+// acceptExitData preserves the validate+accept convenience used by unit tests
+// that are not exercising local delivery. Production exit delivery must use
+// handleExitForward so receiver acceptance and metering happen only after the
+// local write/echo success point.
+func (s *relaySession) acceptExitData(af frame.AuthFrame) (batches []linkmeter.BatchReceipt, payload []byte, fresh bool, err error) {
+	if s.inFwdRecv.Has(af.Seq) {
+		batches, err := s.replayExitData(af)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return batches, nil, false, nil
+	}
+	plan, err := s.prepareExitData(af)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	batches, fresh, err = s.commitExitData(plan)
 	if err != nil {
 		return nil, nil, true, err
 	}
-	return batches, plain, fresh, nil
+	return batches, plan.payload, fresh, nil
 }
 
 // acceptReverseData authenticates reverse data from the downstream neighbor

@@ -38,6 +38,22 @@ func newMux(store *chainstore.Store) *http.ServeMux {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": node})
 	})
+	mux.HandleFunc("/grant", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req chainstore.GrantRequest
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		record, err := store.RegisterGrant(req)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": record})
+	})
 	mux.HandleFunc("/settle", func(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodPost) {
 			return
@@ -85,7 +101,7 @@ func newMux(store *chainstore.Store) *http.ServeMux {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid epoch %q", q.Get("epoch")))
 			return
 		}
-		status, err := store.SettlementStatus(session, node, epoch, q.Get("direction"))
+		status, err := store.SettlementStatusForScope(q.Get("client"), session, node, epoch, q.Get("direction"), q.Get("link"))
 		if err != nil {
 			writeStoreError(w, err)
 			return
@@ -145,7 +161,10 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, chainstore.ErrDuplicateNode), errors.Is(err, chainstore.ErrDuplicateEpoch),
-		errors.Is(err, chainstore.ErrAuditReused):
+		errors.Is(err, chainstore.ErrAuditReused), errors.Is(err, chainstore.ErrClientBinding),
+		errors.Is(err, chainstore.ErrPubBound), errors.Is(err, chainstore.ErrGrantSuperseded),
+		errors.Is(err, chainstore.ErrGrantVersion), errors.Is(err, chainstore.ErrGrantShrink),
+		errors.Is(err, chainstore.ErrSessionOwned), errors.Is(err, chainstore.ErrSessionAmbiguous):
 		status = http.StatusConflict
 	case errors.Is(err, chainstore.ErrUnknownNode):
 		status = http.StatusNotFound
@@ -162,6 +181,10 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		errors.Is(err, chainstore.ErrReverseAuthRequired),
 		errors.Is(err, chainstore.ErrReverseAuthMismatch),
 		errors.Is(err, chainstore.ErrAmountMismatch),
+		errors.Is(err, chainstore.ErrGrantRequired),
+		errors.Is(err, chainstore.ErrGrantMismatch),
+		errors.Is(err, chainstore.ErrGrantCap),
+		errors.Is(err, chainstore.ErrGrantExpired),
 		errors.Is(err, chainstore.ErrOverflow):
 		status = http.StatusBadRequest
 	}

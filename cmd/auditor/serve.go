@@ -88,8 +88,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	addr := ln.Addr().String()
 	fmt.Fprintf(stdout, "auditor: evidence collector listen=%s data=%s nodes=%d window=%s max_body=%d nonce_ttl=%s\n",
 		addr, *dataDir, len(registry.Nodes), *window, *maxBody, *nonceTTL)
-	fmt.Fprintf(stdout, "auditor: evidence endpoints POST %s %s %s %s GET %s{session}\n",
-		evidence.PathReceipt, evidence.PathExitMeter, evidence.PathSessionEvent,
+	fmt.Fprintf(stdout, "auditor: evidence endpoints POST %s %s %s GET %s{session}\n",
+		evidence.PathReceipt, evidence.PathSessionEvent,
 		evidence.PathManifest, evidence.PathSessionBase)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

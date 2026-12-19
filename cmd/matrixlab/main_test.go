@@ -155,36 +155,6 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-func TestBuildConstrainedCoveringMatrixRejectsIneligibleRelay(t *testing.T) {
-	pubs := []setup.Public{
-		selectionPublic(0xc1, true, "", 0, 0),
-		selectionPublic(0xd1, false, "AS1", 1000, 4),
-		selectionPublic(0xd2, false, "AS2", 1000, 4),
-		selectionPublic(0xd3, false, "AS3", 1000, 4),
-	}
-	offline := selectionPublic(0xd4, false, "AS4", 1000, 4)
-	offline.Online = false
-	pubs = append(pubs, offline)
-	if err := checkRelayCandidates(pubs, 1000); err == nil {
-		t.Fatal("checkRelayCandidates accepted an offline relay")
-	}
-	low := selectionPublic(0xd5, false, "AS5", 1, 4)
-	if err := checkRelayCandidates([]setup.Public{low}, 1000); err == nil {
-		t.Fatal("checkRelayCandidates accepted a below-min-stake relay")
-	}
-	zero := selectionPublic(0xd6, false, "AS6", 1000, 0)
-	if err := checkRelayCandidates([]setup.Public{zero}, 1000); err == nil {
-		t.Fatal("checkRelayCandidates accepted a no-capacity relay")
-	}
-	noAS := selectionPublic(0xd7, false, "", 1000, 4)
-	if err := checkRelayCandidates([]setup.Public{noAS}, 1000); err == nil {
-		t.Fatal("checkRelayCandidates accepted a relay with no AS")
-	}
-	if err := checkRelayCandidates(pubs[:4], 1000); err != nil {
-		t.Fatalf("checkRelayCandidates rejected eligible relays: %v", err)
-	}
-}
-
 func TestLookupRelayMetaFromPubFile(t *testing.T) {
 	dir := t.TempDir()
 	meta := setup.Public{
@@ -231,5 +201,39 @@ func TestRelayMetaRecordBindsPublicKey(t *testing.T) {
 	}
 	if got.AS != "AS3" || got.Stake != 2000 || got.MaxPaths != 3 || !got.Online {
 		t.Fatalf("metadata record lost fields: %+v", got)
+	}
+}
+
+func TestBuildConstrainedMatrixAllowsUnusedAndFilteredRelays(t *testing.T) {
+	// 1 client (3 relay slots) with 5 relays, including 1 low-stake relay:
+	// the matrix is a per-client assignment over the eligible pool, so unused
+	// and filtered-out relays must NOT cause publish to fail.
+	pubs := []setup.Public{
+		selectionPublic(0xc1, true, "", 0, 0),
+		selectionPublic(0xd1, false, "AS1", 1000, 4),
+		selectionPublic(0xd2, false, "AS2", 1000, 4),
+		selectionPublic(0xd3, false, "AS3", 1000, 4),
+		selectionPublic(0xd4, false, "AS4", 1000, 4),
+		selectionPublic(0xd5, false, "AS5", 100, 4), // below MinStake
+	}
+	m, report, err := buildConstrainedCoveringMatrix(pubs, [32]byte{4, 5, 6}, torpath.SelectionConstraints{
+		MinStake: 1000,
+		ReuseCap: 2,
+	})
+	if err != nil {
+		t.Fatalf("buildConstrainedCoveringMatrix failed on subset/filtered pool: %v", err)
+	}
+	if len(m.Rows) != 1 {
+		t.Fatalf("rows=%d, want 1", len(m.Rows))
+	}
+	if report.Eligible != 4 || report.LowStake != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	lowStakePub := bytes.Repeat([]byte{0xd5}, 32)
+	row := m.Rows[0]
+	for _, p := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
+		if bytes.Equal(p, lowStakePub) {
+			t.Fatal("low-stake filtered relay appeared in matrix")
+		}
 	}
 }

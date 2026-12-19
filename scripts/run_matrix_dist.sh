@@ -21,6 +21,11 @@ PADDING_SIZES="${PADDING_SIZES:-256,512,768,1024,1200}"
 PADDING_PROB="${PADDING_PROB:-}"
 PADDING_SEED="${PADDING_SEED:-0}"
 CURL_REPEATS="${CURL_REPEATS:-1}"
+# Client-side randomized audit is opt-in: the client writes the candidate set
+# and commitment at shutdown; the auditor verifies them after the run.
+AUDIT_ENABLED="${AUDIT_ENABLED:-0}"
+AUDIT_TIER="${AUDIT_TIER:-basic}"
+AUDIT_SEED="${AUDIT_SEED:-00112233445566778899aabbccddeeff}"
 case "$PADDING_MODE" in
   fixed|probabilistic) ;;
   *) echo "PADDING_MODE must be fixed or probabilistic (got $PADDING_MODE)" >&2; exit 2 ;;
@@ -53,7 +58,6 @@ go build -o bin/chainclient ./cmd/chainclient
 go build -o bin/asnode ./cmd/asnode
 go build -o bin/verifier ./cmd/verifier
 go build -o bin/auditor ./cmd/auditor
-go build -o bin/observer ./cmd/observer
 go build -o bin/evidence-uploader ./cmd/evidence-uploader
 go build -o bin/dkgd ./cmd/dkgd
 go build -o bin/dkgctl ./cmd/dkgctl
@@ -98,8 +102,10 @@ echo "$DKG_OUT" | tail -4
 DKG_SESSION=$(sed -n 's/.*session=\([0-9a-f]*\).*/\1/p' <<<"$DKG_OUT" | head -1)
 [[ -n "$DKG_SESSION" ]] || { echo 'network DKG session missing'; exit 1; }
 bin/dkgexport -data "$TMP/dkgd" -session "$DKG_SESSION" -out "$TMP" >/dev/null
+AS_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 for i in 0 1 2; do
-  bin/asnode -share "$TMP/as-shares/as$i-share.json" -dkg "$TMP/dkg.json" -listen "127.0.0.1:1738$i" > "$TMP/as$i.log" 2>&1 & PIDS+=($!)
+  bin/asnode -share "$TMP/as-shares/as$i-share.json" -dkg "$TMP/dkg.json" -listen "127.0.0.1:1738$i" \
+    -auth-token "$AS_TOKEN" -require-shuffle > "$TMP/as$i.log" 2>&1 & PIDS+=($!)
 done
 sleep .5
 echo '== participant init (private local; pub submitted under random token) =='
@@ -109,7 +115,7 @@ bin/matrixlab init -label relay-b -kind relay  -ip 10.200.0.1:18102 -tun-ip 10.9
 bin/matrixlab init -label relay-c -kind relay  -ip 10.200.0.1:18103 -tun-ip 10.99.0.1/24 -as AS3 -dht 127.0.0.1:19301 -dkg "$TMP/dkg.json" -out "$TMP" >/dev/null
 echo '== Scheme C publish: shuffle + verify + 2-of-3 decrypt =='
 bin/matrixlab publish -dkg "$TMP/dkg.json" -dir "$TMP" -dht 127.0.0.1:19301 \
-  -as0 http://127.0.0.1:17380 -as1 http://127.0.0.1:17381 \
+  -as0 http://127.0.0.1:17380 -as1 http://127.0.0.1:17381 -as-token "$AS_TOKEN" \
   -out "$TMP/matrix.json" -publication "$TMP/publication.json"
 bin/verifier -dkg "$TMP/dkg.json" -matrix "$TMP/matrix.json" -publication "$TMP/publication.json"
 echo '== assign addresses by position (entry 18101, middle 18102, exit 18103) =='
@@ -168,6 +174,7 @@ assert len(raw(cf.get("exit_pub", ""))) == 32, cf
 assert len(raw(cf.get("client_priv", ""))) == 32, cf
 assert len(raw(cf.get("receipt_pub", ""))) == 32, cf
 assert len(raw(cf.get("entry_receipt_pub", ""))) == 32, cf
+assert len(raw(cf.get("exit_receipt_pub", ""))) == 32, cf
 assert "keys" not in cf and "role" not in cf and "id" not in cf, cf
 # The public matrix publishes the Ed25519 receipt public keys next to the
 # temporary X25519 keys. This is the documented public-metadata leak.
@@ -226,22 +233,102 @@ if [[ "${DVPN_EVIDENCE:-1}" == "1" ]]; then
     || { echo 'evidence collector did not start'; cat "$EVIDENCE_DIR/collector.log"; exit 1; }
   cat "$EVIDENCE_DIR/collector.log"
 fi
+echo '== pre-session chain identity, grants, and node registration =='
+# Every client-signed grant exists before any relay or the client starts. The
+# chain identities come from the public matrix / relay runtime files; the
+# grant binds session/node/link/direction/epoch/cap/price/expiry/nonce.
+bin/chainclient -cmd keygen -out "$TMP/usage.key" >/dev/null
+USAGE_KEY=$(cat "$TMP/usage.key")
+CLIENT_RECEIPT_PUB=$(python3 - "$TMP/client.json" <<'PY'
+import base64, json, sys
+print(base64.b64decode(json.load(open(sys.argv[1]))["receipt_pub"]).hex())
+PY
+)
+extract_relay() {
+  local label="$1"
+  python3 - "$TMP/$label.json" "$TMP/$label.chain.key" <<'PY'
+import base64, json, sys
+p = json.load(open(sys.argv[1]))
+seed = base64.b64decode(p["receipt_priv"])
+pub = base64.b64decode(p["receipt_pub"])
+assert len(seed) == 32 and len(pub) == 32, (len(seed), len(pub))
+open(sys.argv[2], "w").write(seed.hex())
+print(pub.hex())
+PY
+}
+POS0_NODE=$(extract_relay "$POS0_LABEL")
+POS1_NODE=$(extract_relay "$POS1_LABEL")
+# The canonical chain NodeID is the Ed25519 receipt public key for every
+# position, including the exit; X25519 ExitPub is only the payload key.
+EXIT_NODE=$(extract_relay "$EXIT_LABEL")
+bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/$EXIT_LABEL.chain.key" \
+  -node "$EXIT_NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
+bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/$POS0_LABEL.chain.key" \
+  -node "$POS0_NODE" -endpoint "10.200.0.1:18101" -region r1 -stake 500 -price 1
+bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/$POS1_LABEL.chain.key" \
+  -node "$POS1_NODE" -endpoint "10.200.0.1:18102" -region r1 -stake 500 -price 1
+NODE="$EXIT_NODE"
+GRANT_MAX_BYTES="${GRANT_MAX_BYTES:-100000000}"
+GRANT_MAX_PACKETS="${GRANT_MAX_PACKETS:-10000000}"
+GRANT_EXPIRY="${GRANT_EXPIRY:-$(( $(date +%s) + 3600 ))}"
+make_grant() {
+  local out="$1" node="$2" link="$3" direction="$4"
+  bin/chainclient -url http://127.0.0.1:18080 -cmd grant -key "$TMP/usage.key" \
+    -receipt-pub "$CLIENT_RECEIPT_PUB" -session "$USAGE_SESSION" -client client \
+    -node "$node" -link "$link" -direction "$direction" -epoch "$USAGE_EPOCH" \
+    -bytes "$GRANT_MAX_BYTES" -packets "$GRANT_MAX_PACKETS" -price 1 \
+    -budget-subject client-budget -grant-version 1 -expiry "$GRANT_EXPIRY" \
+    -out "$out"
+  bin/chainclient -url http://127.0.0.1:18080 -cmd grant-register -grant "$out"
+}
+GRANT_POS0_FWD="$TMP/grant-pos0-fwd.json"
+GRANT_POS0_REV="$TMP/grant-pos0-rev.json"
+GRANT_POS1_FWD="$TMP/grant-pos1-fwd.json"
+GRANT_POS1_REV="$TMP/grant-pos1-rev.json"
+GRANT_EXIT_FWD="$TMP/grant-exit-fwd.json"
+GRANT_EXIT_REV="$TMP/grant-exit-rev.json"
+make_grant "$GRANT_POS0_FWD" "$POS0_NODE" "$USAGE_SESSION/1" forward
+make_grant "$GRANT_POS0_REV" "$POS0_NODE" "$USAGE_SESSION/0/reverse" reverse
+make_grant "$GRANT_POS1_FWD" "$POS1_NODE" "$USAGE_SESSION/2" forward
+make_grant "$GRANT_POS1_REV" "$POS1_NODE" "$USAGE_SESSION/1/reverse" reverse
+make_grant "$GRANT_EXIT_FWD" "$EXIT_NODE" "$USAGE_SESSION/2" forward
+make_grant "$GRANT_EXIT_REV" "$EXIT_NODE" "$USAGE_SESSION/2/reverse" reverse
+GRANT_REF_ARGS=(-grant-ref "$GRANT_POS0_FWD" -grant-ref "$GRANT_POS0_REV" \
+  -grant-ref "$GRANT_POS1_FWD" -grant-ref "$GRANT_POS1_REV" \
+  -grant-ref "$GRANT_EXIT_FWD" -grant-ref "$GRANT_EXIT_REV")
+echo "pre-session grants: pos0=$POS0_NODE pos1=$POS1_NODE exit=$EXIT_NODE cap_bytes=$GRANT_MAX_BYTES cap_packets=$GRANT_MAX_PACKETS"
+
 echo '== relays (all start with -tun; only position 2 creates the exit TUN and claims usage) =='
 declare -A RELAY_PID=()
 for lbl in relay-a relay-b relay-c; do
+  case "$lbl" in
+    "$POS0_LABEL") GF="$GRANT_POS0_FWD"; GR="$GRANT_POS0_REV" ;;
+    "$POS1_LABEL") GF="$GRANT_POS1_FWD"; GR="$GRANT_POS1_REV" ;;
+    "$EXIT_LABEL") GF="$GRANT_EXIT_FWD"; GR="$GRANT_EXIT_REV" ;;
+    *) echo "unknown relay label $lbl"; exit 1 ;;
+  esac
+  HALF_ARGS=(-half-out "$TMP/half-$lbl-fwd.jsonl")
+  if [[ "$lbl" != "$EXIT_LABEL" ]]; then
+    HALF_ARGS+=(-half-out-rev "$TMP/half-$lbl-rev.jsonl")
+  fi
   if [[ "$lbl" == "$EXIT_LABEL" ]]; then
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun "${PADDING_ARGS[@]}" \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
       -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
-      -claim-out "$TMP/claim.json" -usage-session "$USAGE_SESSION" \
+      -grant-fwd "$GF" -grant-rev "$GR" "${HALF_ARGS[@]}" \
+      -claim-out "$TMP/claim.json" \
+      -node-claim-out-rev "$TMP/node-claim-$lbl-rev.json" \
+      -usage-session "$USAGE_SESSION" \
       -usage-epoch "$USAGE_EPOCH" -usage-interval "$USAGE_INTERVAL" \
-      -exit-meter-out "$TMP/exit-meter.json" \
       > "$TMP/$lbl.log" 2>&1 &
   else
     bin/matrixlab relay -file "$TMP/$lbl.json" -tun "${PADDING_ARGS[@]}" \
       -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-$lbl.jsonl" \
       -receipt-out-rev "$TMP/receipts-$lbl-rev.jsonl" \
-      -usage-epoch "$USAGE_EPOCH" \
+      -grant-fwd "$GF" -grant-rev "$GR" "${HALF_ARGS[@]}" \
+      -node-claim-out "$TMP/node-claim-$lbl-fwd.json" \
+      -node-claim-out-rev "$TMP/node-claim-$lbl-rev.json" \
+      -usage-session "$USAGE_SESSION" -usage-epoch "$USAGE_EPOCH" \
       > "$TMP/$lbl.log" 2>&1 &
   fi
   RELAY_PID[$lbl]=$!
@@ -252,40 +339,6 @@ for _ in $(seq 1 60); do
   sleep .1
 done
 ip -4 addr show dvpn1 2>/dev/null | grep -q '10.99.0.1/24' || { echo 'exit TUN missing'; cat "$TMP"/*.log; exit 1; }
-# ---- independent observer: after the exit TUN exists, before HTTP ----
-# The observer is a separate process with a separate Ed25519 identity. It reads
-# kernel counters (never packet capture) from a per-netns sysfs mount: the
-# inherited /sys is tagged with the parent netns, so it would not show dvpn1.
-OBSERVER_JSONL="$TMP/observer-reports.jsonl"
-OBSERVER_PID=""
-OBSERVER_ENABLED=0
-if [[ "${DVPN_OBSERVER:-1}" == "1" ]]; then
-  OBSERVER_ENABLED=1
-  echo '== independent observer (after exit TUN, before HTTP) =='
-  OBSERVER_SYSFS="$TMP/netns-sys"
-  mkdir -p "$OBSERVER_SYSFS"
-  mount -t sysfs sysfs "$OBSERVER_SYSFS" \
-    || { echo 'observer: cannot mount a per-netns sysfs'; exit 1; }
-  [[ -e "$OBSERVER_SYSFS/class/net/dvpn1/statistics/rx_bytes" ]] \
-    || { echo 'observer: per-netns sysfs does not expose dvpn1'; ls "$OBSERVER_SYSFS/class/net"; exit 1; }
-  [[ -e "$OBSERVER_SYSFS/class/net/lo/statistics/rx_bytes" ]] \
-    || { echo 'observer: per-netns sysfs does not expose lo'; exit 1; }
-  rm -f "$OBSERVER_JSONL"
-  bin/observer -tun dvpn1 -public lo -interval 200ms \
-    -key "$TMP/observer.key" -jsonl "$OBSERVER_JSONL" \
-    -id exit-observer -listen 127.0.0.1:19191 \
-    -sysfs-root "$OBSERVER_SYSFS/class/net" > "$TMP/observer.log" 2>&1 & OBSERVER_PID=$!
-  PIDS+=($!)
-  for _ in $(seq 1 60); do
-    curl -sf "http://127.0.0.1:19191/health" >/dev/null 2>&1 && break
-    sleep .1
-  done
-  curl -sf "http://127.0.0.1:19191/health" >/dev/null \
-    || { echo 'observer did not start'; cat "$TMP/observer.log"; exit 1; }
-  grep -q 'observer: id=exit-observer' "$TMP/observer.log" \
-    || { echo 'observer identity log missing'; cat "$TMP/observer.log"; exit 1; }
-  cat "$TMP/observer.log"
-fi
 echo '== http on exit TUN =='
 python3 -u -m http.server 8080 --bind 10.99.0.1 --directory "$ROOT" > "$TMP/http.log" 2>&1 & PIDS+=($!)
 sleep .3
@@ -306,14 +359,19 @@ for _ in $(seq 1 60); do
 done
 grep -q 'matrixgate listening on' "$TMP/matrixgate.log" || { echo 'gateway did not listen'; cat "$TMP/matrixgate.log"; exit 1; }
 echo '== client (single-layer encrypt to exit; relays forward opaque; TLS/ECH to gateway) =='
-bin/chainclient -cmd keygen -out "$TMP/usage.key" >/dev/null
-USAGE_KEY=$(cat "$TMP/usage.key")
+AUDIT_ARGS=()
+if [[ "$AUDIT_ENABLED" == "1" ]]; then
+  AUDIT_ARGS+=(-audit-candidates-out "$TMP/audit-candidates.json" \
+    -audit-commitment-out "$TMP/audit-commitment.json" \
+    -audit-tier "$AUDIT_TIER")
+fi
 CLIENT_START_NS=$(date +%s%N)
 nsenter -t "$NS" -n bin/matrixlab client -file "$TMP/client.json" -tun "${PADDING_ARGS[@]}" \
   -tls-framing auto \
   -tls -tls-gate 10.200.0.1:17443 -tls-name dvpn.local -tls-pin "$LEAF_SHA" \
-  -ech-config "$ECH" -usage-key "$USAGE_KEY" \
+  -ech-config "$ECH" -usage-key "$USAGE_KEY" "${AUDIT_ARGS[@]}" \
   -session "$USAGE_SESSION" -receipt-out "$TMP/receipts-client.jsonl" \
+  -half-out "$TMP/half-client-rev.jsonl" \
   -usage-out "$TMP/grant.json" -usage-session "$USAGE_SESSION" \
   -usage-epoch "$USAGE_EPOCH" -usage-client client -usage-interval "$USAGE_INTERVAL" \
   > "$TMP/client.log" 2>&1 & CPID=$!
@@ -336,9 +394,9 @@ assert g["session"] == "matrix" and g["epoch"] == 1, g
 assert len(base64.b64decode(g["receipt_pub"])) == 32, g
 assert len(base64.b64decode(g["pub"])) == 32, g
 assert len(base64.b64decode(g["sig"])) == 64, g
-assert g["bytes"] == 0 and g["packets"] == 0, g
+assert g["max_bytes"] == 0 and g["max_packets"] == 0, g
 print("grant@open: session=%s epoch=%d bytes=%d packets=%d" % (
-    g["session"], g["epoch"], g["bytes"], g["packets"]))
+    g["session"], g["epoch"], g["max_bytes"], g["max_packets"]))
 PYGRANT
 if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
   echo '== open manifest + Session START registered before any data =='
@@ -347,7 +405,7 @@ if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
   # six directed links, the sender/receiver mapping and a deadline.
   bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
     -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
-    -grant "$TMP/grant.json" -mode open -ttl 30m -out "$EVIDENCE_DIR/open-manifest.json"
+    -grant "$GRANT_EXIT_FWD" "${GRANT_REF_ARGS[@]}" -mode open -ttl 30m -out "$EVIDENCE_DIR/open-manifest.json"
   OPEN_MANIFEST_AT_NS=$(date +%s%N)
   python3 - "$EVIDENCE_DIR/open-manifest.json" <<'PYOPEN'
 import json, sys
@@ -355,6 +413,7 @@ m = json.load(open(sys.argv[1]))
 assert m["final"] is False, m
 assert m["claim_hash"] == "", m
 assert len(m["expected_nodes"]) == 4, m
+assert len(m.get("grant_refs", [])) == 6, m
 assert len(m["expected_links"]) == 6, m
 assert len(m["sender_receiver_mapping"]) == 6, m
 assert m["evidence_deadline"], m
@@ -376,15 +435,15 @@ v = json.load(open(sys.argv[1]))
 assert v["counts"]["manifests"] == 1, v["counts"]
 assert v["counts"]["session_events"] == 1, v["counts"]
 assert not v.get("conflicts"), v.get("conflicts")
-print("pre-data collector view: manifests=%d session_events=%d receipts=%d exit_meters=%d conflicts=0" % (
+print("pre-data collector view: manifests=%d session_events=%d receipts=%d conflicts=0" % (
     v["counts"]["manifests"], v["counts"]["session_events"],
-    v["counts"]["receipts"], v["counts"]["exit_meters"]))
+    v["counts"]["receipts"]))
 PYPREDATA
 fi
 sleep .1
 CURL_START_NS=$(date +%s%N)
 for _ in $(seq 1 "$CURL_REPEATS"); do
-  OUT=$(nsenter -t "$NS" -n curl -sS --max-time 5 http://10.99.0.1:8080/ 2>&1) || { echo "curl failed: $OUT"; cat "$TMP"/*.log; exit 1; }
+  OUT=$(nsenter -t "$NS" -n curl --noproxy '*' -sS --max-time 5 http://10.99.0.1:8080/ 2>&1) || { echo "curl failed: $OUT"; cat "$TMP"/*.log; exit 1; }
 done
 CURL_END_NS=$(date +%s%N)
 CURL_TOTAL_MS=$(( (CURL_END_NS-CURL_START_NS)/1000000 ))
@@ -416,15 +475,6 @@ print("ordering: open_manifest_created_at=%s open_manifest_received_at=%s start_
     m["created_at"], recs[0]["received_at"], start["at"], sys.argv[4]))
 PYORDER
 fi
-if [[ "$OBSERVER_ENABLED" == "1" ]]; then
-  for _ in $(seq 1 100); do
-    [[ -s "$OBSERVER_JSONL" ]] && break
-    sleep .05
-  done
-  [[ -s "$OBSERVER_JSONL" ]] \
-    || { echo 'observer produced no JSONL reports'; cat "$TMP/observer.log"; exit 1; }
-  echo "observer JSONL: $(wc -l < "$OBSERVER_JSONL") signed reports after first request"
-fi
 echo '== gateway TLS/ECH (actual handshake state) =='
 grep -H 'matrixgate' "$TMP/matrixgate.log" || cat "$TMP/matrixgate.log"
 grep -q 'version=0x0304' "$TMP/matrixgate.log" || { echo 'gateway did not negotiate TLS 1.3'; cat "$TMP/matrixgate.log"; exit 1; }
@@ -455,6 +505,53 @@ wait "$CPID" 2>/dev/null || true
 CPID=""
 CLIENT_END_NS=$(date +%s%N)
 echo "client wall_ms=$(( (CLIENT_END_NS-CLIENT_START_NS)/1000000 ))"
+if [[ "$AUDIT_ENABLED" == "1" ]]; then
+  echo '== client-side randomized audit =='
+  [[ -s "$TMP/audit-candidates.json" ]] || { echo 'audit candidates missing'; cat "$TMP/client.log"; exit 1; }
+  [[ -s "$TMP/audit-commitment.json" ]] || { echo 'audit commitment missing'; cat "$TMP/client.log"; exit 1; }
+  CLIENT_PUB=$(python3 - "$TMP/grant.json" <<'PYAUDITPUB'
+import base64, json, sys
+g = json.load(open(sys.argv[1]))
+print(base64.b64decode(g["pub"]).hex())
+PYAUDITPUB
+)
+  set +e
+  bin/auditor audit-samples \
+    -candidates "$TMP/audit-candidates.json" \
+    -commitment "$TMP/audit-commitment.json" \
+    -seed "$AUDIT_SEED" -tier "$AUDIT_TIER" \
+    -client-pub "$CLIENT_PUB" \
+    -out "$TMP/audit-samples.json" \
+    -history-out "$TMP/audit-history.json" \
+    -status-out "$TMP/audit-status.json" \
+    > "$TMP/audit-samples.log" 2>&1
+  AUDIT_RC=$?
+  set -e
+  cat "$TMP/audit-samples.log"
+  [[ "$AUDIT_RC" -eq 0 ]] || { echo "sampling audit rc=$AUDIT_RC"; exit 1; }
+  python3 - "$TMP/audit-samples.json" <<'PYAUDITCHECK'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "NORMAL", r
+assert r["selected"] >= 1, r
+assert r["stats"]["success"] >= 1, r
+assert r["trust_anchor"] == "pinned", r
+print("sampling audit: status=%s selected=%d/%d success=%d no_response=%d rate=%.4f root=%s" % (
+    r["status"], r["selected"], r["commitment_count"],
+    r["stats"]["success"], r["stats"]["no_response"], r["stats"]["failure_rate"],
+    r["commitment_root"]))
+PYAUDITCHECK
+  [[ -s "$TMP/audit-status.json" ]] || { echo 'audit status file missing'; exit 1; }
+  AUDIT_EXIT_ID=$(python3 - "$TMP/audit-status.json" <<'PYAUDITID'
+import json, sys
+m = json.load(open(sys.argv[1]))
+assert len(m) == 1, m
+print(next(iter(m)))
+PYAUDITID
+)
+  bin/matrixlab admit -exit-id "$AUDIT_EXIT_ID" -exit-tier basic \
+    -status-file "$TMP/audit-status.json" -required-tier basic
+fi
 grep -q 'usage final grant' "$TMP/client.log" || { echo 'client did not write a final grant on SIGTERM'; cat "$TMP/client.log"; exit 1; }
 # The client drains L0 receipts before it exits. Assert the sender-side final
 # state, not just that a ledger file exists.
@@ -500,8 +597,7 @@ reverse_link_complete "$TMP/$POS0_LABEL.log" matrix/0/reverse \
 # The exit writes a signed claim periodically. Once the client has stopped no
 # more user data arrives, so wait until the claim equals the final grant, sign
 # the final manifest with the actual ranges, and register CLOSE/receipts before
-# the exit (and dvpn1) is stopped. This keeps the independent observer on a live
-# interface for its entire lifetime.
+# the exit (and dvpn1) is stopped.
 if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
   echo '== wait for the exit claim to equal the final grant =='
   CLAIM_MATCH=0
@@ -510,8 +606,8 @@ if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
 import json, sys
 g = json.load(open(sys.argv[1]))
 c = json.load(open(sys.argv[2]))
-assert g["bytes"] == c["bytes"] and g["packets"] == c["packets"], (
-    g["bytes"], g["packets"], c["bytes"], c["packets"])
+assert g["max_bytes"] == c["bytes"] and g["max_packets"] == c["packets"], (
+    g["max_bytes"], g["max_packets"], c["bytes"], c["packets"])
 PYCLAIM
     then CLAIM_MATCH=1; break; fi
     sleep .05
@@ -521,7 +617,7 @@ PYCLAIM
   echo '== evidence close-out: final manifest + CLOSE + receipts =='
   bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
     -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
-    -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
+    -grant "$GRANT_EXIT_FWD" "${GRANT_REF_ARGS[@]}" -claim "$TMP/claim.json" \
     -mode final -ttl 30m \
     -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
     -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
@@ -532,6 +628,7 @@ m = json.load(open(sys.argv[1]))
 assert m["final"] is True, m
 assert m["claim_hash"], m
 assert len(m["actual_ranges"]) == 6, m
+assert len(m.get("grant_refs", [])) == 6, m
 print("final manifest: created_at=%s claim_hash=%s ranges=%d" % (
     m["created_at"], m["claim_hash"], len(m["actual_ranges"])))
 PYFINAL
@@ -548,69 +645,54 @@ PYFINAL
     -kind receipt -file "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -require-all
   bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
     -kind manifest -file "$EVIDENCE_DIR/final-manifest.json" -require-all
+  # Offline coverage is measured from the same signed manifest and the local
+  # ledgers; it does not need the collector. Every relay's receipt ledger is an
+  # input, so a run where a relay never uploaded its receipts cannot show full
+  # per-node coverage.
+  echo '== evidence coverage (offline: node x link x direction) =='
+  bin/auditor coverage \
+    -open-manifest "$EVIDENCE_DIR/open-manifest.json" \
+    -final-manifest "$EVIDENCE_DIR/final-manifest.json" \
+    -ledger "$TMP/receipts-client.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
+    -session "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -out "$EVIDENCE_DIR/coverage.json"
+  python3 - "$EVIDENCE_DIR/coverage.json" <<'PYCOV'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "EVIDENCE_COMPLETE", r
+assert r["overall"]["expected_count"] > 0, r
+assert r["overall"]["valid_count"] == r["overall"]["expected_count"], r
+assert r["overall"]["invalid_count"] == 0, r
+fwd = [c for c in r["cells"] if c["direction"] == "FORWARD"]
+rev = [c for c in r["cells"] if c["direction"] == "REVERSE"]
+assert fwd and rev, r
+assert all(c["valid_count"] > 0 for c in fwd + rev), r
+assert all(n["forward"]["verified_service_volume"] > 0 for n in r["nodes"]), r
+assert all(n["reverse"]["verified_service_volume"] > 0 for n in r["nodes"]), r
+print("coverage: status=%s expected=%d valid=%d missing=%d invalid=%d cells=%d nodes=%d" % (
+    r["status"], r["overall"]["expected_count"], r["overall"]["valid_count"],
+    r["overall"]["missing_count"], r["overall"]["invalid_count"],
+    len(r["cells"]), len(r["nodes"])))
+PYCOV
   EVIDENCE_ARGS=(-evidence-dir "$EVIDENCE_DIR/data" -manifest "$EVIDENCE_DIR/final-manifest.json" \
     -evidence-out "$EVIDENCE_DIR/evidence-audit.json" -evidence-require-final)
   AUDIT_SUMMARY_ARGS=(-audit-summary-file "$EVIDENCE_DIR/evidence-audit.json")
-fi
-# ---- stop the independent observer after HTTP and final evidence ----
-OBSERVER_PUB=""
-if [[ "$OBSERVER_ENABLED" == "1" ]]; then
-  echo '== stop independent observer; derive its pin from the signed JSONL =='
-  kill -TERM "$OBSERVER_PID" 2>/dev/null || true
-  for _ in $(seq 1 100); do
-    kill -0 "$OBSERVER_PID" 2>/dev/null || break
-    sleep .05
-  done
-  wait "$OBSERVER_PID" 2>/dev/null || true
-  OBSERVER_PID=""
-  grep -q 'observer: stopped' "$TMP/observer.log" \
-    || { echo 'observer did not stop cleanly'; cat "$TMP/observer.log"; exit 1; }
-  [[ -s "$OBSERVER_JSONL" ]] \
-    || { echo 'observer JSONL missing after stop'; cat "$TMP/observer.log"; exit 1; }
-  # Derive the pinned observer key from the signed reports themselves, never
-  # from observer.key. report-pub fails if no valid OBSERVED window exists or
-  # if any report was tampered with.
-  OBSERVER_PUB_OUT=$(bin/observer report-pub -jsonl "$OBSERVER_JSONL")
-  echo "$OBSERVER_PUB_OUT"
-  OBSERVER_PUB=$(sed -n 's/.*pub=\([0-9a-f]\{64\}\).*/\1/p' <<<"$OBSERVER_PUB_OUT")
-  [[ -n "$OBSERVER_PUB" ]] || { echo 'observer pub missing from signed JSONL'; exit 1; }
-  python3 - "$OBSERVER_JSONL" "$CURL_START_NS" "$CURL_END_NS" "$OBSERVER_PUB" <<'PYOBS'
-import base64, json, sys
-path, first, last, pub = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-reports = [json.loads(line) for line in open(path) if line.strip()]
-assert reports, "no observer reports"
-pubs = {base64.b64decode(r["observer_pub"]).hex() for r in reports}
-assert pubs == {pub}, (pubs, pub)
-observed = [r for r in reports if r["status"] == "OBSERVED"]
-assert observed, "no OBSERVED report"
-overlap = [r for r in reports
-           if r["window_start_unix_nano"] <= last and r["window_end_unix_nano"] >= first]
-assert overlap, "no observer window overlaps the HTTP data window"
-tun_forward = sum(r["bytes_seen"] for r in reports
-                  if r["observation_point"] == "exit_tun" and r["direction"] == "FORWARD")
-assert tun_forward > 0, "observer never saw forward TUN bytes"
-print("observer: reports=%d observed=%d http_overlap_windows=%d exit_tun_forward_bytes=%d pub=%s" % (
-    len(reports), len(observed), len(overlap), tun_forward, pub))
-PYOBS
-  if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
-    EVIDENCE_ARGS+=(-observer-report "$OBSERVER_JSONL" -observer-pub "$OBSERVER_PUB")
-  fi
 fi
 # The exit position also flushes a final claim on SIGTERM.
 EXIT_PID="${RELAY_PID[$EXIT_LABEL]}"
 kill -TERM "$EXIT_PID" 2>/dev/null || true
 wait "$EXIT_PID" 2>/dev/null || true
 grep -q 'usage final claim' "$TMP/$EXIT_LABEL.log" || { echo 'exit did not write a final claim on SIGTERM'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
-[[ -s "$TMP/exit-meter.json" ]] || { echo 'exit meter file missing'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
-grep -q 'exit meter accepted_ip_forward=' "$TMP/$EXIT_LABEL.log" \
-  || { echo 'exit did not log final exit meter counters'; cat "$TMP/$EXIT_LABEL.log"; exit 1; }
 if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
   # The final claim must not have changed after the final manifest was signed;
   # the final manifest registered this claim hash before the exit stopped.
   cmp -s "$EVIDENCE_DIR/claim-at-final.json" "$TMP/claim.json" \
     || { echo 'final claim changed after the final manifest was signed'; exit 1; }
-  bin/evidence-uploader upload -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/$EXIT_LABEL.json" \
-    -kind exit-meter -file "$TMP/exit-meter.json" -require-all
   bin/evidence-uploader query -server "http://127.0.0.1:$EVIDENCE_PORT" -participant "$TMP/client.json" \
     -session "$USAGE_SESSION" -out "$EVIDENCE_DIR/view.json"
   python3 - "$EVIDENCE_DIR/view.json" <<'PYEVID'
@@ -618,10 +700,14 @@ import json, sys
 v = json.load(open(sys.argv[1]))
 print("evidence query: counts=%s conflicts=%d" % (v["counts"], len(v.get("conflicts", []))))
 assert v["counts"]["receipts"] > 0, v
-assert v["counts"]["exit_meters"] == 1, v
 assert v["counts"]["session_events"] == 2, v
 assert v["counts"]["manifests"] == 2, v
 assert not v.get("conflicts"), v
+# The client only uploads L0 FORWARD. The other six directed links can only be
+# present if pos0/pos1/exit uploaded their own receipt ledgers.
+sources = {r["source_node_id"] for r in v["records"] if r["evidence_type"] == "BatchReceipt"}
+assert len(sources) == 4, sources
+print("receipt submitters: %d distinct participants (client + two relays + exit)" % len(sources))
 PYEVID
 fi
 # Stop the two forwarding relays after their downstream receipt work is done.
@@ -632,6 +718,74 @@ for lbl in "$POS0_LABEL" "$POS1_LABEL"; do
     wait "$pid" 2>/dev/null || true
   fi
 done
+if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
+  echo '== P2 receipt states: one state per link/direction/sequence range =='
+  # Half-signed ledgers are written by the receiving side. They let the auditor
+  # distinguish MISSING_RECEIVER (no receiver signature) from UNCOUNTERSIGNED
+  # (receiver signed, sender did not countersign) without treating either as
+  # verified service.
+  HALF_ARGS=()
+  for f in "$TMP/half-client-rev.jsonl" \
+    "$TMP/half-$POS0_LABEL-fwd.jsonl" "$TMP/half-$POS0_LABEL-rev.jsonl" \
+    "$TMP/half-$POS1_LABEL-fwd.jsonl" "$TMP/half-$POS1_LABEL-rev.jsonl" \
+    "$TMP/half-$EXIT_LABEL-fwd.jsonl"; do
+    [[ -s "$f" ]] && HALF_ARGS+=(-half-ledger "$f")
+  done
+  bin/auditor receipt-state \
+    -open-manifest "$EVIDENCE_DIR/open-manifest.json" \
+    -final-manifest "$EVIDENCE_DIR/final-manifest.json" \
+    -ledger "$TMP/receipts-client.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
+    "${HALF_ARGS[@]}" \
+    -out "$EVIDENCE_DIR/receipt-state.json"
+  python3 - "$EVIDENCE_DIR/receipt-state.json" <<'PYRSTATE'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print("receipt-state: status=%s expected=%d confirmed=%d missing_receiver=%d uncountersigned=%d conflict=%d late=%d verified_bytes=%d unconfirmed_bytes=%d" % (
+    r["status"], r["expected_sequences"], r["counts"]["CONFIRMED"],
+    r["counts"]["MISSING_RECEIVER"], r["counts"]["UNCOUNTERSIGNED"],
+    r["counts"]["CONFLICT"], r["counts"]["LATE"],
+    r["verified_bytes"], r["unconfirmed_bytes"]))
+assert r["status"] == "RECEIPT_STATE_COMPLETE", r
+assert r["counts"]["CONFIRMED"] > 0, r
+for k in ("MISSING_RECEIVER", "UNCOUNTERSIGNED", "CONFLICT", "LATE"):
+    assert r["counts"][k] == 0, (k, r["counts"])
+assert r["verified_bytes"] > 0, r
+assert r["unconfirmed_bytes"] == 0, r
+PYRSTATE
+fi
+
+if [[ "$EVIDENCE_ENABLED" != "1" ]]; then
+  # Offline settlement evidence is still required for the exit reverse
+  # NodeReport even when the collector/upload path is disabled.
+  mkdir -p "$EVIDENCE_DIR"
+  bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -grant "$GRANT_EXIT_FWD" "${GRANT_REF_ARGS[@]}" -mode open -ttl 30m \
+    -out "$EVIDENCE_DIR/open-manifest.json"
+  bin/matrixlab evidence-manifest -priv "$TMP/client.json" -matrix "$TMP/matrix.json" -row 0 \
+    -session "$USAGE_SESSION" -flow "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -grant "$GRANT_EXIT_FWD" "${GRANT_REF_ARGS[@]}" -claim "$TMP/claim.json" \
+    -mode final -ttl 30m \
+    -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
+    -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
+    -out "$EVIDENCE_DIR/final-manifest.json"
+  bin/auditor coverage \
+    -open-manifest "$EVIDENCE_DIR/open-manifest.json" \
+    -final-manifest "$EVIDENCE_DIR/final-manifest.json" \
+    -ledger "$TMP/receipts-client.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL.jsonl" \
+    -ledger "$TMP/receipts-$POS0_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$POS1_LABEL-rev.jsonl" \
+    -ledger "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
+    -session "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
+    -out "$EVIDENCE_DIR/coverage.json"
+fi
 echo '== per-link receipts: L0 client->pos0, L1 pos0->pos1, L2 pos1->pos2 =='
 # Record the final sender-side status after the relays stopped.
 grep -E 'receipts link=matrix/0 ' "$TMP/client.log" | tail -1
@@ -642,7 +796,7 @@ grep -E 'receipts link=matrix/2/reverse' "$TMP/$EXIT_LABEL.log" | tail -1
 grep -E 'receipts link=matrix/1/reverse' "$TMP/$POS1_LABEL.log" | tail -1
 grep -E 'receipts link=matrix/0/reverse' "$TMP/$POS0_LABEL.log" | tail -1
 bin/metercheck -session "$USAGE_SESSION" -epoch "$USAGE_EPOCH" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
+  -grant "$GRANT_EXIT_FWD" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" \
   -l1 "$TMP/receipts-$POS0_LABEL.jsonl" \
   -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
@@ -680,7 +834,7 @@ g = json.load(open(tmp + "/grant.json"))
 c = json.load(open(tmp + "/claim.json"))
 import base64
 print("grant: session=%s client=%s node=%s epoch=%d bytes=%d packets=%d" % (
-    g["session"], g["client"], g["node"], g["epoch"], g["bytes"], g["packets"]))
+    g["session"], g["client"], g["node"], g["epoch"], g["max_bytes"], g["max_packets"]))
 print("claim: session=%s node=%s epoch=%d bytes=%d packets=%d" % (
     c["session"], c["node"], c["epoch"], c["bytes"], c["packets"]))
 assert g["session"] == c["session"] and g["epoch"] == c["epoch"], (g, c)
@@ -688,57 +842,48 @@ assert g["node"] == c["node"], (g["node"], c["node"])
 # The settlement metric is wire ciphertext bytes on every link, so the client
 # grant and the exit claim must agree exactly. A prefix on either side is a
 # truncated run, not a discount.
-assert g["bytes"] == c["bytes"] and g["packets"] == c["packets"], (g, c)
-assert g["bytes"] > 0 and g["packets"] > 0, (g, c)
+assert g["max_bytes"] == c["bytes"] and g["max_packets"] == c["packets"], (g, c)
+assert g["max_bytes"] > 0 and g["max_packets"] > 0, (g, c)
 assert len(base64.b64decode(g["receipt_pub"])) == 32, g
 assert len(base64.b64decode(c["receipt_pub"])) == 32, c
 assert g["receipt_pub"] != c["receipt_pub"], (g["receipt_pub"], c["receipt_pub"])
+# Exit node identity: chain NodeID == receipt_pub == claim signer key.
+assert c["node"] == base64.b64decode(c["receipt_pub"]).hex(), (c["node"], c["receipt_pub"])
+assert c["pub"] == c["receipt_pub"], "exit claim signer must be the exit receipt key"
 PY
-SETTLE_OUT="$(go run ./cmd/settle -grant "$TMP/grant.json" -claim "$TMP/claim.json" 2>&1)" || { echo "settle failed: $SETTLE_OUT"; exit 1; }
+SETTLE_OUT="$(go run ./cmd/settle -grant "$GRANT_EXIT_FWD" -claim "$TMP/claim.json" 2>&1)" || { echo "settle failed: $SETTLE_OUT"; exit 1; }
 echo "$SETTLE_OUT"
 grep -q 'paid_bytes=[1-9][0-9]*' <<<"$SETTLE_OUT" || { echo 'settle paid nothing'; exit 1; }
 if grep -qiE 'signature|mismatch|no claim' <<<"$SETTLE_OUT"; then
   echo 'settle reported a signature/mismatch problem'
   exit 1
 fi
-echo '== chain: register exit node and settle usage =='
-NODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node"])' "$TMP/claim.json")
-bin/chainclient -url http://127.0.0.1:18080 -cmd keygen -out "$TMP/exit-chain.key" >/dev/null
-bin/chainclient -url http://127.0.0.1:18080 -cmd register -key "$TMP/exit-chain.key" \
-  -node "$NODE" -endpoint "10.200.0.1:18103" -region r1 -stake 500 -price 1
+echo '== chain: settle exit usage (nodes were registered before the session) =='
 bin/auditor -session "$USAGE_SESSION" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
+  -grant "$GRANT_EXIT_FWD" -claim "$TMP/claim.json" \
   -l0 "$TMP/receipts-client.jsonl" -l1 "$TMP/receipts-$POS0_LABEL.jsonl" -l2 "$TMP/receipts-$POS1_LABEL.jsonl" \
   -r0 "$TMP/receipts-$POS0_LABEL-rev.jsonl" -r1 "$TMP/receipts-$POS1_LABEL-rev.jsonl" -r2 "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -reverse \
-  -exit-meter "$TMP/exit-meter.json" \
   -key "$TMP/auditor.key" -out "$TMP/audit.json" "${EVIDENCE_ARGS[@]}"
 if [[ "${DVPN_EVIDENCE:-1}" == "1" ]]; then
-  python3 - "$EVIDENCE_DIR/evidence-audit.json" "$OBSERVER_ENABLED" <<'PYEVID2'
+  python3 - "$EVIDENCE_DIR/evidence-audit.json" <<'PYEVID2'
 import json, sys
 r = json.load(open(sys.argv[1]))
-print("evidence audit: status=%s expected=%d received=%d missing=%d late=%d conflicts=%d observer=%s observer_reports=%d settlement_eligible=%s" % (
+print("evidence audit: status=%s expected=%d received=%d missing=%d late=%d conflicts=%d settlement_eligible=%s" % (
     r["status"], r["expected_evidence_count"], r["received_evidence_count"],
     r["missing_evidence_count"], r["late_evidence_count"], r["conflict_count"],
-    r["observer_status"], len(r.get("observer_reports", [])), r["settlement_eligible"]))
+    r["settlement_eligible"]))
 assert r["status"] == "CONSISTENT", r
 assert r["settlement_eligible"] is False, r
 assert r["missing_evidence_count"] == 0, r
 assert r["late_evidence_count"] == 0, r
 assert r["conflict_count"] == 0, r
 assert r["receipt_batches"] >= 6, r
-assert r["exit_meters"] == 1, r
 assert r["session_events"] == 2, r
-if sys.argv[2] == "1":
-    assert r["observer_status"] == "OBSERVED", r
-    assert r["observer_ids"] == ["exit-observer"], r
-    assert r.get("observer_reports"), r
-else:
-    assert r["observer_status"] == "NOT_PROVIDED", r
 assert r["auditor_sig"], r
 PYEVID2
 fi
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -key "$TMP/usage.key" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
+  -grant "$GRANT_EXIT_FWD" -claim "$TMP/claim.json" -price 1 \
   -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub" "${AUDIT_SUMMARY_ARGS[@]}"
 echo '== reverse settlement: explicit direction + client-signed reverse authorization =='
 REV_BYTES=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reverse_totals"]["bytes"])' "$TMP/audit.json")
@@ -748,7 +893,7 @@ REV_PACKETS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["r
 # reverse settlement that the chain cannot properly authorize.
 set +e
 bin/chainclient -url http://127.0.0.1:18080 -cmd settle -direction reverse -key "$TMP/usage.key" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
+  -grant "$GRANT_EXIT_FWD" -claim "$TMP/claim.json" -price 1 \
   -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub" \
   > "$TMP/reverse-noauth.out" 2>&1
 REV_NOAUTH_RC=$?
@@ -757,13 +902,82 @@ set -e
 grep -q 'NOT SETTLED' "$TMP/reverse-noauth.out" \
   || { echo 'reverse no-auth path did not report NOT SETTLED'; cat "$TMP/reverse-noauth.out"; exit 1; }
 cat "$TMP/reverse-noauth.out"
-bin/chainclient -url http://127.0.0.1:18080 -cmd reverse-grant -key "$TMP/usage.key" \
-  -session "$USAGE_SESSION" -client client -node "$NODE" -epoch "$USAGE_EPOCH" \
-  -bytes "$REV_BYTES" -packets "$REV_PACKETS" -out "$TMP/reverse-grant.json"
-bin/chainclient -url http://127.0.0.1:18080 -cmd settle -direction reverse -key "$TMP/usage.key" \
-  -grant "$TMP/grant.json" -claim "$TMP/claim.json" -price 1 \
-  -audit "$TMP/audit.json" -auditor-pub "$TMP/auditor.key.pub" \
-  "${AUDIT_SUMMARY_ARGS[@]}" -reverse-grant "$TMP/reverse-grant.json"
+echo '== per-node settlement: permissionless, using pre-session grants =='
+# The node id is the relay's self-certifying receipt public key. The relay's
+# claim is signed with the receipt key it already owns; the client signed the
+# grant once before the session and does not sign the settlement.
+settle_node_report() {
+  local label="$1" node="$2" direction="$3" suffix="$4" tag="$5" grant="$6" claim="$7"
+  shift 7
+  local report="$TMP/node-report-$tag.json"
+  local bytes
+  bytes=$(python3 - "$EVIDENCE_DIR/coverage.json" "$node" "$direction" <<'PY'
+import json, sys
+cov = json.load(open(sys.argv[1]))
+node, direction = sys.argv[2], sys.argv[3].upper()
+for n in cov.get("nodes", []):
+    if n.get("node_id") == node:
+        d = n["forward"] if direction == "FORWARD" else n["reverse"]
+        print(d.get("verified_service_volume", 0))
+        break
+else:
+    raise SystemExit("node %s not found in coverage" % node)
+PY
+)
+  [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 ]] \
+    || { echo "coverage volume missing for $node $direction"; exit 1; }
+  [[ -s "$claim" ]] || { echo "node claim missing: $claim"; cat "$TMP/$label.log"; exit 1; }
+  [[ -s "$grant" ]] || { echo "pre-session grant missing: $grant"; exit 1; }
+  local ledger_args=()
+  local ledger
+  for ledger in "$@"; do
+    [[ -s "$ledger" ]] || { echo "ledger missing for $label $direction: $ledger"; exit 1; }
+    ledger_args+=(-ledger "$ledger")
+  done
+  bin/auditor node-settle-report -coverage "$EVIDENCE_DIR/coverage.json" \
+    -grant "$grant" -claim "$claim" "${ledger_args[@]}" \
+    -node "$node" -direction "$direction" -session "$USAGE_SESSION" \
+    -key "$TMP/auditor.key" -out "$report"
+  bin/chainclient -url http://127.0.0.1:18080 -cmd settle-node -permissionless \
+    -grant "$grant" -claim "$claim" -node-report "$report" \
+    -auditor-pub "$TMP/auditor.key.pub" -price 1 -direction "$direction" \
+    -node "$node" -session "$USAGE_SESSION" "${AUDIT_SUMMARY_ARGS[@]}" \
+    | tee "$TMP/node-settle-$tag.out"
+  grep -q 'settle-node: direction=' "$TMP/node-settle-$tag.out" \
+    || { echo "node settlement failed for $tag"; cat "$TMP/node-settle-$tag.out"; exit 1; }
+}
+settle_relay_node() {
+  local label="$1" node="$2" direction="$3" suffix="$4" tag="$5" grant="$6"
+  settle_node_report "$label" "$node" "$direction" "$suffix" "$tag" "$grant" \
+    "$TMP/node-claim-$label-$suffix.json" \
+    "$TMP/receipts-$label.jsonl" "$TMP/receipts-$label-rev.jsonl"
+}
+if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
+  settle_relay_node "$POS0_LABEL" "$POS0_NODE" forward fwd pos0-fwd "$GRANT_POS0_FWD"
+  settle_relay_node "$POS0_LABEL" "$POS0_NODE" reverse rev pos0-rev "$GRANT_POS0_REV"
+  settle_relay_node "$POS1_LABEL" "$POS1_NODE" forward fwd pos1-fwd "$GRANT_POS1_FWD"
+  settle_relay_node "$POS1_LABEL" "$POS1_NODE" reverse rev pos1-rev "$GRANT_POS1_REV"
+
+  echo '== duplicate node settlement must be rejected =='
+  set +e
+  bin/chainclient -url http://127.0.0.1:18080 -cmd settle-node -permissionless \
+    -grant "$GRANT_POS0_FWD" -claim "$TMP/node-claim-$POS0_LABEL-fwd.json" \
+    -node-report "$TMP/node-report-pos0-fwd.json" -auditor-pub "$TMP/auditor.key.pub" \
+    -price 1 -direction forward -node "$POS0_NODE" -session "$USAGE_SESSION" \
+    > "$TMP/node-resettle.out" 2>&1
+  RESETTLE_RC=$?
+  set -e
+  cat "$TMP/node-resettle.out"
+  [[ $RESETTLE_RC -ne 0 ]] || { echo 'duplicate node settlement was accepted'; exit 1; }
+  grep -qE 'already used|duplicate|reused|chain rejected|status=failed' "$TMP/node-resettle.out" \
+    || { echo 'duplicate node settlement failed for an unexpected reason'; cat "$TMP/node-resettle.out"; exit 1; }
+fi
+# Exit reverse settles through the NodeReport path with the pre-session reverse
+# grant and the exit receipt-key-signed reverse claim; legacy reverse-grant
+# submission is no longer a settlement bypass.
+settle_node_report "$EXIT_LABEL" "$EXIT_NODE" reverse rev exit-rev "$GRANT_EXIT_REV" \
+  "$TMP/node-claim-$EXIT_LABEL-rev.json" "$TMP/receipts-$EXIT_LABEL-rev.jsonl"
+
 bin/chainclient -url http://127.0.0.1:18080 -cmd state > "$TMP/chain-state.json"
 python3 - "$TMP/audit.json" <<'PY'
 import json, sys
@@ -771,42 +985,62 @@ r = json.load(open(sys.argv[1]))
 assert r["status"] == "PASS", r
 assert len(r["links"]) == 3 and len(r.get("reverse_links", [])) == 3, r
 assert r["reverse_totals"]["match"] is True, r
-ev = r.get("exit_evidence", [])
-assert len(ev) == 1, ev
-assert ev[0]["status"] == "PASS", ev
-c = ev[0]["counters"]
-assert c["accepted_ip_forward"] > 0, ev
-assert c["accepted_ip_reverse"] > 0, ev
-assert c["ingress_bytes"] >= c["accepted_ip_reverse"], ev
-assert c["egress_bytes"] <= c["accepted_ip_forward"], ev
-# Exit evidence is separate: L1 totals must remain the wire-byte totals.
+# L1 totals must remain the wire-byte totals.
 assert r["totals"]["bytes"] == r["paid_bytes"], r
-print("audit: forward batches=%s reverse batches=%s reverse_bytes=%d exit_ip_fwd=%d exit_egress=%d exit_ip_rev=%d exit_ingress=%d" % (
+print("audit: forward batches=%s reverse batches=%s reverse_bytes=%d" % (
     [l["batches"] for l in r["links"]],
     [l["batches"] for l in r["reverse_links"]],
-    r["reverse_totals"]["bytes"],
-    c["accepted_ip_forward"], c["egress_bytes"],
-    c["accepted_ip_reverse"], c["ingress_bytes"]))
+    r["reverse_totals"]["bytes"]))
 PY
-python3 - "$TMP/chain-state.json" "$NODE" <<'PY'
+python3 - "$TMP/chain-state.json" "$NODE" "${POS0_NODE:-}" "${POS1_NODE:-}" "$EVIDENCE_ENABLED" <<'PY'
 import json,sys
-st=json.load(open(sys.argv[1])); node=sys.argv[2]
+st=json.load(open(sys.argv[1])); node=sys.argv[2]; pos0=sys.argv[3]; pos1=sys.argv[4]
+evidence = sys.argv[5] == "1"
 assert st["paid"] > 0, st
 assert node in st["nodes"], st
 assert any(s["node"]==node for s in st["settlements"]), st
 dirs = {s.get("direction") for s in st["settlements"] if s["node"] == node}
 assert dirs >= {"FORWARD", "REVERSE"}, dirs
 summaries = {s.get("audit_summary_hash") for s in st["settlements"] if s["node"] == node}
-assert summaries and all(isinstance(x, str) and len(x) == 64 for x in summaries), summaries
+if evidence:
+    assert summaries and all(isinstance(x, str) and len(x) == 64 for x in summaries), summaries
+else:
+    assert all(not x for x in summaries), summaries
 # The chain stores reduced settlements, never raw receipts, audit bodies or
 # reverse authorizations.
 for s in st["settlements"]:
     assert "audit" not in s and "reverse_grant" not in s and "payload" not in s, s
+
+# Per-node relay settlements: pos0/pos1 each have forward + reverse, both paid
+# at the registered price (1), and both bind a node report hash. This block is
+# only present when the evidence/coverage path ran.
+if evidence:
+    for relay in (pos0, pos1):
+        assert relay in st["nodes"], st["nodes"]
+        rows = [s for s in st["settlements"] if s["node"] == relay]
+        assert {s.get("direction") for s in rows} == {"FORWARD", "REVERSE"}, rows
+        assert all(s["amount"] == s["bytes"] * 1 for s in rows), rows
+        assert all(s["bytes"] > 0 and s["packets"] > 0 for s in rows), rows
+        # P1: these relay settlements were submitted without a second client
+        # signature, against grants registered before the session.
+        assert all(s.get("permissionless") is True for s in rows), rows
+        assert all(s.get("grant_version") == 1 for s in rows), rows
+        assert all(s.get("client_pub") for s in rows), rows
+        assert all(isinstance(s.get("audit_hash"), str) and len(s["audit_hash"]) == 64 for s in rows), rows
+    # The path has four participants: the client is the payer named in every
+    # settlement's client field, and pos0/pos1/exit are the three service nodes.
+    participants = {s["client"] for s in st["settlements"]} | {s["node"] for s in st["settlements"]}
+    assert participants == {"client", node, pos0, pos1}, participants
+    assert len(st["settlements"]) == 6, st["settlements"]
+else:
+    participants = {s["client"] for s in st["settlements"]} | {s["node"] for s in st["settlements"]}
+    assert participants == {"client", node}, participants
 forward = [s for s in st["settlements"] if s.get("direction") == "FORWARD"]
 reverse = [s for s in st["settlements"] if s.get("direction") == "REVERSE"]
 assert sum(s["amount"] for s in forward) == sum(s["bytes"] for s in forward), forward
 assert sum(s["amount"] for s in reverse) == sum(s["bytes"] for s in reverse), reverse
-print("chain: node=%s paid=%d settlements=%d directions=%s" % (node, st["paid"], len(st["settlements"]), sorted(dirs)))
+print("chain: participants=%s paid=%d settlements=%d directions=%s" % (
+    sorted(participants), st["paid"], len(st["settlements"]), sorted({s.get("direction") for s in st["settlements"]})))
 PY
 echo '== padding/frame byte summary (Stage 3) =='
 grep -h 'matrix client stats:' "$TMP/client.log" | tail -1
@@ -852,4 +1086,7 @@ PY
 echo 'OK: TLS1.3+ECH gateway works: client TUN -> gateway -> first/second relay -> exit TUN -> HTTP'
 echo "OK: usage settled: paid_bytes>0 from client-signed grant and exit-signed claim"
 echo "OK: chaind registered exit and recorded settlement"
+if [[ "$EVIDENCE_ENABLED" == "1" ]]; then
+  echo "OK: per-node settlement: pos0/pos1 and exit reverse settled from signed nodesettle.Report, amount=bytes*price"
+fi
 echo "OK: per-link metering: metercheck confirmed the same >0 wire bytes/packets on forward L0/L1/L2 and on independent reverse L0/L1/L2 batches, anchored to grant/claim and auditor report"

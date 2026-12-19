@@ -37,6 +37,7 @@ type NetDKGNodeHealth struct {
 	Status   string `json:"status"`
 	Index    uint32 `json:"index"`
 	Identity string `json:"identity"`
+	Longterm string `json:"longterm"`
 	Sessions int    `json:"sessions"`
 }
 

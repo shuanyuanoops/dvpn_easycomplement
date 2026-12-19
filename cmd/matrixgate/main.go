@@ -48,6 +48,8 @@ func main() {
 	tlsName := flag.String("tls-name", "dvpn.local", "self-signed certificate SAN / ECH public name")
 	echMode := flag.Bool("ech", false, "generate an ECH key/config and require ECH")
 	echOut := flag.String("ech-out", "", "write the ECHConfigList here for clients")
+	handshakeTimeout := flag.Duration("handshake-timeout", 10*time.Second, "TLS handshake timeout")
+	idleTimeout := flag.Duration("idle-timeout", 5*time.Minute, "per-connection idle read/write timeout (0 disables)")
 	flag.Parse()
 
 	if *frameSize <= 0 {
@@ -96,13 +98,20 @@ func main() {
 	fmt.Printf("matrixgate listening on %s -> udp %s frame=%d framing=%s max_frame=%d tls=1.3\n",
 		*listen, *entry, *frameSize, framing.mode, framing.max)
 
+	gcfg := gateConfig{
+		entry:            *entry,
+		framing:          framing,
+		requireECH:       *echMode,
+		handshakeTimeout: *handshakeTimeout,
+		idleTimeout:      *idleTimeout,
+	}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			log.Printf("accept: %v", err)
 			continue
 		}
-		go handle(c, *entry, framing)
+		go handle(c, gcfg)
 	}
 }
 
@@ -235,12 +244,12 @@ func (f streamFraming) writeFrame(w io.Writer, b []byte) error {
 	if len(b) == 0 || len(b) > f.max || len(b) > 0xffff {
 		return fmt.Errorf("matrixgate: frame length %d outside (0,%d]", len(b), f.max)
 	}
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(len(b)))
-	if err := writeFull(w, hdr[:]); err != nil {
-		return err
-	}
-	return writeFull(w, b)
+	// Coalesce the 2-byte length prefix and payload into one contiguous buffer
+	// so TLS emits a single record instead of splitting framing and payload.
+	pkt := make([]byte, 2+len(b))
+	binary.BigEndian.PutUint16(pkt[:2], uint16(len(b)))
+	copy(pkt[2:], b)
+	return writeFull(w, pkt)
 }
 
 func writeFull(w io.Writer, b []byte) error {
@@ -254,28 +263,46 @@ func writeFull(w io.Writer, b []byte) error {
 	return nil
 }
 
-func handle(c net.Conn, entry string, framing streamFraming) {
+type gateConfig struct {
+	entry            string
+	framing          streamFraming
+	requireECH       bool
+	handshakeTimeout time.Duration
+	idleTimeout      time.Duration
+}
+
+func handle(c net.Conn, cfg gateConfig) {
 	defer c.Close()
 
 	if tc, ok := c.(*tls.Conn); ok {
+		if cfg.handshakeTimeout > 0 {
+			_ = c.SetDeadline(time.Now().Add(cfg.handshakeTimeout))
+		}
 		if err := tc.Handshake(); err != nil {
 			log.Printf("tls handshake from %s: %v", c.RemoteAddr(), err)
 			return
+		}
+		if cfg.handshakeTimeout > 0 {
+			_ = c.SetDeadline(time.Time{})
 		}
 		st := tc.ConnectionState()
 		log.Printf("matrixgate tls_version=%s version=0x%04x ech_accepted=%v cipher=%s sni=%q client=%s",
 			tls.VersionName(st.Version), st.Version, st.ECHAccepted,
 			tls.CipherSuiteName(st.CipherSuite), st.ServerName, c.RemoteAddr())
+		if cfg.requireECH && !st.ECHAccepted {
+			log.Printf("matrixgate reject client=%s: ECH required but not accepted", c.RemoteAddr())
+			return
+		}
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", entry)
+	addr, err := net.ResolveUDPAddr("udp", cfg.entry)
 	if err != nil {
-		log.Printf("resolve entry %q: %v", entry, err)
+		log.Printf("resolve entry %q: %v", cfg.entry, err)
 		return
 	}
 	u, err := net.DialUDP("udp", nil, addr)
 	if err != nil {
-		log.Printf("dial entry %q: %v", entry, err)
+		log.Printf("dial entry %q: %v", cfg.entry, err)
 		return
 	}
 	defer u.Close()
@@ -290,12 +317,18 @@ func handle(c net.Conn, entry string, framing streamFraming) {
 
 	// TLS stream -> one UDP datagram per application frame.
 	go func() {
-		buf := make([]byte, framing.bufferSize())
+		buf := make([]byte, cfg.framing.bufferSize())
 		for {
-			frame, err := framing.readFrame(c, buf)
+			if cfg.idleTimeout > 0 {
+				_ = c.SetReadDeadline(time.Now().Add(cfg.idleTimeout))
+			}
+			frame, err := cfg.framing.readFrame(c, buf)
 			if err != nil {
 				closeBoth()
 				return
+			}
+			if cfg.idleTimeout > 0 {
+				_ = u.SetWriteDeadline(time.Now().Add(cfg.idleTimeout))
 			}
 			if _, err := u.Write(frame); err != nil {
 				closeBoth()
@@ -307,12 +340,18 @@ func handle(c net.Conn, entry string, framing streamFraming) {
 	// UDP replies -> one application frame per datagram on the TLS stream.
 	buf := make([]byte, 65535)
 	for {
+		if cfg.idleTimeout > 0 {
+			_ = u.SetReadDeadline(time.Now().Add(cfg.idleTimeout))
+		}
 		n, err := u.Read(buf)
 		if err != nil {
 			closeBoth()
 			return
 		}
-		if err := framing.writeFrame(c, buf[:n]); err != nil {
+		if cfg.idleTimeout > 0 {
+			_ = c.SetWriteDeadline(time.Now().Add(cfg.idleTimeout))
+		}
+		if err := cfg.framing.writeFrame(c, buf[:n]); err != nil {
 			closeBoth()
 			return
 		}

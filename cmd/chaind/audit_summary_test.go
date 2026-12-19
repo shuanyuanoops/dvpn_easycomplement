@@ -44,6 +44,7 @@ func TestHTTPAuditSummaryHashPersistsAndIsExposed(t *testing.T) {
 		ClaimHash:        strings.Repeat("b", 64),
 		AuditSummaryHash: httpAuditSummaryHash,
 	}
+	registerLegacyTestGrant(t, srv.URL, &settle, clientPriv)
 	report, auditHash := httpAuditReport(t, settle, auditorPriv)
 	settle.Audit, settle.AuditHash = report, auditHash
 	chainstore.SignSettle(&settle, clientPriv)

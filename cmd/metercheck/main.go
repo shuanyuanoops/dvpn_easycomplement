@@ -96,9 +96,13 @@ func main() {
 		if err != nil {
 			fail("metercheck: usage settlement rejected: %v", err)
 		}
-		if grant.Bytes != claim.Bytes || grant.Packets != claim.Packets {
-			fail("metercheck: grant bytes=%d packets=%d != claim bytes=%d packets=%d",
-				grant.Bytes, grant.Packets, claim.Bytes, claim.Packets)
+		if claim.Bytes > grant.MaxBytes || claim.Packets > grant.MaxPackets {
+			fail("metercheck: claim bytes=%d packets=%d exceeds grant cap bytes=%d packets=%d",
+				claim.Bytes, claim.Packets, grant.MaxBytes, grant.MaxPackets)
+		}
+		if grant.Direction != claim.Direction || grant.Link != claim.Link {
+			fail("metercheck: grant direction/link %s/%s != claim %s/%s",
+				grant.Direction, grant.Link, claim.Direction, claim.Link)
 		}
 	}
 

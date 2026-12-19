@@ -1,6 +1,7 @@
 package threshold
 
 import (
+	"bytes"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
@@ -61,6 +62,59 @@ var (
 // edwards25519 with SHA-256 hashing, Blake2XB XOF and crypto/rand randomness.
 func NewSuite() *edwards25519.SuiteEd25519 {
 	return edwards25519.NewBlakeSHA256Ed25519()
+}
+
+// ValidatePrimeOrderPoint checks that p is a non-nil point in the prime-order-l
+// subgroup of edwards25519 (rejecting both pure torsion points of order 2, 4, 8
+// and mixed points P_l + T with non-trivial torsion T). When allowIdentity is
+// false, the neutral element is also rejected.
+func ValidatePrimeOrderPoint(suite *edwards25519.SuiteEd25519, p kyber.Point, allowIdentity bool) error {
+	if suite == nil {
+		return errors.New("threshold: nil suite")
+	}
+	if p == nil {
+		return errors.New("threshold: nil curve point")
+	}
+	identity := suite.Point().Null()
+	if !allowIdentity && p.Equal(identity) {
+		return errors.New("threshold: curve point is the identity")
+	}
+	// Compute l*P = (l - 1)*P + P. Since -1 mod l = l - 1 in canonical scalar
+	// form, kyber's scalar multiplication executes exact multiplication by l - 1.
+	// Because l ≡ 5 (mod 8) is coprime to the cofactor 8, l*(P_l + T) == O iff
+	// T == O, i.e. P lies strictly in the prime-order subgroup.
+	minusOne := suite.Scalar().Neg(suite.Scalar().One())
+	check := suite.Point().Add(suite.Point().Mul(minusOne, p), p)
+	if !check.Equal(identity) {
+		return errors.New("threshold: curve point is not in the prime-order subgroup")
+	}
+	return nil
+}
+
+// UnmarshalPrimeOrderPoint decodes a 32-byte canonical edwards25519 point and
+// checks prime-order subgroup membership.
+func UnmarshalPrimeOrderPoint(suite *edwards25519.SuiteEd25519, raw []byte, allowIdentity bool) (kyber.Point, error) {
+	if suite == nil {
+		return nil, errors.New("threshold: nil suite")
+	}
+	if len(raw) != PublicKeyLen {
+		return nil, fmt.Errorf("threshold: curve point must be %d bytes, got %d", PublicKeyLen, len(raw))
+	}
+	p := suite.Point()
+	if err := p.UnmarshalBinary(raw); err != nil {
+		return nil, fmt.Errorf("threshold: invalid curve point: %w", err)
+	}
+	canon, err := p.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("threshold: marshal curve point: %w", err)
+	}
+	if !bytes.Equal(canon, raw) {
+		return nil, errors.New("threshold: non-canonical curve point encoding")
+	}
+	if err := ValidatePrimeOrderPoint(suite, p, allowIdentity); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // deriveAESKey derives the 32-byte AES-256-GCM key from a shared curve point.

@@ -19,6 +19,7 @@ import (
 
 	"dvpn-sim/internal/threshold"
 
+	"go.dedis.ch/kyber/v4"
 	"go.dedis.ch/kyber/v4/group/edwards25519"
 	pedersen "go.dedis.ch/kyber/v4/share/dkg/pedersen"
 	"go.dedis.ch/kyber/v4/sign/schnorr"
@@ -66,7 +67,7 @@ type dkgSession struct {
 	rejected       int
 }
 
-func newDKGSession(m *threshold.NetDKGManifest, index uint32, identity ed25519.PublicKey, suite *edwards25519.SuiteEd25519) (*dkgSession, error) {
+func newDKGSession(m *threshold.NetDKGManifest, index uint32, identity ed25519.PublicKey, longtermScalar kyber.Scalar, longtermPub []byte, suite *edwards25519.SuiteEd25519) (*dkgSession, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
@@ -81,6 +82,13 @@ func newDKGSession(m *threshold.NetDKGManifest, index uint32, identity ed25519.P
 	if !ed25519.PublicKey(nodeID).Equal(identity) {
 		return nil, fmt.Errorf("manifest identity for AS %d does not match this process", index)
 	}
+	nodeLT, err := node.LongtermBytes()
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(nodeLT, longtermPub) {
+		return nil, fmt.Errorf("manifest longterm key for AS %d does not match this process", index)
+	}
 	sessionBytes, err := m.SessionBytes()
 	if err != nil {
 		return nil, err
@@ -93,13 +101,9 @@ func newDKGSession(m *threshold.NetDKGManifest, index uint32, identity ed25519.P
 	if err != nil {
 		return nil, err
 	}
-	longterm, err := threshold.KyberLongtermScalar(suite, identity)
-	if err != nil {
-		return nil, err
-	}
 	cfg := &pedersen.Config{
 		Suite:     suite,
-		Longterm:  longterm,
+		Longterm:  longtermScalar,
 		NewNodes:  kyberNodes,
 		Threshold: m.Threshold,
 		Nonce:     sessionBytes,
@@ -163,24 +167,37 @@ func sortedJustificationIndices(m map[uint32]*pedersen.JustificationBundle) []ui
 // dkgServer is one AS in the HTTP testbed. It holds its own Ed25519 identity
 // and its own DKG sessions; there is no shared state between dkgd processes.
 type dkgServer struct {
-	index        uint32
-	identityPub  ed25519.PublicKey
-	identityPriv ed25519.PrivateKey
-	dataDir      string
-	suite        *edwards25519.SuiteEd25519
+	index          uint32
+	identityPub    ed25519.PublicKey
+	identityPriv   ed25519.PrivateKey
+	longtermScalar kyber.Scalar
+	longtermPub    []byte
+	dataDir        string
+	suite          *edwards25519.SuiteEd25519
 
 	mu       sync.Mutex
 	sessions map[string]*dkgSession
 }
 
 func newDKGServer(index uint32, pub ed25519.PublicKey, priv ed25519.PrivateKey, dataDir string) *dkgServer {
+	suite := threshold.NewSuite()
+	ltScalar, ltPoint, err := threshold.KyberLongtermKeyFromPrivateKey(suite, priv)
+	if err != nil {
+		panic(fmt.Sprintf("dkgd: derive longterm key: %v", err))
+	}
+	ltPub, err := ltPoint.MarshalBinary()
+	if err != nil {
+		panic(fmt.Sprintf("dkgd: marshal longterm public key: %v", err))
+	}
 	return &dkgServer{
-		index:        index,
-		identityPub:  pub,
-		identityPriv: priv,
-		dataDir:      dataDir,
-		suite:        threshold.NewSuite(),
-		sessions:     make(map[string]*dkgSession),
+		index:          index,
+		identityPub:    pub,
+		identityPriv:   priv,
+		longtermScalar: ltScalar,
+		longtermPub:    ltPub,
+		dataDir:        dataDir,
+		suite:          suite,
+		sessions:       make(map[string]*dkgSession),
 	}
 }
 
@@ -210,6 +227,7 @@ func (s *dkgServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Status:   "ok",
 		Index:    s.index,
 		Identity: hex.EncodeToString(s.identityPub),
+		Longterm: hex.EncodeToString(s.longtermPub),
 		Sessions: n,
 	})
 }
@@ -243,6 +261,15 @@ func (s *dkgServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, fmt.Errorf("manifest identity for AS %d does not match this process", s.index))
 		return
 	}
+	nodeLT, err := node.LongtermBytes()
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err)
+		return
+	}
+	if !bytes.Equal(nodeLT, s.longtermPub) {
+		httpError(w, http.StatusUnauthorized, fmt.Errorf("manifest longterm key for AS %d does not match this process", s.index))
+		return
+	}
 	configHash, err := m.ConfigHash()
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err)
@@ -273,7 +300,7 @@ func (s *dkgServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusTooManyRequests, errors.New("too many DKG sessions on this AS"))
 		return
 	}
-	sess, err := newDKGSession(&m, s.index, s.identityPub, s.suite)
+	sess, err := newDKGSession(&m, s.index, s.identityPub, s.longtermScalar, s.longtermPub, s.suite)
 	if err != nil {
 		s.mu.Unlock()
 		httpError(w, http.StatusBadRequest, err)

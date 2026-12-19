@@ -169,7 +169,7 @@ func runUpload(args []string) int {
 	fs := flag.NewFlagSet("evidence-uploader upload", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	server := fs.String("server", "", "collector base URL, e.g. http://127.0.0.1:19190 (required)")
-	kind := fs.String("kind", "", "evidence kind: receipt|exit-meter|manifest|session-event (required)")
+	kind := fs.String("kind", "", "evidence kind: receipt|manifest|session-event (required)")
 	var files stringList
 	fs.Var(&files, "file", "evidence file (repeatable; receipt files are JSONL)")
 	watch := fs.Bool("watch", false, "poll the files and upload new content until SIGINT/SIGTERM")
@@ -256,8 +256,6 @@ func parseKind(s string) (evidence.EvidenceType, error) {
 	switch strings.ToLower(s) {
 	case "receipt", "batchreceipt", "batch-receipt":
 		return evidence.TypeBatchReceipt, nil
-	case "exit-meter", "exitmeter":
-		return evidence.TypeExitMeter, nil
 	case "manifest":
 		return evidence.TypeManifest, nil
 	case "session-event", "event":

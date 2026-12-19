@@ -160,27 +160,40 @@ func VerifySubmissionShareDLEQ(suite *edwards25519.SuiteEd25519, sub *Submission
 	if err != nil {
 		return err
 	}
-	identity := suite.Point().Null()
-	if pubShare.Equal(identity) {
-		return errors.New("threshold: AS public share is the identity")
+	if err := ValidatePrimeOrderPoint(suite, pubShare, false); err != nil {
+		return fmt.Errorf("threshold: AS public share: %w", err)
 	}
 	for j := 0; j < numChunks; j++ {
 		c1 := sub.Pairs[j].C1
 		if c1 == nil {
 			return fmt.Errorf("threshold: submission chunk %d has no C1", j)
 		}
-		// s_i*C1 with C1 = identity is identity, so a malicious ciphertext
-		// could bypass the proof. Honest encryption never produces it.
-		if c1.Equal(identity) {
-			return fmt.Errorf("threshold: submission chunk %d C1 is the identity", j)
+		// Reject identity and any non-prime-order torsion component on C1, C2,
+		// part, A, B so a malicious AS or submitter cannot bypass DLEQ via
+		// cofactor-8 points (e.g. adding an order-2 torsion point and grinding
+		// an even Fiat-Shamir challenge e).
+		if err := ValidatePrimeOrderPoint(suite, c1, false); err != nil {
+			return fmt.Errorf("threshold: submission chunk %d C1: %w", j, err)
+		}
+		if err := ValidatePrimeOrderPoint(suite, sub.Pairs[j].C2, true); err != nil {
+			return fmt.Errorf("threshold: submission chunk %d C2: %w", j, err)
 		}
 		part := share.Parts[j]
 		if part == nil {
 			return fmt.Errorf("threshold: submission share chunk %d has no part", j)
 		}
+		if err := ValidatePrimeOrderPoint(suite, part, false); err != nil {
+			return fmt.Errorf("threshold: submission share chunk %d part: %w", j, err)
+		}
 		proof := share.DLEQ[j]
 		if err := proof.validateShape(); err != nil {
 			return fmt.Errorf("threshold: chunk %d: %w", j, err)
+		}
+		if err := ValidatePrimeOrderPoint(suite, proof.A, true); err != nil {
+			return fmt.Errorf("threshold: chunk %d proof A: %w", j, err)
+		}
+		if err := ValidatePrimeOrderPoint(suite, proof.B, true); err != nil {
+			return fmt.Errorf("threshold: chunk %d proof B: %w", j, err)
 		}
 		e, err := dleqChallenge(suite, index, j, digest, c1, pubShare, part, proof.A, proof.B)
 		if err != nil {

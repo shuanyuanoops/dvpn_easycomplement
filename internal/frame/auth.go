@@ -52,10 +52,15 @@ const (
 	macDomain    = "dvpn-frame-mac-v1"
 )
 
-// Direction is the direction of a frame on a link: Forward is client -> exit,
-// Reverse is exit -> client (replies, receipts and queries that travel back
-// upstream). It is part of both the HKDF key derivation and the MAC message, so
-// a frame captured on one direction cannot be replayed in the other.
+// Direction is the business flow direction of a frame on a link, never the
+// local send/receive role of one endpoint: Forward is Client -> Destination
+// (through the exit), while Reverse is the historical protocol wire name for
+// the business direction Destination -> Client (conceptually Backward). The
+// wire value "REVERSE" is kept for compatibility. Replies, receipts and queries
+// travel upstream on the same Reverse MAC channel, but only metered data frames
+// are usage evidence. Direction is part of both the HKDF key derivation and the
+// MAC message, so a frame captured in one direction cannot be replayed in the
+// other.
 type Direction byte
 
 const (
@@ -129,10 +134,11 @@ func (d *Direction) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Context identifies one directed link between adjacent participants. Position
-// is the receiver's routing position (0 = client -> pos0, 1 = pos0 -> pos1,
-// 2 = pos1 -> exit), matching linkmeter.LinkID. Both endpoints of the link must
-// use the same Context for a given direction.
+// Context identifies one directed adjacent link between participants. Position
+// is the receiver's routing position in the legacy 3-hop layout (0 = client ->
+// pos0, 1 = pos0 -> pos1, 2 = pos1 -> exit); it is path-local, not a global L0/
+// L1/L2 identifier. Both endpoints of the link must use the same Context for a
+// given business Direction.
 type Context struct {
 	Session   string
 	Epoch     int64
@@ -140,7 +146,10 @@ type Context struct {
 	Direction Direction
 }
 
-// LinkID is the link identity bound into the MAC (session + "/" + position).
+// LinkID is the legacy path-local link spelling bound into the MAC context
+// (session + "/" + position). It omits the direction suffix because Direction
+// is a separate MAC context field; the metering-layer LinkSpec.LinkID adds the
+// "/reverse" suffix for reverse-direction ledgers.
 func (c Context) LinkID() string { return c.Session + "/" + strconv.Itoa(c.Position) }
 
 // Validate checks that the context is well formed.

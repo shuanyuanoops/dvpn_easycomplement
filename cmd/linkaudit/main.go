@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -117,10 +118,12 @@ func main() {
 			challenges++
 			if spErr != nil || rpErr != nil {
 				fmt.Printf("FAIL tag=%s seq=%d proof fetch: %v / %v\n", tag, seq, spErr, rpErr)
+				failed++
 				continue
 			}
 			if !link.VerifyHash(sp) || !link.VerifyHash(rp) || sp.Hash != rp.Hash {
 				fmt.Printf("FAIL tag=%s seq=%d hash mismatch\n", tag, seq)
+				failed++
 				continue
 			}
 			okChallenges++
@@ -134,8 +137,8 @@ func main() {
 	}
 }
 
-func fetchProof(url, tag string, seq int) (link.HashProof, error) {
+func fetchProof(baseURL, tag string, seq int) (link.HashProof, error) {
 	var p link.HashProof
-	err := getJSON(fmt.Sprintf("%s/hash?tag=%s&seq=%d", url, tag, seq), &p)
+	err := getJSON(fmt.Sprintf("%s/hash?tag=%s&seq=%d", baseURL, url.QueryEscape(tag), seq), &p)
 	return p, err
 }

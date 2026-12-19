@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"dvpn-sim/internal/usage"
 )
@@ -52,7 +53,8 @@ func main() {
 	}
 	var c *usage.Claim
 	for i := range claims {
-		if claims[i].Session == g.Session && claims[i].Node == g.Node && claims[i].Epoch == g.Epoch {
+		if claims[i].Session == g.Session && claims[i].Node == g.Node && claims[i].Epoch == g.Epoch &&
+			claims[i].Link == g.Link && claims[i].Direction == g.Direction {
 			c = &claims[i]
 			break
 		}
@@ -64,28 +66,37 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("grant_bytes=%d claim_bytes=%d paid_bytes=%d paid_packets=%d cost=%d\n",
-		g.Bytes, c.Bytes, paid, pkts, cost)
+	fmt.Printf("grant_max_bytes=%d claim_bytes=%d paid_bytes=%d paid_packets=%d cost=%d\n",
+		g.MaxBytes, c.Bytes, paid, pkts, cost)
 }
 
 func demo() {
-	cpub, cpriv := key()
+	_, cpriv := key()
 	npub, npriv := key()
+	crpub, _ := key()
+	nrpub, _ := key()
 	g := usage.Grant{
-		Session: "demo-session", Client: "client", Node: "exit-0",
-		Epoch: 1, Bytes: 1000, Packets: 10, Pub: cpub,
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: "demo-session", Client: "client", BudgetSubject: "budget-demo",
+		Node: "exit-0", Link: "demo-session/2", Direction: usage.DirectionForward,
+		Epoch: 1, MaxBytes: 1000, MaxPackets: 10, Price: 1,
+		Expiry: time.Now().Add(time.Hour).Unix(),
+		Nonce:  "00112233445566778899aabbccddeeff", ReceiptPub: crpub,
 	}
 	usage.SignGrant(&g, cpriv)
+	gh, _ := usage.GrantHash(g)
 	c := usage.Claim{
-		Session: g.Session, Node: g.Node, Epoch: g.Epoch,
-		Bytes: 1500, Packets: 15, Pub: npub,
+		Version: usage.ClaimSchemaVersion,
+		Session: g.Session, Node: g.Node, Link: g.Link, Direction: g.Direction,
+		Epoch: 1, Bytes: 1500, Packets: 15, GrantHash: gh,
+		ReceiptPub: nrpub, Pub: npub,
 	}
 	usage.SignClaim(&c, npriv)
 	paid, pkts, cost, err := usage.Settle(g, c, 1)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("client grant: bytes=%d packets=%d\n", g.Bytes, g.Packets)
+	fmt.Printf("client grant: max_bytes=%d max_packets=%d\n", g.MaxBytes, g.MaxPackets)
 	fmt.Printf("node claim:   bytes=%d packets=%d\n", c.Bytes, c.Packets)
 	fmt.Printf("settled:      bytes=%d packets=%d cost=%d (capped at grant)\n", paid, pkts, cost)
 }

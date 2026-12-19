@@ -401,8 +401,9 @@ func main() {
 			var claims []usage.Claim
 			for sess, us := range tunStats {
 				c := usage.Claim{
-					Session: sess, Node: *id, Epoch: *claimEpoch,
-					Bytes: us.bytes, Packets: us.packets, Pub: identityPub,
+					Version: usage.ClaimSchemaVersion,
+					Session: sess, Node: *id, Link: sess + "/0", Direction: usage.DirectionForward,
+					Epoch: *claimEpoch, Bytes: us.bytes, Packets: us.packets, Pub: identityPub,
 				}
 				usage.SignClaim(&c, identityPriv)
 				claims = append(claims, c)

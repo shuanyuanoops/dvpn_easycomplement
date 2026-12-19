@@ -430,12 +430,42 @@ func (s *Store) PruneBefore(cutoff time.Time) (int, error) {
 }
 
 func (s *Store) rewriteLocked(records []Record, requests []requestEntry, conflicts []Conflict) error {
+	recLines := make([][]byte, 0, len(records))
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		recLines = append(recLines, b)
+	}
+	reqLines := make([][]byte, 0, len(requests))
+	for _, r := range requests {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		reqLines = append(reqLines, b)
+	}
+	confLines := make([][]byte, 0, len(conflicts))
+	for _, c := range conflicts {
+		b, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		confLines = append(confLines, b)
+	}
 	// Close the append handles, rewrite atomically, reopen.
 	if s.files != nil {
 		s.files.records.Close()
 		s.files.requests.Close()
 		s.files.conflicts.Close()
 		s.files = nil
+	}
+	reopenOnErr := func(err error) error {
+		if files, rerr := openStoreFiles(s.dir); rerr == nil {
+			s.files = files
+		}
+		return err
 	}
 	write := func(name string, lines [][]byte) error {
 		path := filepath.Join(s.dir, name)
@@ -468,38 +498,14 @@ func (s *Store) rewriteLocked(records []Record, requests []requestEntry, conflic
 		}
 		return os.Rename(tmp, path)
 	}
-	recLines := make([][]byte, 0, len(records))
-	for _, r := range records {
-		b, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		recLines = append(recLines, b)
-	}
-	reqLines := make([][]byte, 0, len(requests))
-	for _, r := range requests {
-		b, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		reqLines = append(reqLines, b)
-	}
-	confLines := make([][]byte, 0, len(conflicts))
-	for _, c := range conflicts {
-		b, err := json.Marshal(c)
-		if err != nil {
-			return err
-		}
-		confLines = append(confLines, b)
-	}
 	if err := write(recordsFile, recLines); err != nil {
-		return err
+		return reopenOnErr(err)
 	}
 	if err := write(requestsFile, reqLines); err != nil {
-		return err
+		return reopenOnErr(err)
 	}
 	if err := write(conflictsFile, confLines); err != nil {
-		return err
+		return reopenOnErr(err)
 	}
 	// Rebuild indexes.
 	s.records = nil

@@ -71,11 +71,11 @@ const (
 )
 
 const (
-	netDKGManifestHashDomain = "dvpn-sim/netdkg-manifest-hash/v1"
-	netDKGTranscriptDomain   = "dvpn-sim/netdkg-transcript-hash/v1"
-	netDKGEnvelopeDomain     = "dvpn-sim/netdkg-envelope/v1"
-	netDKGStartAckDomain     = "dvpn-sim/netdkg-start-ack/v1"
-	netDKGLONGTERMDomain     = "dvpn-sim/netdkg/kyber-longterm/v1"
+	netDKGManifestHashDomain   = "dvpn-sim/netdkg-manifest-hash/v2"
+	netDKGTranscriptDomain     = "dvpn-sim/netdkg-transcript-hash/v1"
+	netDKGEnvelopeDomain       = "dvpn-sim/netdkg-envelope/v1"
+	netDKGStartAckDomain       = "dvpn-sim/netdkg-start-ack/v1"
+	netDKGLongtermSecretDomain = "dvpn-sim/netdkg/kyber-longterm-secret/v2"
 )
 
 // Sentinel errors let the HTTP layer map protocol failures to status codes
@@ -104,11 +104,15 @@ var (
 )
 
 // NetDKGNode is one participating AS in a session manifest. Identity is the
-// lowercase hex encoding of the AS's long-term Ed25519 public key. URL is
-// transport metadata and is deliberately excluded from the configuration hash.
+// lowercase hex encoding of the AS's long-term Ed25519 public key. Longterm is
+// the lowercase hex encoding of the AS's independent Kyber Edwards25519 public
+// key (whose private scalar is derived from the AS's secret seed and never
+// leaves dkgd). URL is transport metadata and is deliberately excluded from
+// the configuration hash.
 type NetDKGNode struct {
 	Index    uint32 `json:"index"`
 	Identity string `json:"identity"`
+	Longterm string `json:"longterm"`
 	URL      string `json:"url,omitempty"`
 }
 
@@ -144,8 +148,10 @@ func (m *NetDKGManifest) Validate() error {
 	if len(m.Nodes) > MaxNetDKGKNodes {
 		return fmt.Errorf("%w: %d nodes, max %d", ErrNetDKGMalformed, len(m.Nodes), MaxNetDKGKNodes)
 	}
+	suite := NewSuite()
 	seenIndex := make(map[uint32]bool, len(m.Nodes))
 	seenID := make(map[string]bool, len(m.Nodes))
+	seenLT := make(map[string]bool, len(m.Nodes))
 	for _, n := range m.Nodes {
 		if seenIndex[n.Index] {
 			return fmt.Errorf("%w: duplicate node index %d", ErrNetDKGMalformed, n.Index)
@@ -160,6 +166,14 @@ func (m *NetDKGManifest) Validate() error {
 			return fmt.Errorf("%w: duplicate identity for node %d", ErrNetDKGMalformed, n.Index)
 		}
 		seenID[key] = true
+		if _, err := n.LongtermPoint(suite); err != nil {
+			return err
+		}
+		ltKey := strings.ToLower(n.Longterm)
+		if seenLT[ltKey] {
+			return fmt.Errorf("%w: duplicate longterm public key for node %d", ErrNetDKGMalformed, n.Index)
+		}
+		seenLT[ltKey] = true
 	}
 	return nil
 }
@@ -208,10 +222,33 @@ func (n NetDKGNode) IdentityBytes() ([]byte, error) {
 	return id, nil
 }
 
+// LongtermBytes decodes one manifest node's 32-byte Kyber long-term public key.
+func (n NetDKGNode) LongtermBytes() ([]byte, error) {
+	lt, err := hex.DecodeString(n.Longterm)
+	if err != nil || len(lt) != PublicKeyLen {
+		return nil, fmt.Errorf("%w: node %d longterm key must be a 32-byte Kyber public point", ErrNetDKGMalformed, n.Index)
+	}
+	return lt, nil
+}
+
+// LongtermPoint decodes and validates one manifest node's Kyber long-term
+// public key as a canonical non-identity prime-order edwards25519 point.
+func (n NetDKGNode) LongtermPoint(suite *edwards25519.SuiteEd25519) (kyber.Point, error) {
+	raw, err := n.LongtermBytes()
+	if err != nil {
+		return nil, err
+	}
+	pt, err := UnmarshalPrimeOrderPoint(suite, raw, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: node %d longterm key: %v", ErrNetDKGMalformed, n.Index, err)
+	}
+	return pt, nil
+}
+
 // ConfigHash is the SHA-256 of the canonical cryptographic configuration:
-// session id, threshold and the sorted (index, Ed25519 identity) list. URLs are
-// excluded because they are only transport hints and may legitimately differ
-// (for example 127.0.0.1 vs localhost) without changing the DKG.
+// session id, threshold and the sorted (index, Ed25519 identity, Kyber
+// longterm public key) list. URLs are excluded because they are only transport
+// hints and may legitimately differ without changing the DKG.
 func (m *NetDKGManifest) ConfigHash() (string, error) {
 	if err := m.Validate(); err != nil {
 		return "", err
@@ -228,32 +265,56 @@ func (m *NetDKGManifest) ConfigHash() (string, error) {
 		if err != nil {
 			return "", err
 		}
+		lt, err := n.LongtermBytes()
+		if err != nil {
+			return "", err
+		}
 		writeUint32(h, n.Index)
 		writeBytes(h, id)
+		writeBytes(h, lt)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// KyberLongtermScalar deterministically derives the kyber long-term scalar
-// used for the pedersen DKG authentication from an Ed25519 identity public
-// key. The AS identity key signs envelopes; this derived scalar authenticates
-// the kyber bundles. Deriving it from the public identity (rather than loading
-// a separate secret) means every participant can compute every peer's kyber
-// public key from the manifest.
-func KyberLongtermScalar(suite *edwards25519.SuiteEd25519, identity []byte) (kyber.Scalar, error) {
+// KyberLongtermKeyFromSeed derives an AS's secret Kyber long-term scalar and
+// public point from the AS's secret 32-byte Ed25519 seed (which never leaves
+// dkgd). The scalar is used by kyber's Pedersen DKG to decrypt Round-1 ECIES
+// deal shares and sign Schnorr bundles; only the public point is placed in
+// /health, the manifest, and the public transcript.
+func KyberLongtermKeyFromSeed(suite *edwards25519.SuiteEd25519, seed []byte) (kyber.Scalar, kyber.Point, error) {
 	if suite == nil {
-		return nil, fmt.Errorf("%w: nil suite", ErrNetDKGMalformed)
+		return nil, nil, fmt.Errorf("%w: nil suite", ErrNetDKGMalformed)
 	}
-	if len(identity) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: identity must be %d bytes", ErrNetDKGMalformed, ed25519.PublicKeySize)
+	if len(seed) != ed25519.SeedSize {
+		return nil, nil, fmt.Errorf("%w: seed must be %d bytes", ErrNetDKGMalformed, ed25519.SeedSize)
 	}
-	h := sha256.New()
-	_, _ = h.Write([]byte(netDKGLONGTERMDomain))
-	_, _ = h.Write(identity)
-	return suite.Scalar().SetBytes(h.Sum(nil)), nil
+	xofInput := make([]byte, 0, len(netDKGLongtermSecretDomain)+len(seed))
+	xofInput = append(xofInput, netDKGLongtermSecretDomain...)
+	xofInput = append(xofInput, seed...)
+	xof := suite.XOF(xofInput)
+	zero := suite.Scalar().Zero()
+	var scalar kyber.Scalar
+	for {
+		scalar = suite.Scalar().Pick(xof)
+		if !scalar.Equal(zero) {
+			break
+		}
+	}
+	pub := suite.Point().Mul(scalar, nil)
+	return scalar, pub, nil
 }
 
-// KyberNodes returns the sorted dkg.Node list for the manifest.
+// KyberLongtermKeyFromPrivateKey derives an AS's secret Kyber long-term keypair
+// from its Ed25519 private key's 32-byte secret seed.
+func KyberLongtermKeyFromPrivateKey(suite *edwards25519.SuiteEd25519, priv ed25519.PrivateKey) (kyber.Scalar, kyber.Point, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, nil, fmt.Errorf("%w: private key must be %d bytes", ErrNetDKGMalformed, ed25519.PrivateKeySize)
+	}
+	return KyberLongtermKeyFromSeed(suite, priv.Seed())
+}
+
+// KyberNodes returns the sorted dkg.Node list for the manifest, using each
+// node's published Kyber long-term public point.
 func (m *NetDKGManifest) KyberNodes(suite *edwards25519.SuiteEd25519) ([]pedersen.Node, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
@@ -261,15 +322,11 @@ func (m *NetDKGManifest) KyberNodes(suite *edwards25519.SuiteEd25519) ([]pederse
 	sorted := m.SortedNodes()
 	out := make([]pedersen.Node, 0, len(sorted))
 	for _, n := range sorted {
-		id, err := n.IdentityBytes()
+		pt, err := n.LongtermPoint(suite)
 		if err != nil {
 			return nil, err
 		}
-		scalar, err := KyberLongtermScalar(suite, id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, pedersen.Node{Index: n.Index, Public: suite.Point().Mul(scalar, nil)})
+		out = append(out, pedersen.Node{Index: n.Index, Public: pt})
 	}
 	return out, nil
 }
@@ -686,11 +743,7 @@ func NewNetDKGTranscript(m *NetDKGManifest, res *pedersen.Result) (*NetDKGTransc
 		if err != nil {
 			return nil, err
 		}
-		scalar, err := KyberLongtermScalar(NewSuite(), id)
-		if err != nil {
-			return nil, err
-		}
-		lt, err := NewSuite().Point().Mul(scalar, nil).MarshalBinary()
+		lt, err := n.LongtermBytes()
 		if err != nil {
 			return nil, err
 		}
@@ -742,6 +795,7 @@ func (t *NetDKGTranscript) Validate() error {
 	suite := NewSuite()
 	seenIndex := make(map[uint32]bool, len(t.Nodes))
 	seenID := make(map[string]bool, len(t.Nodes))
+	seenLT := make(map[string]bool, len(t.Nodes))
 	for _, n := range t.Nodes {
 		if seenIndex[n.Index] {
 			return fmt.Errorf("%w: duplicate transcript node index %d", ErrNetDKGMalformed, n.Index)
@@ -754,30 +808,22 @@ func (t *NetDKGTranscript) Validate() error {
 			return fmt.Errorf("%w: duplicate transcript identity for node %d", ErrNetDKGMalformed, n.Index)
 		}
 		seenID[string(n.Identity)] = true
-		scalar, err := KyberLongtermScalar(suite, n.Identity)
-		if err != nil {
-			return err
+		if _, err := UnmarshalPrimeOrderPoint(suite, n.Longterm, false); err != nil {
+			return fmt.Errorf("%w: transcript node %d long-term key: %v", ErrNetDKGMalformed, n.Index, err)
 		}
-		want, err := suite.Point().Mul(scalar, nil).MarshalBinary()
-		if err != nil {
-			return err
+		if seenLT[string(n.Longterm)] {
+			return fmt.Errorf("%w: duplicate transcript long-term key for node %d", ErrNetDKGMalformed, n.Index)
 		}
-		if !equalBytes(want, n.Longterm) {
-			return fmt.Errorf("%w: transcript node %d long-term key is not derived from its identity", ErrNetDKGMalformed, n.Index)
-		}
+		seenLT[string(n.Longterm)] = true
 	}
 	if len(t.Commits) != int(t.Threshold) {
 		return fmt.Errorf("%w: transcript has %d commitments, want threshold %d", ErrNetDKGMalformed, len(t.Commits), t.Threshold)
 	}
-	identity := suite.Point().Null()
 	commits := make([]kyber.Point, 0, len(t.Commits))
 	for i, raw := range t.Commits {
-		p := suite.Point()
-		if err := p.UnmarshalBinary(raw); err != nil {
+		p, err := UnmarshalPrimeOrderPoint(suite, raw, false)
+		if err != nil {
 			return fmt.Errorf("%w: transcript commitment %d: %v", ErrNetDKGMalformed, i, err)
-		}
-		if p.Equal(identity) {
-			return fmt.Errorf("%w: transcript commitment %d is the identity", ErrNetDKGMalformed, i)
 		}
 		commits = append(commits, p)
 	}
@@ -849,6 +895,13 @@ func (t *NetDKGTranscript) MatchesManifest(m *NetDKGManifest) error {
 		}
 		if !equalBytes(id, tn.Identity) {
 			return fmt.Errorf("%w: transcript identity for node %d differs", ErrNetDKGSession, n.Index)
+		}
+		lt, err := n.LongtermBytes()
+		if err != nil {
+			return err
+		}
+		if !equalBytes(lt, tn.Longterm) {
+			return fmt.Errorf("%w: transcript long-term key for node %d differs", ErrNetDKGSession, n.Index)
 		}
 	}
 	return nil

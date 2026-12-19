@@ -20,6 +20,13 @@ type ClientFile struct {
 	ExitPub    []byte `json:"exit_pub"`
 	ClientPriv []byte `json:"client_priv"`
 
+	// ExitTier and ExitOperatorID are copied from the exit's public relay
+	// metadata at resolve time. They let the client enforce a service tier and
+	// a reputation/admission status without learning the full path. They are
+	// public metadata, not identity secrets.
+	ExitTier       string `json:"exit_tier,omitempty"`
+	ExitOperatorID string `json:"exit_operator_id,omitempty"`
+
 	// EntryPub is position 0's temporary X25519 public key. The client combines
 	// it with ClientPriv to derive the L0 forward and reverse MAC keys. It is
 	// the same public key already published in the matrix row; exposing it in
@@ -32,6 +39,12 @@ type ClientFile struct {
 	// forward receipts must verify under exactly this key.
 	ReceiptPub      []byte `json:"receipt_pub"`
 	EntryReceiptPub []byte `json:"entry_receipt_pub"`
+	// ExitReceiptPub is the exit position's Ed25519 receipt key (public
+	// metadata from the published matrix). It is the canonical chain node id
+	// for the exit and binds receipts, grants, claims and node reports to the
+	// same identity; X25519 ExitPub remains only the payload encryption key.
+	// This runtime-only field is never part of a signed protocol document.
+	ExitReceiptPub []byte `json:"exit_receipt_pub,omitempty"`
 
 	// ReceiptPriv is the client's 32-byte Ed25519 receipt seed. The client uses
 	// it to countersign forward batch receipts and to sign reverse batch
@@ -114,6 +127,9 @@ func ReadClient(path string) (ClientFile, error) {
 	}
 	if len(c.ReceiptPub) != 32 || len(c.EntryReceiptPub) != 32 {
 		return c, errors.New("matrix: client file lacks receipt public keys")
+	}
+	if len(c.ExitReceiptPub) != 0 && len(c.ExitReceiptPub) != 32 {
+		return c, errors.New("matrix: client file exit_receipt_pub must be 32 bytes")
 	}
 	if len(c.ReceiptPriv) != ed25519.SeedSize {
 		return c, errors.New("matrix: client file lacks its Ed25519 receipt seed")

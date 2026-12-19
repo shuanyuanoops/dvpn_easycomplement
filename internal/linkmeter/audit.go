@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"dvpn-sim/internal/exitmeter"
 )
 
 // This file defines the independent audit report consumed by the simulated
@@ -26,15 +24,11 @@ import (
 // but is not part of the paid grant/claim totals in this stage: reverse service
 // accounting is recorded, not settled.
 //
-// Exit evidence is a third, separate body of evidence: signed exit-local
-// counters stored in ExitEvidence. It is never added to, compared for equality
-// with, or min()-ed against L1 totals. The settlement amount uses verified L1
-// paid bytes only; exit counters are diagnostic evidence with different units
-// and a different measurement boundary.
+// The settlement amount uses verified L1 paid bytes only.
 //
 // The report cannot prove that a packet physically traversed a link, and it
 // cannot distinguish network loss from a receiver that refuses to sign. Those
-// are limits of any receipt-only audit without a trusted in-path observer.
+// are limits of any receipt-only audit.
 
 const (
 	// AuditVersion is the report schema version.
@@ -111,34 +105,6 @@ type AuditTotals struct {
 	Match   bool  `json:"match"`
 }
 
-// ExitEvidence is one verified exit-meter record copied into the audit report
-// as separate evidence. It is never part of Totals, PaidBytes, a settlement
-// amount, or any min()/sum() expression: the units and measurement boundary
-// differ from L1 WireBytes.
-//
-// Status is PASS only when the record structure, signature, session, flow,
-// epoch and counter relations verify. An inconsistent record makes the whole
-// report FAIL, but it still never changes the L1 totals.
-type ExitEvidence struct {
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
-
-	Session string `json:"session"`
-	FlowID  string `json:"flow_id"`
-	Epoch   int64  `json:"epoch"`
-
-	MeterPub   []byte   `json:"meter_pub"`
-	RecordHash string   `json:"record_hash"`
-	Directions []string `json:"directions"`
-
-	Units    exitmeter.Units    `json:"units"`
-	Counters exitmeter.Counters `json:"counters"`
-
-	// Notes records cross-check observations. They never modify a counter or a
-	// settlement amount.
-	Notes []string `json:"notes,omitempty"`
-}
-
 // LedgerPaths names the forward and reverse batch ledgers. Reverse paths are
 // optional for a forward-only diagnostic report; when RequireReverse is true
 // all three must be present and valid, and the report records them.
@@ -173,11 +139,8 @@ type AuditReport struct {
 	ReverseTotals *AuditTotals `json:"reverse_totals,omitempty"`
 	PaidBytes     int64        `json:"paid_bytes"`
 	PaidPackets   int64        `json:"paid_packets"`
-	// ExitEvidence is separate evidence, never a settlement input. It is
-	// omitted for legacy/forward-only audits that did not supply exit meters.
-	ExitEvidence []ExitEvidence `json:"exit_evidence,omitempty"`
-	AuditorPub   []byte         `json:"auditor_pub"`
-	AuditorSig   []byte         `json:"auditor_sig,omitempty"`
+	AuditorPub    []byte       `json:"auditor_pub"`
+	AuditorSig    []byte       `json:"auditor_sig,omitempty"`
 }
 
 // Passed reports whether the signed statement says the run passed.
@@ -202,33 +165,7 @@ func (r AuditReport) Passed() bool { return r.Status == AuditPass }
 // receipt chain is consistent and anchored to the signed grant/claim, not that
 // those keys belong to distinct real positions.
 func VerifyLedgers(anchors AuditAnchors, paths LedgerPaths, timestamp time.Time) AuditReport {
-	return VerifyLedgersWithExit(anchors, paths, nil, timestamp)
-}
-
-// VerifyLedgersWithExit verifies the L1 ledgers exactly like VerifyLedgers and
-// then verifies zero or more exit-meter records as separate evidence. Exit
-// evidence never changes the L1 totals or the amount that the chain may settle;
-// an invalid record only turns the report's status to FAIL so the inconsistency
-// is visible.
-func VerifyLedgersWithExit(anchors AuditAnchors, paths LedgerPaths, exitRecords []exitmeter.Record, timestamp time.Time) AuditReport {
-	rep := verifyLedgers(anchors, paths, timestamp)
-	if len(exitRecords) == 0 {
-		return rep
-	}
-	reverseBytes := int64(0)
-	if rep.ReverseTotals != nil {
-		reverseBytes = rep.ReverseTotals.Bytes
-	}
-	rep.ExitEvidence = VerifyExitEvidence(anchors, exitRecords, rep.Totals.Bytes, reverseBytes, rep.ReverseTotals != nil)
-	for _, ev := range rep.ExitEvidence {
-		if ev.Status != AuditPass {
-			rep.Status = AuditFail
-			if rep.Error == "" {
-				rep.Error = "exit evidence: " + ev.Error
-			}
-		}
-	}
-	return rep
+	return verifyLedgers(anchors, paths, timestamp)
 }
 
 func verifyLedgers(anchors AuditAnchors, paths LedgerPaths, timestamp time.Time) AuditReport {
@@ -474,91 +411,6 @@ func verifyLedgers(anchors AuditAnchors, paths LedgerPaths, timestamp time.Time)
 	return rep
 }
 
-// VerifyExitEvidence checks each exit-meter record independently: structure,
-// exit signature pinned to the claim's receipt key, session/flow/epoch,
-// declared directions, unit strings, duplicate records, and a small set of
-// cross-boundary plausibility rules. It never makes an exit counter equal to an
-// L1 total and it never returns a combined number. Cross-checks only detect
-// contradictions (for example egress larger than accepted IP); they do not
-// claim the two measurements should otherwise agree.
-func VerifyExitEvidence(anchors AuditAnchors, records []exitmeter.Record, forwardL1Bytes, reverseL1Bytes int64, reverseChecked bool) []ExitEvidence {
-	if len(records) == 0 {
-		return nil
-	}
-	flowID := anchors.FlowID
-	if flowID == "" {
-		flowID = anchors.Session
-	}
-	out := make([]ExitEvidence, 0, len(records))
-	seen := map[string]bool{}
-	for _, rec := range records {
-		ev := ExitEvidence{
-			Status:     AuditPass,
-			Session:    rec.Session,
-			FlowID:     rec.FlowID,
-			Epoch:      rec.Epoch,
-			MeterPub:   append([]byte(nil), rec.MeterPub...),
-			Directions: append([]string(nil), rec.Directions...),
-			Units:      rec.Units,
-			Counters:   rec.Counters,
-		}
-		fail := func(format string, a ...any) {
-			if ev.Status == AuditPass {
-				ev.Status = AuditFail
-				ev.Error = fmt.Sprintf(format, a...)
-			}
-		}
-		if err := rec.Validate(); err != nil {
-			fail("invalid exit record: %v", err)
-		}
-		if hash, err := rec.Hash(); err != nil {
-			fail("hash exit record: %v", err)
-		} else {
-			ev.RecordHash = hash
-			key := rec.Session + "\x00" + rec.FlowID + "\x00" + hash
-			if seen[key] {
-				fail("duplicate exit record %s", hash)
-			}
-			seen[key] = true
-		}
-		if err := rec.Verify(anchors.ClaimReceiptPub); err != nil {
-			fail("exit signature/identity: %v", err)
-		}
-		if rec.Session != anchors.Session {
-			fail("exit session %q, want %q", rec.Session, anchors.Session)
-		}
-		if rec.FlowID != flowID {
-			fail("exit flow_id %q, want %q", rec.FlowID, flowID)
-		}
-		if rec.Epoch != anchors.Epoch {
-			fail("exit epoch %d, want %d", rec.Epoch, anchors.Epoch)
-		}
-		if rec.Counters.GrantedCredits == 0 && rec.Counters.AuthorizedBytes == 0 {
-			ev.Notes = append(ev.Notes, "no credits or explicit byte authorization bound to this exit record")
-		}
-		if forwardL1Bytes > 0 {
-			if rec.Counters.AcceptedIPForward == 0 {
-				fail("exit accepted no forward IP bytes while L1 forward bytes=%d", forwardL1Bytes)
-			}
-			if int64(rec.Counters.AcceptedIPForward) > forwardL1Bytes {
-				fail("exit accepted IP forward=%d exceeds L1 forward wire bytes=%d (different units; impossible for genuine data)",
-					rec.Counters.AcceptedIPForward, forwardL1Bytes)
-			}
-		}
-		if reverseChecked && reverseL1Bytes > 0 {
-			if rec.Counters.IngressBytes == 0 {
-				fail("exit ingress=0 while reverse L1 bytes=%d", reverseL1Bytes)
-			}
-			if int64(rec.Counters.AcceptedIPReverse) > reverseL1Bytes {
-				fail("exit accepted IP reverse=%d exceeds L1 reverse wire bytes=%d (different units; impossible for genuine data)",
-					rec.Counters.AcceptedIPReverse, reverseL1Bytes)
-			}
-		}
-		out = append(out, ev)
-	}
-	return out
-}
-
 func fillAuditLink(link *AuditLink, st LinkStats) {
 	link.Count = st.Count
 	link.Batches = st.Batches
@@ -725,7 +577,7 @@ func (r AuditReport) CheckConsistency() error {
 	}
 
 	if len(r.ReverseLinks) == 0 && r.ReverseTotals == nil {
-		return r.checkExitEvidence()
+		return nil
 	}
 	if r.ReverseTotals == nil {
 		return errors.New("audit report has reverse links but no reverse totals")
@@ -745,78 +597,6 @@ func (r AuditReport) CheckConsistency() error {
 		if l.Bytes != r.ReverseTotals.Bytes || l.Packets != r.ReverseTotals.Packets ||
 			int64(l.Count) != r.ReverseTotals.Count {
 			return fmt.Errorf("audit report reverse link %s totals do not match reverse totals", l.LinkID)
-		}
-	}
-	return r.checkExitEvidence()
-}
-
-// checkExitEvidence validates the optional third body of evidence. It only
-// checks that the evidence is well formed and internally plausible; it never
-// compares an exit counter for equality with an L1 total or folds it into one.
-func (r AuditReport) checkExitEvidence() error {
-	if len(r.ExitEvidence) == 0 {
-		return nil
-	}
-	seen := map[string]bool{}
-	for i, ev := range r.ExitEvidence {
-		if ev.Status != AuditPass {
-			return fmt.Errorf("exit evidence %d status %q: %s", i, ev.Status, ev.Error)
-		}
-		if ev.Error != "" {
-			return fmt.Errorf("exit evidence %d carries error %q", i, ev.Error)
-		}
-		if ev.Session != r.Session {
-			return fmt.Errorf("exit evidence %d session %q, want %q", i, ev.Session, r.Session)
-		}
-		if r.FlowID != "" && ev.FlowID != r.FlowID {
-			return fmt.Errorf("exit evidence %d flow_id %q, want %q", i, ev.FlowID, r.FlowID)
-		}
-		if ev.Epoch != r.Epoch {
-			return fmt.Errorf("exit evidence %d epoch %d, want %d", i, ev.Epoch, r.Epoch)
-		}
-		if len(ev.MeterPub) != ed25519.PublicKeySize {
-			return fmt.Errorf("exit evidence %d meter_pub is %d bytes", i, len(ev.MeterPub))
-		}
-		if !IsAuditHash(ev.RecordHash) {
-			return fmt.Errorf("exit evidence %d has malformed record_hash", i)
-		}
-		if seen[ev.RecordHash] {
-			return fmt.Errorf("exit evidence %d repeats record_hash %s", i, ev.RecordHash)
-		}
-		seen[ev.RecordHash] = true
-		if err := ev.Units.Validate(); err != nil {
-			return fmt.Errorf("exit evidence %d: %w", i, err)
-		}
-		if len(ev.Directions) != 2 {
-			return fmt.Errorf("exit evidence %d declares %d directions", i, len(ev.Directions))
-		}
-		have := map[string]bool{}
-		for _, d := range ev.Directions {
-			have[d] = true
-		}
-		if !have["FORWARD"] || !have["REVERSE"] {
-			return fmt.Errorf("exit evidence %d does not declare both directions", i)
-		}
-		if ev.Counters.EgressBytes > ev.Counters.AcceptedIPForward {
-			return fmt.Errorf("exit evidence %d egress %d > accepted forward IP %d",
-				i, ev.Counters.EgressBytes, ev.Counters.AcceptedIPForward)
-		}
-		if ev.Counters.AcceptedIPReverse > ev.Counters.IngressBytes {
-			return fmt.Errorf("exit evidence %d accepted reverse IP %d > ingress %d",
-				i, ev.Counters.AcceptedIPReverse, ev.Counters.IngressBytes)
-		}
-		if ev.Counters.GrantedCredits > 0 && ev.Counters.ConsumedCredits > ev.Counters.GrantedCredits {
-			return fmt.Errorf("exit evidence %d consumed credits exceed granted", i)
-		}
-		if int64(ev.Counters.AcceptedIPForward) > r.Totals.Bytes {
-			return fmt.Errorf("exit evidence %d accepted forward IP %d exceeds L1 forward bytes %d",
-				i, ev.Counters.AcceptedIPForward, r.Totals.Bytes)
-		}
-		if r.ReverseTotals != nil && r.ReverseTotals.Bytes > 0 {
-			if int64(ev.Counters.AcceptedIPReverse) > r.ReverseTotals.Bytes {
-				return fmt.Errorf("exit evidence %d accepted reverse IP %d exceeds L1 reverse bytes %d",
-					i, ev.Counters.AcceptedIPReverse, r.ReverseTotals.Bytes)
-			}
 		}
 	}
 	return nil

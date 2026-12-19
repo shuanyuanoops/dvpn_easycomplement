@@ -1,6 +1,6 @@
 # 优化总表（先简版，后面慢慢加）
 
-更新时间：2026-12-11。只记录“查到了什么、改了什么、还剩什么”。
+原始更新时间：2026-12-11；后续身份章节补记至 2026-12-14。本文是优化与身份轮换设计记录，不是当前状态总表；其中“未实现”项需以最新 Stage 文档和源码复核。当前阶段入口：`docs/STAGE4B_STAGE5_HANDOFF.md`。
 
 ## 1. 这次发现的字节问题
 
@@ -189,3 +189,99 @@ session-ack  1200
 其中 X25519 只贡献计算和 32 B 公钥/32 B nonce/32 B proof 等字段；2400 B 主要是
 控制帧固定长度 + padding。后续可把 init/ack 改为短控制帧/变长，能把 2400 B 降到
 几百 B。
+
+## 13. 身份解耦与定时轮换（设计，未实现）
+
+更新时间：2026-12-14。本节只记录设计方向，当前 P1 仍由编排脚本把
+`grant-*.json` 分发给节点；下面的 payload 内交换是后续替换方案。
+
+### 13.1 两类身份
+
+- **网络身份**：链路 X25519 临时公钥、`prev/next` 地址、按位置派生的
+  per-link MAC key。普通 relay 只需要自己的和相邻节点的网络身份。
+- **链上身份**：节点注册时使用的长期 Ed25519 公钥（relay 用 receipt pub，
+  exit 用 X25519 exit pub）、client 的签名公钥、budget subject。它只用于
+  grant/claim/report/settlement 的绑定。
+
+两者不必相同，也不需要在每个 relay 处合并成一张全局表。普通 relay 只知道
+“我这个位置的链上身份 + 我这条 grant”，不需要知道整条路径所有节点的链上
+身份；链上身份的全集只需要注册节点（chaind registry）和付款方（client）
+知道。
+
+### 13.2 一次交换，后续复用
+
+目标流程：
+
+1. Session 建立阶段，client 在加密 payload 里加入自己的链上身份信息
+   （签名公钥、budget subject、grant/付款意图）；该记录用 session AEAD
+   加密，AAD 绑定 `session/epoch/direction`，nonce 防重放。
+2. 各节点在 reverse 方向把自己的链上身份（node id + receipt pub）和已接受
+   的 grant hash 传回 client。reverse 记录同样受 AEAD/MAC 保护，并绑定
+   对应的 forward grant。
+3. 双方只需交换一次；后续帧可以用短 handle（如 `node_slot` 或 grant hash
+   前缀）引用，不再重复携带完整身份。
+4. client 用收到的节点链上身份签 pre-session grant；节点在转发前校验
+   grant 的 `session/node/link/direction/epoch/max_bytes/price/expiry/nonce`。
+
+这不是“新增一个中心身份服务”：链上仍只有注册绑定，路径内只做点对点的
+加密身份交换。普通 relay 不因此获得目的地址、Flow 五元组或整条路径身份表。
+
+### 13.3 与定时换路同一套设计
+
+定时更新身份信息应与“定时更换链路/Session 重建”共用同一套 epoch 机制：
+
+- 在 epoch 边界前建立新身份（新 X25519/新 receipt key 或新 grant nonce），
+  旧身份保留一个 overlap 窗口；
+- 新 grant 使用更高的 `grant_version`，只能增大 cap / 延长 expiry，不能
+  追溯缩小已接受额度；
+- 旧节点在 overlap 窗口内仍可用旧 grant 结算已确认的字节，窗口结束后
+  chaind 拒绝旧 grant 的新 settlement；
+- 路径切换与身份切换必须一起完成，不能在旧 Session 中途只换其中一项；
+- 轮换事件记录为公开摘要（旧/新 node id、生效 epoch、overlap），不上链
+  任何 payload 或地址。
+
+### 13.4 当前边界
+
+- 本节未改数据帧格式，也未实现 payload 内身份交换；
+- P1 的 grant 分发目前由 `scripts/run_matrix_dist.sh` 在 Session 前完成，
+  是“client 只签一次、节点提前拿到 cap”的工程近似；
+- 定时轮换仍属于优化项，不影响 P2 的 receipt 状态机。
+
+
+## 14. Root / Session signing key 两层身份（设计，未实现）
+
+### 14.1 四类 key 先分清
+
+```text
+RootSigningKey    长期，离线/钱包；只做 ClientBinding、授权 session key、撤销
+SessionSigningKey 短期，签 Grant/Claim；按 Session 或 epoch 轮换
+SessionAEADKey    X25519，网络会话加解密（internal/handshake）
+ReceiptKey        Ed25519，BatchReceipt/Claim/NodeReport 的节点身份
+```
+
+“Session Key”不能笼统使用；前两者是签名身份，后两者分别是网络密钥和节点密钥。
+
+### 14.2 最小结构
+
+```text
+ClientBinding  { Client, RootPub, BudgetSubject, Version, CreatedAt, RevokedAt }
+SessionKeyCert { Version, Client, RootPub, SessionPub, BudgetSubject,
+                 Session, Epoch, NotBefore, Expiry, Nonce, RootSig }
+Grant          { ..., ClientPub = SessionPub, RootPub, SessionKeyHash }
+SessionKeyRecord { CertHash, Client, SessionPub, Session, Epoch,
+                   Expiry, RegisteredAt, RevokedAt }
+```
+
+`RegisterGrant` 必须校验：Grant 签名者 == cert.SessionPub；cert 的 root 签名、cert hash、scope（Client/Session/Epoch/Budget）与 Grant 一致；Grant expiry ≤ cert expiry；cert 未撤销。
+
+### 14.3 撤销/轮换语义
+
+- 撤销只拒绝该 SessionKey 未来签的新 Grant；已注册 Grant 和已产生证据仍按原 expiry 结算。
+- SessionKey 在 epoch 边界前轮换，旧 key 保留 overlap 窗口；与定时换路共用 epoch 机制。
+- 一个 Client 可以有多把 SessionPub；一把 pub 只能属于一个 Client（`PubOwners` 已实现）。
+- Root 轮换需要旧 root 或治理签名；本期不实现。
+
+### 14.4 兼容性
+
+- 现有 Grant 没有 `RootPub/SessionKeyHash`，先保留为 legacy 单层模式；新 Session 可逐步切换。
+- 不改数据帧；只改 Grant 注册、chaind 状态和 CLI。

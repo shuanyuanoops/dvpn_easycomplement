@@ -3,6 +3,7 @@ package chainstore_test
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"dvpn-sim/internal/chainstore"
 	"dvpn-sim/internal/linkmeter"
+	"dvpn-sim/internal/usage"
 )
 
 func newKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
@@ -129,8 +131,45 @@ func reportForRequest(t *testing.T, req chainstore.SettleRequest, auditor ed2551
 		req.GrantHash, req.ClaimHash, req.Bytes, req.Packets, auditor)
 }
 
-func attachAudit(t *testing.T, req *chainstore.SettleRequest, clientPriv, auditor ed25519.PrivateKey) {
+// prepareLegacyGrant registers a deterministic GrantRecord for a legacy
+// AuditReport settlement request and binds req.GrantHash to it. Legacy audits
+// may have a cap larger than the claim, but they must reference a registered
+// Grant scope (no node.Price fallback / no unregistered bypass).
+func prepareLegacyGrant(t *testing.T, store *chainstore.Store, req *chainstore.SettleRequest, clientPriv ed25519.PrivateKey) {
 	t.Helper()
+	dirValue := usage.DirectionForward
+	dir := chainstore.DirectionForward
+	link := linkmeter.LinkID(req.Session, 2)
+	if req.Direction == chainstore.DirectionReverse {
+		dirValue = usage.DirectionReverse
+		dir = chainstore.DirectionReverse
+		link = linkmeter.ReverseLinkID(req.Session, 2)
+	}
+	receipt := sha256.Sum256([]byte("legacy-receipt|" + req.Session + "|" + req.Node))
+	g := usage.Grant{
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: req.Session, Client: req.Client, BudgetSubject: "budget", Node: req.Node,
+		Link: link, Direction: dirValue, Epoch: req.Epoch,
+		MaxBytes: req.Bytes, MaxPackets: req.Packets, Price: 2,
+		Expiry: 2000000000, Nonce: "legacy-nonce|" + req.Session + "|" + req.Node,
+		ReceiptPub: receipt[:],
+		Pub:        append([]byte(nil), clientPriv.Public().(ed25519.PublicKey)...),
+	}
+	usage.SignGrant(&g, clientPriv)
+	if _, err := store.RegisterGrant(chainstore.GrantRequest{Grant: g}); err != nil {
+		t.Fatalf("register legacy grant (%s): %v", dir, err)
+	}
+	hash, err := usage.GrantHash(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GrantHash = hash
+	chainstore.SignSettle(req, clientPriv)
+}
+
+func attachAudit(t *testing.T, store *chainstore.Store, req *chainstore.SettleRequest, clientPriv, auditor ed25519.PrivateKey) {
+	t.Helper()
+	prepareLegacyGrant(t, store, req, clientPriv)
 	report, hash := reportForRequest(t, *req, auditor)
 	req.Audit, req.AuditHash = report, hash
 	chainstore.SignSettle(req, clientPriv)
@@ -231,7 +270,7 @@ func TestSettleValid(t *testing.T) {
 
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	settlement, err := store.Settle(req)
 	if err != nil {
 		t.Fatalf("settle: %v", err)
@@ -269,7 +308,7 @@ func TestSettleRejectsAuditReplay(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); err != nil {
 		t.Fatalf("first settle: %v", err)
 	}
@@ -292,13 +331,13 @@ func TestSettleDuplicateEpoch(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	first := settleRequest(clientPriv, "exit-0", 7)
-	attachAudit(t, &first, clientPriv, auditorPriv)
+	attachAudit(t, store, &first, clientPriv, auditorPriv)
 	if _, err := store.Settle(first); err != nil {
 		t.Fatalf("first settle: %v", err)
 	}
 
 	again := settleRequest(clientPriv, "exit-0", 7)
-	attachAudit(t, &again, clientPriv, auditorPriv)
+	attachAudit(t, store, &again, clientPriv, auditorPriv)
 	if _, err := store.Settle(again); !errors.Is(err, chainstore.ErrDuplicateEpoch) {
 		t.Fatalf("duplicate epoch error = %v, want ErrDuplicateEpoch", err)
 	}
@@ -319,13 +358,13 @@ func TestSettleDifferentSessionIsDistinct(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	first := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &first, clientPriv, auditorPriv)
+	attachAudit(t, store, &first, clientPriv, auditorPriv)
 	if _, err := store.Settle(first); err != nil {
 		t.Fatalf("first settle: %v", err)
 	}
 	second := settleRequest(clientPriv, "exit-0", 1)
 	second.Session = "another-session"
-	attachAudit(t, &second, clientPriv, auditorPriv)
+	attachAudit(t, store, &second, clientPriv, auditorPriv)
 	if _, err := store.Settle(second); err != nil {
 		t.Fatalf("distinct session rejected: %v", err)
 	}
@@ -372,7 +411,7 @@ func TestSettleAmountPriceMismatch(t *testing.T) {
 	for _, amount := range []int64{4095, 4097, 0} {
 		req := settleRequest(clientPriv, "exit-0", 1)
 		req.Amount = amount
-		attachAudit(t, &req, clientPriv, auditorPriv)
+		attachAudit(t, store, &req, clientPriv, auditorPriv)
 		if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAmountMismatch) {
 			t.Fatalf("amount=%d error = %v, want ErrAmountMismatch", amount, err)
 		}
@@ -551,7 +590,7 @@ func TestSettleRequiresValidAuditReport(t *testing.T) {
 	// A valid report with matching identity, hashes, totals and audit hash is
 	// accepted.
 	req = settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	settlement, err := store.Settle(req)
 	if err != nil {
 		t.Fatalf("settle with valid audit: %v", err)
@@ -580,7 +619,7 @@ func TestSettleFailsClosedWithoutAuditor(t *testing.T) {
 	_, clientPriv := newKey(t)
 	_, auditorPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); !errors.Is(err, chainstore.ErrAuditRequired) {
 		t.Fatalf("no-anchor store error = %v, want ErrAuditRequired", err)
 	}
@@ -601,7 +640,7 @@ func TestAuditGatedSettlementPersistsOnlyHash(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
@@ -728,7 +767,7 @@ func TestPersistenceReload(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	first := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &first, clientPriv, auditorPriv)
+	attachAudit(t, store, &first, clientPriv, auditorPriv)
 	if _, err := store.Settle(first); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
@@ -761,7 +800,7 @@ func TestPersistenceReload(t *testing.T) {
 
 	// The reloaded store must still accept new audited writes.
 	second := settleRequest(clientPriv, "exit-0", 2)
-	attachAudit(t, &second, clientPriv, auditorPriv)
+	attachAudit(t, reloaded, &second, clientPriv, auditorPriv)
 	if _, err := reloaded.Settle(second); err != nil {
 		t.Fatalf("settle after reload: %v", err)
 	}
@@ -788,7 +827,7 @@ func TestSnapshotHasNoRawGrantOrSignatures(t *testing.T) {
 	}
 	_, clientPriv := newKey(t)
 	req := settleRequest(clientPriv, "exit-0", 1)
-	attachAudit(t, &req, clientPriv, auditorPriv)
+	attachAudit(t, store, &req, clientPriv, auditorPriv)
 	if _, err := store.Settle(req); err != nil {
 		t.Fatalf("settle: %v", err)
 	}

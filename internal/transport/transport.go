@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 )
 
 // ErrPinMismatch is returned when the gateway leaf certificate does not match
@@ -204,3 +205,5 @@ func (t *tlsConn) WriteFrame(b []byte) error {
 }
 
 func (t *tlsConn) Close() error { return t.c.Close() }
+
+func (t *tlsConn) SetReadDeadline(dl time.Time) error { return t.c.SetReadDeadline(dl) }

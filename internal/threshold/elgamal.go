@@ -35,8 +35,8 @@ func EncryptSubmission(suite *edwards25519.SuiteEd25519, thresholdKey kyber.Poin
 	if suite == nil {
 		return nil, errors.New("threshold: nil suite")
 	}
-	if thresholdKey == nil {
-		return nil, errors.New("threshold: nil threshold public key")
+	if err := ValidatePrimeOrderPoint(suite, thresholdKey, false); err != nil {
+		return nil, fmt.Errorf("threshold: threshold public key: %w", err)
 	}
 	chunks, err := splitParticipantKey(participantKey)
 	if err != nil {
@@ -99,6 +99,14 @@ func PartialDecryptSubmission(suite *edwards25519.SuiteEd25519, keyShare *dkg.Di
 	for j := 0; j < numChunks; j++ {
 		if sub.Pairs[j].C1 == nil || sub.Pairs[j].C2 == nil {
 			return nil, ErrInvalidCiphertext
+		}
+		// Reject identity or non-prime-order points before multiplying by s_i,
+		// preventing small-subgroup leakage of s_i mod 8.
+		if err := ValidatePrimeOrderPoint(suite, sub.Pairs[j].C1, false); err != nil {
+			return nil, fmt.Errorf("%w: chunk %d C1: %v", ErrInvalidCiphertext, j, err)
+		}
+		if err := ValidatePrimeOrderPoint(suite, sub.Pairs[j].C2, true); err != nil {
+			return nil, fmt.Errorf("%w: chunk %d C2: %v", ErrInvalidCiphertext, j, err)
 		}
 		share.Parts[j] = suite.Point().Mul(keyShare.Share.V, sub.Pairs[j].C1)
 		proof, err := proveDLEQChunk(suite, index, j, digest, sub.Pairs[j].C1, pubShare, share.Parts[j], keyShare.Share.V)

@@ -23,14 +23,28 @@ func testManifestAndKeys(t *testing.T, n int, threshold uint32) (*NetDKGManifest
 		t.Fatal(err)
 	}
 	m := &NetDKGManifest{Format: NetDKGManifestFormat, SessionID: hex.EncodeToString(session), Threshold: threshold}
+	suite := NewSuite()
 	privs := make([]ed25519.PrivateKey, n)
 	for i := 0; i < n; i++ {
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, ltPt, err := KyberLongtermKeyFromPrivateKey(suite, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ltRaw, err := ltPt.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
 		privs[i] = priv
-		m.Nodes = append(m.Nodes, NetDKGNode{Index: uint32(i), Identity: hex.EncodeToString(pub), URL: "http://127.0.0.1:1" + string(rune('0'+i))})
+		m.Nodes = append(m.Nodes, NetDKGNode{
+			Index:    uint32(i),
+			Identity: hex.EncodeToString(pub),
+			Longterm: hex.EncodeToString(ltRaw),
+			URL:      "http://127.0.0.1:1" + string(rune('0'+i)),
+		})
 	}
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
@@ -57,7 +71,7 @@ func TestNetDKGManifestConfigHash(t *testing.T) {
 	if got != base {
 		t.Fatalf("ConfigHash depends on node order/URL: %s != %s", got, base)
 	}
-	// A different identity, session or threshold must change it.
+	// A different identity, longterm key, session or threshold must change it.
 	changed := *m
 	changed.Nodes = append([]NetDKGNode(nil), m.Nodes...)
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -65,6 +79,33 @@ func TestNetDKGManifestConfigHash(t *testing.T) {
 	got, _ = changed.ConfigHash()
 	if got == base {
 		t.Fatal("ConfigHash did not change with a node identity")
+	}
+	changedLT := *m
+	changedLT.Nodes = append([]NetDKGNode(nil), m.Nodes...)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, otherLT, err := KyberLongtermKeyFromPrivateKey(NewSuite(), otherPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLTRaw, _ := otherLT.MarshalBinary()
+	changedLT.Nodes[1].Longterm = hex.EncodeToString(otherLTRaw)
+	got, _ = changedLT.ConfigHash()
+	if got == base {
+		t.Fatal("ConfigHash did not change with a node longterm key")
+	}
+	// Missing or low-order longterm key must be rejected.
+	missingLT := *m
+	missingLT.Nodes = append([]NetDKGNode(nil), m.Nodes...)
+	missingLT.Nodes[0].Longterm = ""
+	if err := missingLT.Validate(); err == nil {
+		t.Fatal("Validate accepted missing longterm key")
+	}
+	torsionLT := *m
+	torsionLT.Nodes = append([]NetDKGNode(nil), m.Nodes...)
+	// Order-2 torsion point on edwards25519: (0, -1) => y = p - 1 = 0xecff...7f.
+	torsionLT.Nodes[0].Longterm = "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+	if err := torsionLT.Validate(); err == nil {
+		t.Fatal("Validate accepted low-order torsion longterm key")
 	}
 	otherSession := *m
 	raw := make([]byte, 32)

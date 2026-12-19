@@ -375,6 +375,9 @@ func TestReceiptKeysInPublicMetadataAndRuntimeViews(t *testing.T) {
 	if !bytes.Equal(v.cf.EntryReceiptPub, got[string(row.EntryPub)]) {
 		t.Fatal("client did not pin the entry receipt key from public metadata")
 	}
+	if !bytes.Equal(v.cf.ExitReceiptPub, got[string(row.ExitPub)]) {
+		t.Fatal("client did not pin the exit receipt key (canonical exit node id) from public metadata")
+	}
 	for _, rf := range v.rf {
 		var prevPub, nextPub []byte
 		switch rf.Position {

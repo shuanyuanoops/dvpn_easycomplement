@@ -5,11 +5,13 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
@@ -84,12 +86,14 @@ func (p *Participant) ReceiptPub() []byte {
 // the fields through a chain registry and should aggregate/price them in a way
 // that does not re-identify small operators.
 type RelayMeta struct {
-	AS       string `json:"as,omitempty"`
-	Online   bool   `json:"online"`
-	Stake    uint64 `json:"stake,omitempty"`
-	MaxPaths int    `json:"max_paths,omitempty"` // max concurrent paths this epoch
-	MaxBytes uint64 `json:"max_bytes,omitempty"` // max wire bytes this epoch
-	Price    uint64 `json:"price,omitempty"`     // opaque deployment price unit
+	AS         string `json:"as,omitempty"`
+	Online     bool   `json:"online"`
+	Stake      uint64 `json:"stake,omitempty"`
+	Tier       string `json:"tier,omitempty"`        // advertised service tier
+	OperatorID string `json:"operator_id,omitempty"` // stable-ish audit/admission id (prototype: self-declared)
+	MaxPaths   int    `json:"max_paths,omitempty"`   // max concurrent paths this epoch
+	MaxBytes   uint64 `json:"max_bytes,omitempty"`   // max wire bytes this epoch
+	Price      uint64 `json:"price,omitempty"`       // opaque deployment price unit
 }
 
 // Public is the only part of a participant that leaves its process. It has no
@@ -115,14 +119,42 @@ func (p *Participant) Public() Public {
 // RelayInfo converts the public metadata into the torpath selection type.
 func (p Public) RelayInfo() torpath.RelayInfo {
 	return torpath.RelayInfo{
-		Pub:      p.Pub,
-		AS:       p.AS,
-		Online:   p.Online,
-		Stake:    p.Stake,
-		MaxPaths: p.MaxPaths,
-		MaxBytes: p.MaxBytes,
-		Price:    p.Price,
+		Pub:        p.Pub,
+		AS:         p.AS,
+		Online:     p.Online,
+		Stake:      p.Stake,
+		Tier:       p.Tier,
+		OperatorID: p.OperatorID,
+		MaxPaths:   p.MaxPaths,
+		MaxBytes:   p.MaxBytes,
+		Price:      p.Price,
 	}
+}
+
+// FilterByStatus removes participants whose node status does not admit new
+// sessions. status is keyed by lower-case hex(X25519 pub). It is used before
+// matrix selection so a RESTRICTED/SUSPENDED/SLASHED node cannot receive a new
+// path. The returned excluded slice is lower-case hex for diagnostics.
+func FilterByStatus(pubs []Public, status map[string]string) ([]Public, []string) {
+	if len(pubs) == 0 {
+		return nil, nil
+	}
+	out := make([]Public, 0, len(pubs))
+	var excluded []string
+	for _, p := range pubs {
+		if p.Client {
+			out = append(out, p)
+			continue
+		}
+		key := strings.ToLower(hex.EncodeToString(p.Pub))
+		opID := strings.ToLower(strings.TrimSpace(p.OperatorID))
+		if !torpath.AdmitsNewSession(status[key]) || (opID != "" && !torpath.AdmitsNewSession(status[opID])) {
+			excluded = append(excluded, key)
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, excluded
 }
 
 type privateJSON struct {
@@ -464,13 +496,27 @@ func Resolve(p *Participant, m *Matrix, tuples []Tuple) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		exitReceipt, err := m.receiptPubFor(row.ExitPub)
+		if err != nil {
+			return nil, err
+		}
+		exitTier, exitOperator := "", ""
+		for _, r := range m.Relays {
+			if eq(r.Pub, row.ExitPub) {
+				exitTier, exitOperator = r.Tier, r.OperatorID
+				break
+			}
+		}
 		return matrix.ClientFile{
 			Entry:           entry,
 			ExitPub:         append([]byte(nil), row.ExitPub...),
+			ExitTier:        exitTier,
+			ExitOperatorID:  exitOperator,
 			ClientPriv:      append([]byte(nil), p.priv.Bytes()...),
 			EntryPub:        append([]byte(nil), row.EntryPub...),
 			ReceiptPub:      p.ReceiptPub(),
 			EntryReceiptPub: entryReceipt,
+			ExitReceiptPub:  exitReceipt,
 			ReceiptPriv:     append([]byte(nil), p.receiptPriv.Seed()...),
 			TUNIP:           p.TUNIP,
 			TUNName:         p.TUN,

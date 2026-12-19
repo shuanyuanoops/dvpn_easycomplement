@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"dvpn-sim/internal/transport"
 )
@@ -52,15 +53,17 @@ func (l *lengthFrameConn) WriteFrame(b []byte) error {
 	if len(b) == 0 || len(b) > l.max || len(b) > 0xffff {
 		return fmt.Errorf("matrixlab: frame length %d outside (0,%d]", len(b), l.max)
 	}
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(len(b)))
-	if err := writeFull(l.c, hdr[:]); err != nil {
-		return err
-	}
-	return writeFull(l.c, b)
+	// Coalesce 2-byte length prefix and payload into one Write call so TLS
+	// emits a single record per application frame.
+	pkt := make([]byte, 2+len(b))
+	binary.BigEndian.PutUint16(pkt[:2], uint16(len(b)))
+	copy(pkt[2:], b)
+	return writeFull(l.c, pkt)
 }
 
 func (l *lengthFrameConn) Close() error { return l.c.Close() }
+
+func (l *lengthFrameConn) SetReadDeadline(t time.Time) error { return l.c.SetReadDeadline(t) }
 
 func writeFull(w io.Writer, b []byte) error {
 	for len(b) > 0 {
@@ -106,6 +109,10 @@ func dialTLSLengthFramed(addr, serverName string, insecure bool, pinHex string, 
 	c, err := tls.Dial("tcp", addr, cfg)
 	if err != nil {
 		return nil, err
+	}
+	if len(echConfig) > 0 && !c.ConnectionState().ECHAccepted {
+		c.Close()
+		return nil, fmt.Errorf("matrixlab: ECH was requested but not accepted by gateway")
 	}
 	if len(pin) > 0 {
 		if err := verifyLeafPin(c.ConnectionState(), pin); err != nil {

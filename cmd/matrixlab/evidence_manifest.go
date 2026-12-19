@@ -51,6 +51,15 @@ type manifestMatrixView struct {
 	} `json:"receipt_pubs"`
 }
 
+// stringList is a repeatable string flag for -grant-ref.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func evidenceManifest(args []string) {
 	os.Exit(runEvidenceManifest(args, os.Stdout, os.Stderr))
 }
@@ -69,12 +78,14 @@ func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
 	session := fs.String("session", "", "session id (required)")
 	flow := fs.String("flow", "", "flow id (default: session)")
 	epoch := fs.Int64("epoch", 0, "epoch (required)")
-	grantPath := fs.String("grant", "", "client usage grant JSON (required)")
+	grantPath := fs.String("grant", "", "client usage grant JSON (required; legacy exit grant)")
+	var grantRefPaths stringList
+	fs.Var(&grantRefPaths, "grant-ref", "pre-session client grant JSON to record in grant_refs (repeatable)")
 	claimPath := fs.String("claim", "", "exit usage claim JSON (required in final mode; optional in open mode)")
 	mode := fs.String("mode", "open", "open|final")
 	ttl := fs.Duration("ttl", 15*time.Minute, "evidence deadline, now + ttl, when -deadline is empty")
 	deadline := fs.String("deadline", "", "evidence deadline RFC3339Nano (overrides -ttl)")
-	types := fs.String("evidence-types", "BatchReceipt,ExitMeter,SessionEvent", "expected evidence types")
+	types := fs.String("evidence-types", "BatchReceipt,SessionEvent", "expected evidence types")
 	l0 := fs.String("l0", "", "forward L0 ledger (optional, final mode)")
 	l1 := fs.String("l1", "", "forward L1 ledger (optional, final mode)")
 	l2 := fs.String("l2", "", "forward L2 ledger (optional, final mode)")
@@ -141,7 +152,8 @@ func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
 	entryID := evidence.EncodeKey(entryRcpt)
 	middleID := evidence.EncodeKey(middleRcpt)
 	exitID := evidence.EncodeKey(exitRcpt)
-	if clientID == entryID || entryID == middleID || middleID == exitID {
+	if clientID == entryID || clientID == middleID || clientID == exitID ||
+		entryID == middleID || entryID == exitID || middleID == exitID {
 		return fail(1, "degenerate matrix row (duplicate receipt keys)")
 	}
 	links := []string{
@@ -164,6 +176,19 @@ func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
 	}
 	if hex.EncodeToString(grant.ReceiptPub) != clientID {
 		return fail(1, "client receipt key %x != grant receipt key %x", clientKey.Pub, grant.ReceiptPub)
+	}
+	var grantRefs []evidence.GrantRef
+	for _, path := range grantRefPaths {
+		g, gh, err := loadManifestGrant(path, *session, *epoch)
+		if err != nil {
+			return fail(1, "grant-ref %s: %v", path, err)
+		}
+		grantRefs = append(grantRefs, evidence.GrantRef{
+			Node:      g.Node,
+			Link:      g.Link,
+			Direction: g.Direction,
+			GrantHash: gh,
+		})
 	}
 	// The claim exists only after close. In open mode it is ignored even if a
 	// path is supplied: the open manifest must not fabricate a claim hash.
@@ -189,7 +214,7 @@ func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
 	}
 	var ranges []evidence.EvidenceRange
 	if final {
-		ranges, err = manifestRanges(*session, *flow, *epoch, [3]string{*l0, *l1, *l2}, [3]string{*r0, *r1, *r2})
+		ranges, err = manifestRanges(*session, *flow, *epoch, mapping, [3]string{*l0, *l1, *l2}, [3]string{*r0, *r1, *r2})
 		if err != nil {
 			return fail(1, "%v", err)
 		}
@@ -219,6 +244,7 @@ func runEvidenceManifest(args []string, stdout, stderr io.Writer) int {
 		ExpectedEvidenceTypes: parseEvidenceTypes(*types),
 		GrantHash:             grantHash,
 		ClaimHash:             claimHash,
+		GrantRefs:             grantRefs,
 		EvidenceDeadline:      evidence.FormatTime(deadlineAt),
 		ActualRanges:          ranges,
 		ProducerNodeID:        clientID,
@@ -331,8 +357,6 @@ func parseEvidenceTypes(csv string) []evidence.EvidenceType {
 		switch strings.ToLower(part) {
 		case "batchreceipt", "receipt", "batch-receipt":
 			out = append(out, evidence.TypeBatchReceipt)
-		case "exitmeter", "exit-meter":
-			out = append(out, evidence.TypeExitMeter)
 		case "sessionevent", "session-event", "event":
 			out = append(out, evidence.TypeSessionEvent)
 		case "manifest", "sessionmanifest":
@@ -343,15 +367,21 @@ func parseEvidenceTypes(csv string) []evidence.EvidenceType {
 }
 
 // manifestRanges derives actual sequence ranges from the ledgers the run
-// already produced. A missing ledger path is skipped; a present ledger must
-// match the session/flow/epoch and the expected direction-specific link id.
-func manifestRanges(session, flow string, epoch int64, forward, reverse [3]string) ([]evidence.EvidenceRange, error) {
+// already produced. A missing ledger path is skipped; every line in a present
+// ledger must pass BatchReceipt structural + dual-signature verification and
+// match the session/flow/epoch, link/direction, and expected sender/receiver.
+func manifestRanges(session, flow string, epoch int64, mapping []evidence.LinkMapping, forward, reverse [3]string) ([]evidence.EvidenceRange, error) {
+	expected := make(map[string]evidence.LinkMapping, len(mapping))
+	for _, m := range mapping {
+		expected[m.LinkID+"\x00"+m.Direction] = m
+	}
 	var out []evidence.EvidenceRange
 	for i, path := range forward {
 		if path == "" {
 			continue
 		}
-		r, err := ledgerRange(path, session, flow, epoch, linkmeter.LinkID(session, i), linkmeter.Forward)
+		linkID := linkmeter.LinkID(session, i)
+		r, err := ledgerRange(path, session, flow, epoch, linkID, linkmeter.Forward, expected[linkID+"\x00"+evidence.DirectionForward])
 		if err != nil {
 			return nil, err
 		}
@@ -361,7 +391,8 @@ func manifestRanges(session, flow string, epoch int64, forward, reverse [3]strin
 		if path == "" {
 			continue
 		}
-		r, err := ledgerRange(path, session, flow, epoch, linkmeter.ReverseLinkID(session, i), linkmeter.Reverse)
+		linkID := linkmeter.ReverseLinkID(session, i)
+		r, err := ledgerRange(path, session, flow, epoch, linkID, linkmeter.Reverse, expected[linkID+"\x00"+evidence.DirectionReverse])
 		if err != nil {
 			return nil, err
 		}
@@ -370,7 +401,7 @@ func manifestRanges(session, flow string, epoch int64, forward, reverse [3]strin
 	return out, nil
 }
 
-func ledgerRange(path, session, flow string, epoch int64, linkID string, dir linkmeter.Direction) (evidence.EvidenceRange, error) {
+func ledgerRange(path, session, flow string, epoch int64, linkID string, dir linkmeter.Direction, want evidence.LinkMapping) (evidence.EvidenceRange, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return evidence.EvidenceRange{}, fmt.Errorf("open ledger %q: %w", path, err)
@@ -392,12 +423,21 @@ func ledgerRange(path, session, flow string, epoch int64, linkID string, dir lin
 		if err := json.Unmarshal([]byte(line), &b); err != nil {
 			return out, fmt.Errorf("ledger %q line %d: %w", path, lines, err)
 		}
+		if err := linkmeter.VerifyBatchBoth(b); err != nil {
+			return out, fmt.Errorf("ledger %q line %d: %w", path, lines, err)
+		}
 		if b.Session != session || b.FlowID != flow || b.Epoch != epoch {
 			return out, fmt.Errorf("ledger %q line %d: session/flow/epoch mismatch", path, lines)
 		}
 		if b.LinkID != linkID || b.Direction != dir {
 			return out, fmt.Errorf("ledger %q line %d: link %s/%s, want %s/%s",
 				path, lines, b.LinkID, linkmeter.DirectionName(b.Direction), linkID, linkmeter.DirectionName(dir))
+		}
+		if want.SenderNodeID != "" && evidence.EncodeKey(b.Sender) != want.SenderNodeID {
+			return out, fmt.Errorf("ledger %q line %d: sender %x does not match expected %s", path, lines, b.Sender, want.SenderNodeID)
+		}
+		if want.ReceiverNodeID != "" && evidence.EncodeKey(b.Receiver) != want.ReceiverNodeID {
+			return out, fmt.Errorf("ledger %q line %d: receiver %x does not match expected %s", path, lines, b.Receiver, want.ReceiverNodeID)
 		}
 		if out.FirstSeq == 0 || b.FirstSeq < out.FirstSeq {
 			out.FirstSeq = b.FirstSeq

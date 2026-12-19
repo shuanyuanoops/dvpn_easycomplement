@@ -59,11 +59,12 @@ type nodeSpec struct {
 	index    uint32
 	baseURL  string
 	identity string
+	longterm string
 }
 
 func parseNodeSpecs(raw string) ([]nodeSpec, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("-nodes is required (INDEX=URL[,INDEX=URL...], URL may carry @IDENTITY_HEX for an offline node)")
+		return nil, fmt.Errorf("-nodes is required (INDEX=URL[,INDEX=URL...], URL may carry @IDENTITY_HEX[:LONGTERM_HEX] for an offline node)")
 	}
 	seen := make(map[uint32]bool)
 	var specs []nodeSpec
@@ -74,7 +75,7 @@ func parseNodeSpecs(raw string) ([]nodeSpec, error) {
 		}
 		kv := strings.SplitN(part, "=", 2)
 		if len(kv) != 2 {
-			return nil, fmt.Errorf("bad node spec %q, want INDEX=URL[@IDENTITY_HEX]", part)
+			return nil, fmt.Errorf("bad node spec %q, want INDEX=URL[@IDENTITY_HEX[:LONGTERM_HEX]]", part)
 		}
 		idx64, err := strconv.ParseUint(strings.TrimSpace(kv[0]), 10, 32)
 		if err != nil {
@@ -87,9 +88,16 @@ func parseNodeSpecs(raw string) ([]nodeSpec, error) {
 		seen[idx] = true
 		rest := strings.TrimSpace(kv[1])
 		identity := ""
+		longterm := ""
 		if at := strings.LastIndex(rest, "@"); at >= 0 {
-			identity = strings.TrimPrefix(rest[at+1:], "0x")
+			meta := rest[at+1:]
 			rest = rest[:at]
+			if colon := strings.Index(meta, ":"); colon >= 0 {
+				identity = strings.TrimPrefix(meta[:colon], "0x")
+				longterm = strings.TrimPrefix(meta[colon+1:], "0x")
+			} else {
+				identity = strings.TrimPrefix(meta, "0x")
+			}
 		}
 		u, err := url.Parse(rest)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -101,7 +109,13 @@ func parseNodeSpecs(raw string) ([]nodeSpec, error) {
 				return nil, fmt.Errorf("bad identity for node %d, want 32-byte hex", idx)
 			}
 		}
-		specs = append(specs, nodeSpec{index: idx, baseURL: strings.TrimRight(rest, "/"), identity: identity})
+		if longterm != "" {
+			rawLT, err := hex.DecodeString(longterm)
+			if err != nil || len(rawLT) != 32 {
+				return nil, fmt.Errorf("bad longterm key for node %d, want 32-byte hex", idx)
+			}
+		}
+		specs = append(specs, nodeSpec{index: idx, baseURL: strings.TrimRight(rest, "/"), identity: identity, longterm: longterm})
 	}
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("-nodes lists no nodes")
@@ -115,6 +129,7 @@ func buildManifest(specs []nodeSpec, th uint32, allowOffline bool) (*threshold.N
 	nodes := make([]threshold.NetDKGNode, 0, len(specs))
 	for _, spec := range specs {
 		identity := spec.identity
+		longterm := spec.longterm
 		client := threshold.NewNetDKGNodeClient(spec.baseURL, hc)
 		h, err := client.Health(context.Background())
 		switch {
@@ -125,13 +140,17 @@ func buildManifest(specs []nodeSpec, th uint32, allowOffline bool) (*threshold.N
 			if identity != "" && !strings.EqualFold(identity, h.Identity) {
 				return nil, fmt.Errorf("AS %d at %s reports identity %s, spec says %s", spec.index, spec.baseURL, h.Identity, identity)
 			}
+			if longterm != "" && !strings.EqualFold(longterm, h.Longterm) {
+				return nil, fmt.Errorf("AS %d at %s reports longterm %s, spec says %s", spec.index, spec.baseURL, h.Longterm, longterm)
+			}
 			identity = h.Identity
-		case allowOffline && identity != "":
-			fmt.Printf("dkgctl: AS %d at %s is offline (using manifest identity %s)\n", spec.index, spec.baseURL, identity)
+			longterm = h.Longterm
+		case allowOffline && identity != "" && longterm != "":
+			fmt.Printf("dkgctl: AS %d at %s is offline (using manifest identity %s longterm %s)\n", spec.index, spec.baseURL, identity, longterm)
 		default:
-			return nil, fmt.Errorf("AS %d at %s is unreachable and no identity was supplied: %w", spec.index, spec.baseURL, err)
+			return nil, fmt.Errorf("AS %d at %s is unreachable and identity+longterm were not supplied: %w", spec.index, spec.baseURL, err)
 		}
-		nodes = append(nodes, threshold.NetDKGNode{Index: spec.index, Identity: identity, URL: spec.baseURL})
+		nodes = append(nodes, threshold.NetDKGNode{Index: spec.index, Identity: identity, Longterm: longterm, URL: spec.baseURL})
 	}
 	m := &threshold.NetDKGManifest{
 		Format:    threshold.NetDKGManifestFormat,
@@ -192,7 +211,7 @@ func manifestCmd(args []string) {
 		fmt.Println(string(raw))
 	}
 	for _, n := range m.SortedNodes() {
-		fmt.Printf("dkgctl manifest: AS %d url=%s identity=%s\n", n.Index, n.URL, n.Identity)
+		fmt.Printf("dkgctl manifest: AS %d url=%s identity=%s longterm=%s\n", n.Index, n.URL, n.Identity, n.Longterm)
 	}
 	hash, _ := m.ConfigHash()
 	fmt.Printf("dkgctl manifest: threshold=%d nodes=%d placeholder_session=%s config_hash=%s\n",

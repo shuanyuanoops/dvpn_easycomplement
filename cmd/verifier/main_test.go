@@ -11,6 +11,7 @@ import (
 
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
+	"dvpn-sim/internal/torpath"
 )
 
 type verifierFixture struct {
@@ -464,5 +465,22 @@ func TestVerifierRejectsDuplicatePartialIndex(t *testing.T) {
 	pub.Batches[0].Partials[1] = set
 	if err := verifyEvidence(threshold.NewSuite(), f.dkg, f.matrixBytes, &pub, io.Discard); err == nil {
 		t.Fatal("verifier accepted duplicate AS partial indices")
+	}
+}
+
+func TestVerifyMatrixAllowsUnusedDecryptedRelays(t *testing.T) {
+	pub := func(b byte) []byte { return bytes.Repeat([]byte{b}, threshold.PublicKeyLen) }
+	m := &setup.Matrix{Rows: []torpath.Row{{
+		ID: 0, ClientPub: pub(1), EntryPub: pub(2), MiddlePub: pub(3), ExitPub: pub(4),
+	}}}
+	outputs := []threshold.OutputRecord{
+		{Pub: pub(1), Client: true},
+		{Pub: pub(2)},
+		{Pub: pub(3)},
+		{Pub: pub(4)},
+		{Pub: pub(5)}, // decrypted but not used by this client row
+	}
+	if err := verifyMatrix(m, outputs, io.Discard); err != nil {
+		t.Fatalf("verifyMatrix rejected an unused decrypted relay: %v", err)
 	}
 }

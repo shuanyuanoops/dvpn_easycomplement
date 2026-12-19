@@ -17,11 +17,17 @@ const MaxPartialRequestSubmissions = 256
 
 // PartialRequest is the body of POST /partial on cmd/asnode. It accepts either
 //
-//	{"submissions":[<submission>, ...]}
+//	{"submissions":[<submission>, ...], "dkg_hash":"...", "inputs":[...], "shuffle_proof":"..."}
 //
 // or a bare submission object, or a bare JSON array of submissions.
+// DKGHash, Inputs, and ShuffleProof are optional wire fields that let an AS
+// bind requests to its DKG and verify a Neff shuffle proof before performing
+// threshold partial decryption.
 type PartialRequest struct {
-	Submissions []*Submission
+	Submissions  []*Submission
+	DKGHash      string
+	Inputs       []*Submission
+	ShuffleProof []byte
 }
 
 func (r *PartialRequest) MarshalJSON() ([]byte, error) {
@@ -29,8 +35,16 @@ func (r *PartialRequest) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("threshold: nil partial request")
 	}
 	return json.Marshal(struct {
-		Submissions []*Submission `json:"submissions"`
-	}{Submissions: r.Submissions})
+		Submissions  []*Submission `json:"submissions"`
+		DKGHash      string        `json:"dkg_hash,omitempty"`
+		Inputs       []*Submission `json:"inputs,omitempty"`
+		ShuffleProof []byte        `json:"shuffle_proof,omitempty"`
+	}{
+		Submissions:  r.Submissions,
+		DKGHash:      r.DKGHash,
+		Inputs:       r.Inputs,
+		ShuffleProof: r.ShuffleProof,
+	})
 }
 
 // UnmarshalPartialRequest accepts the three request shapes above and enforces
@@ -44,19 +58,28 @@ func UnmarshalPartialRequest(suite *edwards25519.SuiteEd25519, b []byte) (*Parti
 		return nil, fmt.Errorf("threshold: empty partial request")
 	}
 	var raw []json.RawMessage
+	var rawInputs []json.RawMessage
+	var dkgHash string
+	var shuffleProof []byte
 	if b[0] == '[' {
 		if err := json.Unmarshal(b, &raw); err != nil {
 			return nil, fmt.Errorf("threshold: partial request array: %w", err)
 		}
 	} else {
 		var envelope struct {
-			Submissions []json.RawMessage `json:"submissions"`
+			Submissions  []json.RawMessage `json:"submissions"`
+			DKGHash      string            `json:"dkg_hash"`
+			Inputs       []json.RawMessage `json:"inputs"`
+			ShuffleProof []byte            `json:"shuffle_proof"`
 		}
 		if err := json.Unmarshal(b, &envelope); err != nil {
 			return nil, fmt.Errorf("threshold: partial request: %w", err)
 		}
 		if envelope.Submissions != nil {
 			raw = envelope.Submissions
+			rawInputs = envelope.Inputs
+			dkgHash = strings.TrimSpace(envelope.DKGHash)
+			shuffleProof = envelope.ShuffleProof
 		} else {
 			raw = []json.RawMessage{append([]byte(nil), b...)}
 		}
@@ -67,13 +90,30 @@ func UnmarshalPartialRequest(suite *edwards25519.SuiteEd25519, b []byte) (*Parti
 	if len(raw) > MaxPartialRequestSubmissions {
 		return nil, fmt.Errorf("threshold: partial request has %d submissions, max %d", len(raw), MaxPartialRequestSubmissions)
 	}
-	req := &PartialRequest{Submissions: make([]*Submission, 0, len(raw))}
+	req := &PartialRequest{
+		Submissions:  make([]*Submission, 0, len(raw)),
+		DKGHash:      dkgHash,
+		ShuffleProof: shuffleProof,
+	}
 	for i, rb := range raw {
 		sub, err := UnmarshalSubmission(suite, rb)
 		if err != nil {
 			return nil, fmt.Errorf("threshold: partial request submission %d: %w", i, err)
 		}
 		req.Submissions = append(req.Submissions, sub)
+	}
+	if len(rawInputs) > 0 {
+		if len(rawInputs) > MaxPartialRequestSubmissions {
+			return nil, fmt.Errorf("threshold: partial request has %d inputs, max %d", len(rawInputs), MaxPartialRequestSubmissions)
+		}
+		req.Inputs = make([]*Submission, 0, len(rawInputs))
+		for i, rb := range rawInputs {
+			sub, err := UnmarshalSubmission(suite, rb)
+			if err != nil {
+				return nil, fmt.Errorf("threshold: partial request input %d: %w", i, err)
+			}
+			req.Inputs = append(req.Inputs, sub)
+		}
 	}
 	return req, nil
 }

@@ -1,7 +1,7 @@
 // Command chaind serves the local simulated ledger described in docs/CHAIN.md.
 //
 // It is a single-process JSON ledger: no consensus, no peers, no block
-// production. It exposes POST /register, POST /settle, GET /state and
+// production. It exposes POST /register, POST /grant, POST /settle, GET /state and
 // GET /health, and optionally persists every accepted write to a JSON file.
 //
 // -auditor-pub is mandatory: POST /settle always requires a signed PASS audit
@@ -25,12 +25,14 @@ import (
 	"time"
 
 	"dvpn-sim/internal/chainstore"
+	"dvpn-sim/internal/usage"
 )
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:18080", "HTTP listen address")
 	statePath := flag.String("state", "", "JSON state file (empty = memory only)")
 	auditorPubPath := flag.String("auditor-pub", "", "hex Ed25519 auditor public key file (required); POST /settle requires a signed PASS audit report")
+	settlementGrace := flag.Duration("settlement-grace", usage.DefaultSettlementGrace, "how long after a grant's expiry a settlement for pre-expiry service is still accepted")
 	flag.Parse()
 
 	if *auditorPubPath == "" {
@@ -40,7 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("chaind: %v", err)
 	}
-	opts := chainstore.Options{AuditorPub: pub}
+	opts := chainstore.Options{AuditorPub: pub, SettlementGrace: *settlementGrace}
 	store, err := chainstore.OpenWithOptions(*statePath, opts)
 	if err != nil {
 		log.Fatalf("chaind: %v", err)

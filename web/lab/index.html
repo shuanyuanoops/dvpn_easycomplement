@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lab Console · dVPN-sim 测试与账本控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">dVPN-sim Lab Console</span>
+      <span class="role-tag">角色：Lab / Operator</span>
+      <span id="lab-sse-pill" class="pill warn">SSE 连接中</span>
+    </div>
+    <div class="topbar-right">
+      <span id="lab-env-badge" class="env-badge">本地模拟 / Test Only</span>
+      <a href="/client" target="_blank" rel="noopener"><button type="button">打开 Client UI</button></a>
+      <a href="/relay/relay-1" target="_blank" rel="noopener"><button type="button">Relay-1</button></a>
+      <a href="/relay/relay-2" target="_blank" rel="noopener"><button type="button">Relay-2</button></a>
+      <a href="/relay/relay-3" target="_blank" rel="noopener"><button type="button">Relay-3</button></a>
+    </div>
+  </header>
+
+  <nav class="subnav">
+    <a href="#sec-overview" class="active">运行编排与进程</a>
+    <a href="#sec-treasury">账本守恒与管理</a>
+    <a href="#sec-report">自动化场景与报告</a>
+    <a href="#sec-runs">历史运行记录</a>
+  </nav>
+
+  <main class="container">
+    <div id="lab-error-box" class="notice err" style="display:none;"></div>
+
+    <!-- Section 1: Run Control & Topology -->
+    <section id="sec-overview" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">隔离测试运行控制</h2>
+        <span id="lab-updated" class="panel-meta">来源：Lab Supervisor</span>
+      </div>
+      <div class="panel-body">
+        <div class="controls">
+          <label class="inline">Profile
+            <select id="sel-profile">
+              <option value="scheme-a-evm-local">scheme-a-evm-local（Anvil 31337 + 盲券 + 3跳TUN全闭环）</option>
+              <option value="scheme-a-local">scheme-a-local（本地Go Escrow + 盲券 + 3跳TUN）</option>
+              <option value="onion-local">onion-local（3跳洋葱 + TLS/ECH + 本地结算）</option>
+              <option value="evm-local">evm-local（仅 Anvil 31337 + 合约 + EVM escrowd）</option>
+              <option value="component">component（Go -race 单元测试）</option>
+            </select>
+          </label>
+          <label class="inline">Padding
+            <select id="sel-padding">
+              <option value="fixed">fixed (1200B)</option>
+              <option value="probabilistic">probabilistic (可变帧)</option>
+            </select>
+          </label>
+          <label class="inline">Grant TTL
+            <select id="sel-grant-ttl">
+              <option value="120">120s (交互演示推荐)</option>
+              <option value="30">30s (快速退款演示)</option>
+            </select>
+          </label>
+          <button id="btn-create-start" type="button" class="primary">新建隔离运行并启动</button>
+          <button id="btn-stop" type="button" class="danger" disabled>停止本次运行</button>
+          <button id="btn-run-scenario" type="button" disabled>运行完整自动化场景</button>
+          <button id="btn-refresh" type="button">刷新状态</button>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">当前 Run ID</div>
+            <div id="kpi-run-id" class="kpi-val">-</div>
+            <div id="kpi-run-dir" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">运行状态</div>
+            <div id="kpi-run-state" class="kpi-val">-</div>
+            <div id="kpi-profile" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">账本模式</div>
+            <div id="kpi-ledger" class="kpi-val">-</div>
+            <div id="kpi-escrow-reach" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">测试报告状态</div>
+            <div id="kpi-report-state" class="kpi-val">-</div>
+            <div class="kpi-sub">仅反映本轮已执行场景</div>
+          </div>
+        </div>
+
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>进程名</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th>PID</th>
+                <th>监听/地址</th>
+                <th>日志文件</th>
+                <th>最近错误</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-processes">
+              <tr><td colspan="7" class="muted">尚未启动运行。点击“新建隔离运行并启动”以创建独立运行目录。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Treasury, EVM Manifest & Conservation -->
+    <section id="sec-treasury" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">账本守恒、合约身份与 Admin 操作（Operator 视角）</h2>
+        <span class="panel-meta">隐私边界：Operator 可见全网总额与守恒，不可见流量内容，也无法关联买券者与匿名 Grant</span>
+      </div>
+      <div class="panel-body">
+        <div id="evm-info-box" class="notice" style="display:none;"></div>
+
+        <div id="cons-banner" class="notice">等待账本启动…</div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">总发行量 (Total Deposited)</div>
+            <div id="c-deposited" class="kpi-val">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">用户账户余额合计</div>
+            <div id="c-accounts" class="kpi-val">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">未用盲券储备 (Reserve)</div>
+            <div id="c-reserve" class="kpi-val">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Grant 锁仓 (Locked)</div>
+            <div id="c-locked" class="kpi-val">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Relay 已结算总收入</div>
+            <div id="c-relays" class="kpi-val">-</div>
+          </div>
+        </div>
+
+        <div class="controls">
+          <label class="inline">目标账号
+            <input id="inp-credit-acct" type="text" value="" placeholder="留空默认 Alice" style="width:280px;" />
+          </label>
+          <label class="inline">发放测试积分
+            <input id="inp-credit-amt" type="number" value="180000" min="1" step="60000" style="width:120px;" />
+          </label>
+          <label class="inline">Idempotency-Key
+            <input id="inp-credit-key" type="text" value="" placeholder="可重复提交演示幂等" style="width:190px;" />
+          </label>
+          <button id="btn-issue-credit" type="button" class="primary" disabled>发放测试积分</button>
+          <button id="btn-new-credit-key" type="button">换新 Key</button>
+          <button id="btn-toggle-pause" type="button" disabled>暂停 / 恢复账本</button>
+        </div>
+
+        <h3 style="font-size:14px;margin:14px 0 8px;">RSA 盲签 KeySet 列表</h3>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>KeyID</th>
+                <th>状态</th>
+                <th>单张面额</th>
+                <th>生效时间</th>
+                <th>过期时间</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-keysets">
+              <tr><td colspan="5" class="muted">暂无 KeySet 数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Automated Scenario Report -->
+    <section id="sec-report" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">测试场景检查报告（区分测试类型）</h2>
+        <span id="rep-meta" class="panel-meta">尚未生成报告</span>
+      </div>
+      <div class="panel-body">
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>检查项</th>
+                <th>测试分类</th>
+                <th>结论</th>
+                <th>耗时</th>
+                <th>实测详情</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-report">
+              <tr><td colspan="6" class="muted">点击“运行完整自动化场景”以执行端到端断言并写入 report.json。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Historical Preserved Runs -->
+    <section id="sec-runs" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">本机已保留的历史运行目录（默认不自动删除）</h2>
+        <button id="btn-refresh-runs" type="button">刷新列表</button>
+      </div>
+      <div class="panel-body">
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>Profile</th>
+                <th>状态</th>
+                <th>创建时间</th>
+                <th>报告</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-runs">
+              <tr><td colspan="6" class="muted">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+  <script src="/lab/lab.js"></script>
+</body>
+</html>

@@ -34,8 +34,7 @@ EXIT_LABEL="$POS2_LABEL"
 for p in \
   "$TMP/receipts-client.jsonl" \
   "$TMP/receipts-$POS0_LABEL.jsonl" "$TMP/receipts-$POS1_LABEL.jsonl" \
-  "$TMP/receipts-$POS0_LABEL-rev.jsonl" "$TMP/receipts-$POS1_LABEL-rev.jsonl" "$TMP/receipts-$EXIT_LABEL-rev.jsonl" \
-  "$TMP/exit-meter.json"; do
+  "$TMP/receipts-$POS0_LABEL-rev.jsonl" "$TMP/receipts-$POS1_LABEL-rev.jsonl" "$TMP/receipts-$EXIT_LABEL-rev.jsonl"; do
   [[ -s "$p" ]] || { echo "evidence demo: missing $p" >&2; exit 1; }
 done
 
@@ -101,8 +100,6 @@ bin/evidence-uploader upload -server "http://127.0.0.1:$PORT" -participant "$TMP
   -kind receipt -file "$TMP/receipts-$POS1_LABEL.jsonl" -file "$TMP/receipts-$POS1_LABEL-rev.jsonl" -require-all
 bin/evidence-uploader upload -server "http://127.0.0.1:$PORT" -participant "$TMP/$EXIT_LABEL.json" \
   -kind receipt -file "$TMP/receipts-$EXIT_LABEL-rev.jsonl" -require-all
-bin/evidence-uploader upload -server "http://127.0.0.1:$PORT" -participant "$TMP/$EXIT_LABEL.json" \
-  -kind exit-meter -file "$TMP/exit-meter.json" -require-all
 bin/evidence-uploader upload -server "http://127.0.0.1:$PORT" -participant "$TMP/client.json" \
   -kind manifest -file "$EV/final-manifest.json" -require-all
 
@@ -121,7 +118,6 @@ v = json.load(open(sys.argv[1]))
 print("evidence query: session=%s counts=%s epochs=%s conflicts=%d" % (
     v["session"], v["counts"], v.get("epochs"), len(v.get("conflicts", []))))
 assert v["counts"]["receipts"] > 0, v
-assert v["counts"]["exit_meters"] == 1, v
 assert v["counts"]["session_events"] == 2, v
 assert v["counts"]["manifests"] == 2, v
 assert not v.get("conflicts"), v
@@ -135,13 +131,10 @@ if [[ "$NO_AUDIT" == "1" ]]; then
 fi
 
 echo '== evidence audit (CONSISTENT means evidence+manifest agree, not physical delivery) =='
-FWD=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["totals"]["bytes"])' "$TMP/audit.json")
-REV=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["reverse_totals"]["bytes"])' "$TMP/audit.json")
 bin/auditor audit-evidence -session "$SESSION" -epoch "$EPOCH" \
   -evidence-dir "$EV/data" -manifest "$EV/final-manifest.json" \
   -grant "$TMP/grant.json" -claim "$TMP/claim.json" \
-  -key "$TMP/auditor.key" -out "$EV/evidence-audit.json" -require-final \
-  -forward-l1-bytes "$FWD" -reverse-l1-bytes "$REV" -reverse-checked
+  -key "$TMP/auditor.key" -out "$EV/evidence-audit.json" -require-final
 python3 - "$EV/evidence-audit.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -155,9 +148,8 @@ assert r["missing_evidence_count"] == 0, r
 assert r["late_evidence_count"] == 0, r
 assert r["conflict_count"] == 0, r
 assert r["receipt_batches"] >= 6, r
-assert r["exit_meters"] == 1, r
 assert r["session_events"] == 2, r
 assert r["manifest_hash"], r
 assert r["auditor_sig"], r
 PY
-echo "OK: evidence collector accepted signed receipts/exit-meter/events/manifests; auditor status=CONSISTENT (scope: collector evidence, not physical delivery)"
+echo "OK: evidence collector accepted signed receipts/events/manifests; auditor status=CONSISTENT (scope: collector evidence, not physical delivery)"

@@ -265,6 +265,15 @@ func (s *relaySession) acceptSessionInit(af frame.AuthFrame) ([]byte, error) {
 	s.mu.Lock()
 	sess := s.session
 	s.mu.Unlock()
+	// Expiry is checked before any session/lastClientPub mutation. An already
+	// established session's exact same-init retry remains idempotent (re-sends
+	// the original ack); any new establishment after the grant expiry is
+	// rejected fail-closed.
+	if sess == nil || !sess.establishedNow() {
+		if err := s.authorizeNewSession(); err != nil {
+			return nil, err
+		}
+	}
 	if sess == nil {
 		sess, err = newSessionState(sessionID, epoch)
 		if err != nil {
@@ -315,6 +324,12 @@ func (s *relaySession) forwardSessionInit(af frame.AuthFrame, remote *net.UDPAdd
 		return nil, fmt.Errorf("matrixlab: type %d is not a session init", af.Type)
 	}
 	if err := s.verifyFromPrev(af); err != nil {
+		return nil, err
+	}
+	// Entry/middle relays keep no established session state; reject a
+	// session-init after either configured Grant's expiry before binding the
+	// client address or forwarding it downstream.
+	if err := s.authorizeNewSession(); err != nil {
 		return nil, err
 	}
 	_, clientNonce, _, err := handshake.ParseSessionInit(af.Inner)

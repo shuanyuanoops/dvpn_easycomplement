@@ -330,3 +330,58 @@ func TestRelayInfoEligible(t *testing.T) {
 		})
 	}
 }
+
+func TestConstrainedBuilderRequiredTier(t *testing.T) {
+	relays := []RelayInfo{
+		relayInfo(0x21, "AS1", 1000, 4), // empty tier = basic
+		relayInfo(0x22, "AS2", 1000, 4),
+		relayInfo(0x23, "AS3", 1000, 4),
+		relayInfo(0x24, "AS4", 1000, 4),
+		relayInfo(0x25, "AS5", 1000, 4),
+	}
+	relays[1].Tier = "standard"
+	relays[2].Tier = "high_assurance"
+	relays[3].Tier = "standard"
+	relays[4].Tier = "high_assurance"
+	n, report, err := BuildMatrixConstrained(testClients(1), relays, [32]byte{1}, SelectionConstraints{
+		MinStake: 1000, ReuseCap: 4, RequiredTier: "standard",
+	})
+	if err != nil {
+		t.Fatalf("BuildMatrixConstrained: %v", err)
+	}
+	if report.BelowTier != 1 || report.Eligible != 4 {
+		t.Fatalf("report below_tier=%d eligible=%d", report.BelowTier, report.Eligible)
+	}
+	for _, row := range n.Rows {
+		for _, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
+			if bytes.Equal(pub, relays[0].Pub) {
+				t.Fatalf("basic relay appeared under a standard requirement")
+			}
+		}
+	}
+}
+
+func TestAdmitsNewSessionAndFilterByStatus(t *testing.T) {
+	if !AdmitsNewSession("") || !AdmitsNewSession("NORMAL") || !AdmitsNewSession("WATCH") {
+		t.Fatal("normal/watch/empty must admit")
+	}
+	for _, s := range []string{"RESTRICTED", "SUSPENDED", "SLASHED", "TYPO"} {
+		if AdmitsNewSession(s) {
+			t.Fatalf("%s admitted", s)
+		}
+	}
+	relays := []RelayInfo{
+		relayInfo(0x31, "AS1", 1000, 4),
+		relayInfo(0x32, "AS2", 1000, 4),
+		relayInfo(0x33, "AS3", 1000, 4),
+	}
+	status := map[string]string{
+		"3131313131313131313131313131313131313131313131313131313131313131": "NORMAL",
+		"3232323232323232323232323232323232323232323232323232323232323232": "WATCH",
+		"3333333333333333333333333333333333333333333333333333333333333333": "RESTRICTED",
+	}
+	got, excluded := FilterRelaysByStatus(relays, status)
+	if len(got) != 2 || len(excluded) != 1 {
+		t.Fatalf("got=%d excluded=%v", len(got), excluded)
+	}
+}

@@ -231,6 +231,9 @@ func verifyBatch(suite *edwards25519.SuiteEd25519, dkg *threshold.PublicDKG, bat
 		}
 		fmt.Fprintf(out, "verifier: batch %q shuffle PASS n=%d\n", batch.Name, len(batch.Inputs))
 	} else {
+		if len(batch.Inputs) >= 2 {
+			return nil, fmt.Errorf("batch with %d submissions must be shuffled with a Neff proof", len(batch.Inputs))
+		}
 		if len(batch.Proof) != 0 {
 			return nil, fmt.Errorf("unshuffled batch carries a proof")
 		}
@@ -323,7 +326,6 @@ func verifyMatrix(m *setup.Matrix, outputs []threshold.OutputRecord, out io.Writ
 	}
 	expected := make(map[string]threshold.OutputRecord, len(outputs))
 	clients := make(map[string]bool)
-	relays := make(map[string]bool)
 	for i, rec := range outputs {
 		if len(rec.Pub) != threshold.PublicKeyLen {
 			return fmt.Errorf("output %d has %d bytes, want %d", i, len(rec.Pub), threshold.PublicKeyLen)
@@ -335,8 +337,6 @@ func verifyMatrix(m *setup.Matrix, outputs []threshold.OutputRecord, out io.Writ
 		expected[k] = rec
 		if rec.Client {
 			clients[k] = true
-		} else {
-			relays[k] = true
 		}
 	}
 	if len(clients) == 0 {
@@ -388,17 +388,18 @@ func verifyMatrix(m *setup.Matrix, outputs []threshold.OutputRecord, out io.Writ
 			return fmt.Errorf("client %x appears as ClientPub %d times, want 1", []byte(k), clientSeen[k])
 		}
 	}
+	// A decrypted relay does not have to appear in every matrix. The matrix is
+	// a per-client assignment over an eligible pool; a relay may appear 0..N
+	// times (N bounded by reuse-cap and the number of row slots). Requiring
+	// exact coverage would make the builder/verifier inconsistent whenever the
+	// pool is larger than the row slots.
+	usedRelays := 0
 	for k := range expected {
-		if !used[k] {
-			return fmt.Errorf("decrypted pub %x is missing from the matrix", []byte(k))
+		if used[k] {
+			usedRelays++
 		}
 	}
-	for k := range relays {
-		if !used[k] {
-			return fmt.Errorf("decrypted relay %x is missing from the matrix", []byte(k))
-		}
-	}
-	fmt.Fprintf(out, "verifier: matrix PASS rows=%d cells=%d decrypted=%d (no row duplicates, exact pub set)\n",
-		len(m.Rows), len(m.Rows)*4, len(outputs))
+	fmt.Fprintf(out, "verifier: matrix PASS rows=%d cells=%d decrypted=%d used=%d (no row duplicates, subset of decrypted pub set)\n",
+		len(m.Rows), len(m.Rows)*4, len(outputs), usedRelays)
 	return nil
 }

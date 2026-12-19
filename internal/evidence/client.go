@@ -181,8 +181,6 @@ func uploadPath(kind EvidenceType) (string, error) {
 	switch kind {
 	case TypeBatchReceipt:
 		return PathReceipt, nil
-	case TypeExitMeter:
-		return PathExitMeter, nil
 	case TypeSessionEvent:
 		return PathSessionEvent, nil
 	case TypeManifest:
@@ -312,7 +310,11 @@ func (u *Uploader) post(job uploadJob) error {
 
 // Get issues a signed GET for a collector path (for example a session query).
 func (u *Uploader) Get(ctx context.Context, path string) ([]byte, error) {
-	headers, err := SignHeaders(u.key, http.MethodGet, path, nil, "", time.Now())
+	signPath := path
+	if parsed, err := url.Parse(path); err == nil && parsed.Path != "" {
+		signPath = parsed.Path
+	}
+	headers, err := SignHeaders(u.key, http.MethodGet, signPath, nil, "", time.Now())
 	if err != nil {
 		return nil, err
 	}

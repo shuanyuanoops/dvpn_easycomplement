@@ -174,7 +174,16 @@ func (s *nodeStats) direction(forward, sent bool) dirStats {
 	default:
 		d = s.reverseRecv
 	}
-	return d
+	out := d
+	out.frameHist = make(map[int]int64, len(d.frameHist))
+	for k, v := range d.frameHist {
+		out.frameHist[k] = v
+	}
+	out.paddingHist = make(map[int]int64, len(d.paddingHist))
+	for k, v := range d.paddingHist {
+		out.paddingHist[k] = v
+	}
+	return out
 }
 
 func (s *nodeStats) lines(prefix string) []string {

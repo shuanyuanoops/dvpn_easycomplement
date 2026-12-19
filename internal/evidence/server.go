@@ -17,7 +17,6 @@ import (
 // submission cannot be replayed against a different endpoint.
 const (
 	PathReceipt      = "/v1/evidence/receipt"
-	PathExitMeter    = "/v1/evidence/exit-meter"
 	PathSessionEvent = "/v1/evidence/session-event"
 	PathManifest     = "/v1/evidence/manifest"
 	// PathSessionBase is the GET prefix for one session view.
@@ -117,7 +116,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func isPostEndpoint(path string) bool {
 	switch path {
-	case PathReceipt, PathExitMeter, PathSessionEvent, PathManifest:
+	case PathReceipt, PathSessionEvent, PathManifest:
 		return true
 	default:
 		return false
@@ -128,8 +127,6 @@ func endpointType(path string) (EvidenceType, bool) {
 	switch path {
 	case PathReceipt:
 		return TypeBatchReceipt, true
-	case PathExitMeter:
-		return TypeExitMeter, true
 	case PathSessionEvent:
 		return TypeSessionEvent, true
 	case PathManifest:
@@ -271,7 +268,6 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 type SessionCounts struct {
 	Records       int `json:"records"`
 	Receipts      int `json:"receipts"`
-	ExitMeters    int `json:"exit_meters"`
 	SessionEvents int `json:"session_events"`
 	Manifests     int `json:"manifests"`
 }
@@ -334,8 +330,6 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		switch rec.Type {
 		case TypeBatchReceipt:
 			view.Counts.Receipts++
-		case TypeExitMeter:
-			view.Counts.ExitMeters++
 		case TypeSessionEvent:
 			view.Counts.SessionEvents++
 		case TypeManifest:

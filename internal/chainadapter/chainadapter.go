@@ -73,18 +73,27 @@ type StakeUpdate struct {
 	Stake chainstore.StakeRequest `json:"stake"`
 }
 
+// GrantRegistration wraps the client-signed pre-session grant.
+type GrantRegistration struct {
+	Grant chainstore.GrantRequest `json:"grant"`
+}
+
 // SettlementSubmission wraps the signed settlement request.
 type SettlementSubmission struct {
 	Settlement chainstore.SettleRequest `json:"settlement"`
 }
 
 // SettlementKey identifies one settlement in the idempotency namespace
-// (session, node, epoch, direction).
+// (client, session, node, epoch, direction, link). Client and Link are optional
+// only for backward-compatible lookups when the remaining key matches at most
+// one record; ambiguous lookups fail closed.
 type SettlementKey struct {
+	Client    string `json:"client,omitempty"`
 	Session   string `json:"session"`
 	Node      string `json:"node"`
 	Epoch     int64  `json:"epoch"`
 	Direction string `json:"direction"`
+	Link      string `json:"link,omitempty"`
 }
 
 // SettlementStatus is the result of a chain lookup. NOT_FOUND is not an error:
@@ -102,6 +111,7 @@ type SettlementStatus struct {
 type ChainAdapter interface {
 	RegisterNode(ctx context.Context, req NodeRegistration) (Transaction, error)
 	UpdateStake(ctx context.Context, req StakeUpdate) (Transaction, error)
+	RegisterGrant(ctx context.Context, req GrantRegistration) (Transaction, error)
 	SubmitSettlement(ctx context.Context, req SettlementSubmission) (Transaction, error)
 	GetSettlementStatus(ctx context.Context, key SettlementKey) (SettlementStatus, error)
 	GetTransactionStatus(ctx context.Context, txID string) (Transaction, error)
@@ -228,6 +238,20 @@ func (a *LocalHTTPAdapter) UpdateStake(ctx context.Context, req StakeUpdate) (Tr
 	return tx, nil
 }
 
+// RegisterGrant submits a client-signed pre-session grant. It is a chain write
+// so a later permissionless node settlement can reference a registered cap.
+func (a *LocalHTTPAdapter) RegisterGrant(ctx context.Context, req GrantRegistration) (Transaction, error) {
+	if req.Grant.Grant.Session == "" || req.Grant.Grant.Node == "" {
+		return Transaction{}, fmt.Errorf("%w: grant has no session/node", ErrChainRejected)
+	}
+	tx := a.newTx("GRANT", req)
+	go func() {
+		err := a.post(context.Background(), "/grant", req.Grant, nil)
+		a.finish(tx.ID, classify(err), err)
+	}()
+	return tx, nil
+}
+
 // SubmitSettlement submits a settlement and returns immediately with a PENDING
 // tx id. A duplicate submission is not hidden: chaind rejects it as a duplicate
 // (session, node, epoch, direction) or a reused audit report.
@@ -294,6 +318,12 @@ func (a *LocalHTTPAdapter) WaitForTransaction(ctx context.Context, txID string) 
 // record is reported as NOT_FOUND, not as a transport error.
 func (a *LocalHTTPAdapter) GetSettlementStatus(ctx context.Context, key SettlementKey) (SettlementStatus, error) {
 	q := url.Values{}
+	if key.Client != "" {
+		q.Set("client", key.Client)
+	}
+	if key.Link != "" {
+		q.Set("link", key.Link)
+	}
 	q.Set("session", key.Session)
 	q.Set("node", key.Node)
 	q.Set("epoch", strconv.FormatInt(key.Epoch, 10))

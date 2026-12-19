@@ -103,6 +103,7 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 		GrantHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		ClaimHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 	}
+	registerLegacyTestGrant(t, srv.URL, &settle, clientPriv)
 	report, auditHash := httpAuditReport(t, settle, auditorPriv)
 	settle.Audit, settle.AuditHash = report, auditHash
 	chainstore.SignSettle(&settle, clientPriv)
@@ -190,6 +191,7 @@ func TestHTTPRegisterSettleAndRestart(t *testing.T) {
 
 	// New writes still work after reload, with a fresh audit report.
 	settle.Epoch = 2
+	registerLegacyTestGrant(t, srv2.URL, &settle, clientPriv)
 	report2, auditHash2 := httpAuditReport(t, settle, auditorPriv)
 	settle.Audit, settle.AuditHash = report2, auditHash2
 	chainstore.SignSettle(&settle, clientPriv)

@@ -105,6 +105,7 @@ func TestHTTPAuditGate(t *testing.T) {
 		GrantHash: strings.Repeat("a", 64),
 		ClaimHash: strings.Repeat("b", 64),
 	}
+	registerLegacyTestGrant(t, srv.URL, &base, clientPriv)
 
 	// Missing report.
 	noAudit := base

@@ -41,26 +41,27 @@ func newClientFixture(t *testing.T, bytes, packets int64) *clientFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	nodeID := hex.EncodeToString(keys[3].Pub)
 	g := usage.Grant{
-		Session: "matrix", Client: "client-1", Node: "node-1", Epoch: 1,
-		Bytes: bytes, Packets: packets,
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: "matrix", Client: "client-1", BudgetSubject: "budget", Node: nodeID,
+		Link: "matrix/2", Direction: usage.DirectionForward, Epoch: 1,
+		MaxBytes: bytes, MaxPackets: packets, Price: 1,
+		Expiry: time.Now().Add(time.Hour).Unix(), Nonce: "nonce",
 		ReceiptPub: keys[0].Pub, Pub: clientPub,
 	}
 	usage.SignGrant(&g, clientPriv)
-	c := usage.Claim{
-		Session: "matrix", Node: "node-1", Epoch: 1,
-		Bytes: bytes, Packets: packets,
-		ReceiptPub: keys[3].Pub, Pub: nodePub,
-	}
-	usage.SignClaim(&c, nodePriv)
 	grantHash, err := usage.GrantHash(g)
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := usage.Claim{
+		Version: usage.ClaimSchemaVersion,
+		Session: "matrix", Node: nodeID, Link: "matrix/2", Direction: usage.DirectionForward,
+		Epoch: 1, Bytes: bytes, Packets: packets, GrantHash: grantHash,
+		ReceiptPub: keys[3].Pub, Pub: keys[3].Pub,
+	}
+	usage.SignClaim(&c, keys[3].Priv)
 	claimHash, err := usage.ClaimHash(c)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func newClientFixture(t *testing.T, bytes, packets int64) *clientFixture {
 		Version:     linkmeter.AuditVersion,
 		Session:     "matrix",
 		Client:      "client-1",
-		Node:        "node-1",
+		Node:        nodeID,
 		Epoch:       1,
 		GrantHash:   grantHash,
 		ClaimHash:   claimHash,
@@ -185,7 +186,7 @@ func TestVerifyAuditForSettlementRejectsBadReports(t *testing.T) {
 	})
 	t.Run("grant hash mismatch", func(t *testing.T) {
 		other := f.grant
-		other.Bytes++
+		other.MaxBytes++
 		if _, err := verifyAuditForSettlement(good, other, f.claim, f.auditorPK); err == nil {
 			t.Fatal("report with the wrong grant hash accepted")
 		}
@@ -335,5 +336,53 @@ func TestLoadAuditorPinRejectsMalformed(t *testing.T) {
 		if _, err := loadAuditorPin(path); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
+	}
+}
+
+// TestValidateSettlementGrantGraceBoundary pins the CLI layer to the shared
+// Builder/chainstore boundary: expiry and expiry+grace pass, +1ns fails, and a
+// tampered or negative-grace input never passes.
+func TestValidateSettlementGrantGraceBoundary(t *testing.T) {
+	clientPub, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptKey, err := linkmeter.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Unix(1900000000, 0).UTC().Unix()
+	g := usage.Grant{
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: "matrix", Client: "client-1", BudgetSubject: "budget", Node: "node-1",
+		Link: "matrix/2", Direction: usage.DirectionForward, Epoch: 1,
+		MaxBytes: 100, MaxPackets: 10, Price: 1,
+		Expiry: expiry, Nonce: "nonce",
+		ReceiptPub: receiptKey.Pub, Pub: clientPub,
+	}
+	usage.SignGrant(&g, clientPriv)
+	grace := 2 * time.Hour
+	expiryAt := time.Unix(expiry, 0).UTC()
+	deadline := expiryAt.Add(grace)
+
+	if err := validateSettlementGrant(g, expiryAt, grace); err != nil {
+		t.Fatalf("expiry: %v", err)
+	}
+	if err := validateSettlementGrant(g, deadline, grace); err != nil {
+		t.Fatalf("expiry+grace: %v", err)
+	}
+	if err := validateSettlementGrant(g, deadline.Add(time.Nanosecond), grace); err == nil {
+		t.Fatal("expiry+grace+1ns accepted")
+	}
+	if err := validateSettlementGrant(g, expiryAt.Add(time.Nanosecond), 0); err == nil {
+		t.Fatal("post-expiry zero grace accepted")
+	}
+	if err := validateSettlementGrant(g, deadline, -time.Second); err == nil {
+		t.Fatal("negative grace accepted")
+	}
+	bad := g
+	bad.Price++
+	if err := validateSettlementGrant(bad, expiryAt, grace); err == nil {
+		t.Fatal("tampered grant accepted")
 	}
 }

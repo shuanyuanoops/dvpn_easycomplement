@@ -79,6 +79,7 @@ func testManifest(t *testing.T, nodes []*testAS, th uint32) *threshold.NetDKGMan
 		m.Nodes = append(m.Nodes, threshold.NetDKGNode{
 			Index:    n.index,
 			Identity: hex.EncodeToString(n.pub),
+			Longterm: hex.EncodeToString(n.server.longtermPub),
 			URL:      n.httpSrv.URL,
 		})
 	}
@@ -127,7 +128,7 @@ func secondDealEnvelope(t *testing.T, m *threshold.NetDKGManifest, a *testAS, re
 	if err != nil {
 		t.Fatal(err)
 	}
-	longterm, err := threshold.KyberLongtermScalar(suite, a.pub)
+	longterm, _, err := threshold.KyberLongtermKeyFromPrivateKey(suite, a.priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,5 +536,51 @@ func TestOneNodeOffline(t *testing.T) {
 	// No session should have been created on the only reachable node.
 	if st, serr := nodes2[0].client().Status(ctx, m2.SessionID); serr == nil {
 		t.Fatalf("node started a session despite no quorum: %+v", st)
+	}
+}
+
+func TestLongtermKeySecretAndManifestBinding(t *testing.T) {
+	nodes := newTestCluster(t, 3)
+	suite := threshold.NewSuite()
+
+	// 1. Health advertises the secret-derived Kyber public point, and it must
+	// not equal any key derived solely from the public Ed25519 identity.
+	for _, a := range nodes {
+		h, err := a.client().Health(context.Background())
+		if err != nil {
+			t.Fatalf("AS %d health: %v", a.index, err)
+		}
+		if h.Longterm != hex.EncodeToString(a.server.longtermPub) {
+			t.Fatalf("AS %d health longterm mismatch", a.index)
+		}
+		if bytes.Equal(a.server.longtermPub, a.pub) {
+			t.Fatalf("AS %d longterm public key equals Ed25519 identity", a.index)
+		}
+		// Using the public key bytes as a fake seed must not produce the real longterm key.
+		_, fakePub, err := threshold.KyberLongtermKeyFromSeed(suite, a.pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeRaw, _ := fakePub.MarshalBinary()
+		if bytes.Equal(fakeRaw, a.server.longtermPub) {
+			t.Fatalf("AS %d longterm key was derivable from public identity", a.index)
+		}
+	}
+
+	// 2. A manifest whose longterm key for AS 0 does not match AS 0's secret
+	// key must be rejected at /dkg/start.
+	m := testManifest(t, nodes, 2)
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongLT, err := threshold.KyberLongtermKeyFromPrivateKey(suite, otherPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongLTRaw, _ := wrongLT.MarshalBinary()
+	m.Nodes[0].Longterm = hex.EncodeToString(wrongLTRaw)
+	if _, err := nodes[0].client().Start(context.Background(), m); err == nil {
+		t.Fatal("dkgd accepted manifest with mismatched longterm public key")
 	}
 }

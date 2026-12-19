@@ -3,21 +3,29 @@
 // The package models one wire metric only: WireBytes, the number of received
 // ciphertext bytes that a receiver actually validated and accepted on one
 // adjacent, directed link. It deliberately has no combined "bytes" counter and
-// no min(L1, L2) arithmetic: IPBytes (exit-decrypted payload) and
-// InterfaceBytes (a future observer) are different measurement boundaries and
-// cannot be added to or compared with WireBytes.
+// no min(L1, L2) arithmetic: IPBytes (exit-decrypted payload) and interface
+// counters are different measurement boundaries and cannot be added to or
+// compared with WireBytes.
 //
-// A directed link is identified by (Session, FlowID, Position, Direction):
+// A directed link is identified by (Session, FlowID, Position, Direction).
+// FORWARD is always the business direction Client -> Destination; REVERSE is
+// the historical protocol wire name for Destination -> Client (conceptually
+// Backward), never the local send/receive role of one endpoint.
 //
-//	L0 forward: client -> pos0      L0 reverse: pos0 -> client
-//	L1 forward: pos0   -> pos1      L1 reverse: pos1 -> pos0
-//	L2 forward: pos1   -> exit      L2 reverse: exit -> pos1
+// In the legacy 3-hop layout the local positions are:
 //
-// Forward link ids keep the historical "session/position" spelling so existing
-// audit/chain documents stay readable; reverse links use
-// "session/position/reverse". Direction is therefore never inferred from a
-// byte counter: it is an explicit part of every link identity and of every
-// BatchReceipt. Counters, batches and ledgers are kept separately per
+//	position 0 forward: client -> pos0    position 0 reverse: pos0 -> client
+//	position 1 forward: pos0   -> pos1    position 1 reverse: pos1 -> pos0
+//	position 2 forward: pos1   -> exit    position 2 reverse: exit -> pos1
+//
+// These L0/L1/L2 labels are path-local and must not be treated as global link
+// numbers. Forward link ids keep the historical "session/position" spelling so
+// existing audit/chain documents stay readable; reverse links use
+// "session/position/reverse". The LinkID string alone does not contain endpoint
+// keys or a global path id: endpoints are bound by the receipt Sender/Receiver
+// keys and the manifest sender_receiver_mapping. Direction is never inferred
+// from a byte counter: it is an explicit part of every link identity and of
+// every BatchReceipt. Counters, batches and ledgers are kept separately per
 // direction.
 //
 // The metered value is the received wire ciphertext size (len(inner) in the
@@ -42,9 +50,11 @@ import (
 type Direction = frame.Direction
 
 const (
-	// Forward is client -> exit.
+	// Forward is the business direction Client -> Destination (via the exit).
 	Forward = frame.Forward
-	// Reverse is exit/client reply traffic flowing back upstream.
+	// Reverse is the historical wire name for the business direction
+	// Destination -> Client (conceptually Backward). It is not a local
+	// send/receive indicator.
 	Reverse = frame.Reverse
 )
 
@@ -59,8 +69,10 @@ func ParseDirection(s string) (Direction, error) { return frame.ParseDirection(s
 // bytes in a single accepted frame.
 const MaxReceiptBytes int64 = 64 * 1024
 
-// LinkID is the forward link identity: session + "/" + receiving position. It
-// is the only forward link identity used by existing audit reports.
+// LinkID is the legacy forward link identifier: session + "/" + receiving
+// position. It is a session/path-local identifier for the old 3-hop layout,
+// not a globally unique link id; endpoint keys and manifest mapping supply the
+// missing endpoint binding.
 func LinkID(session string, position int) string {
 	return session + "/" + strconv.Itoa(position)
 }
@@ -72,10 +84,12 @@ func ReverseLinkID(session string, position int) string {
 	return LinkID(session, position) + "/reverse"
 }
 
-// LinkSpec is one directed adjacent link from the point of view of the
-// participant that owns it. FlowID is a logical flow identifier; the MVP data
-// plane uses one flow per session, but the metering layer keeps it in every
-// batch key so multiple flows cannot be merged accidentally.
+// LinkSpec describes one directed adjacent link in business flow direction
+// (FORWARD Client -> Destination, REVERSE Destination -> Client). Position is
+// the path-local downstream index in the legacy 3-hop layout, not the owning
+// participant's local send/receive role. FlowID is a logical flow identifier;
+// the MVP data plane uses one flow per session, but the metering layer keeps it
+// in every batch key so multiple flows cannot be merged accidentally.
 type LinkSpec struct {
 	Session   string    `json:"session"`
 	FlowID    string    `json:"flow_id"`

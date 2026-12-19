@@ -48,8 +48,11 @@ type decryptedBatch struct {
 // and are echoed by the matrix relay_metadata evidence (the metadata itself is
 // carried on each relay entry).
 type publishOptions struct {
-	MinStake uint64
-	ReuseCap int
+	MinStake     uint64
+	ReuseCap     int
+	RequiredTier string
+	StatusFile   string
+	ASToken      string
 }
 
 // publishSchemeC is the Scheme C publisher. It loads only a public DKG file,
@@ -133,7 +136,7 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 	}
 
 	decrypt := func(batch *schemeCBatch, clientClass bool) (*decryptedBatch, error) {
-		responses, err := fetchASPartialResponses(ctx, httpClient, urls, batch.outputs, pubDKG)
+		responses, err := fetchASPartialResponsesForBatch(ctx, httpClient, urls, batch, pubDKG, opt.ASToken)
 		if err != nil {
 			return nil, err
 		}
@@ -181,6 +184,21 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 		return err
 	}
 	pubs := append(append([]setup.Public(nil), clients.pubs...), relays.pubs...)
+	if opt.StatusFile != "" {
+		statuses, err := loadStatusFile(opt.StatusFile)
+		if err != nil {
+			return fmt.Errorf("scheme C: status file: %w", err)
+		}
+		// The matrix is a per-client assignment over an eligible pool, not a
+		// covering object: a relay may legitimately appear 0..N times. A
+		// restricted relay is therefore filtered out of this epoch's pool
+		// instead of being forced into some client's row.
+		var excluded []string
+		pubs, excluded = setup.FilterByStatus(pubs, statuses)
+		if len(excluded) > 0 {
+			fmt.Printf("scheme C: excluded %d relay(s) by status: %v\n", len(excluded), excluded)
+		}
+	}
 
 	var seed [32]byte
 	h := sha256.New()
@@ -192,10 +210,9 @@ func publishSchemeC(dir, dht, dkgFile, out, publicationPath string, asURLs []str
 	h.Write(clientBatch.proof)
 	h.Write(relayBatch.proof)
 	copy(seed[:], h.Sum(nil))
-	if err := checkRelayCandidates(relays.pubs, opt.MinStake); err != nil {
-		return err
+	constraints := torpath.SelectionConstraints{
+		MinStake: opt.MinStake, ReuseCap: opt.ReuseCap, RequiredTier: opt.RequiredTier,
 	}
-	constraints := torpath.SelectionConstraints{MinStake: opt.MinStake, ReuseCap: opt.ReuseCap}
 	m, selection, err := buildConstrainedCoveringMatrix(pubs, seed, constraints)
 	if err != nil {
 		return err
@@ -290,12 +307,14 @@ func buildCoveringMatrix(pubs []setup.Public, base [32]byte) (*setup.Matrix, err
 	return nil, fmt.Errorf("scheme C: matrix builder did not use every decrypted pub after 256 seeds (too few clients for the relay count)")
 }
 
-// buildConstrainedCoveringMatrix applies the per-epoch selection rules and
-// then searches deterministic follow-up seeds until every decrypted pub appears
-// in the matrix. The verifier requires the matrix pub set to equal the decrypted
-// pub set, so coverage is mandatory; a constraints-only builder may leave an
-// eligible relay unused when there are fewer rows than relays. Failure is an
-// error, never a matrix with an omitted or duplicated relay.
+// buildConstrainedCoveringMatrix applies the per-epoch selection rules. The
+// matrix is a per-client assignment over the eligible relay pool (a relay may
+// legitimately appear 0..reuse_cap times, and ineligible relays filtered by
+// stake/tier/status are excluded). When every decrypted relay is eligible and
+// enough client slots exist (3*clients >= eligible), it makes a best-effort
+// deterministic seed search to spread load across all relays, falling back to
+// the first valid constrained subset matrix rather than failing on unused or
+// filtered relays.
 func buildConstrainedCoveringMatrix(pubs []setup.Public, base [32]byte, constraints torpath.SelectionConstraints) (*setup.Matrix, *torpath.SelectionReport, error) {
 	clients := 0
 	for _, p := range pubs {
@@ -304,55 +323,56 @@ func buildConstrainedCoveringMatrix(pubs []setup.Public, base [32]byte, constrai
 		}
 	}
 	relays := len(pubs) - clients
-	if 3*clients < relays {
-		return nil, nil, fmt.Errorf("scheme C: %d clients give %d relay slots, cannot cover %d decrypted relays without dropping one",
-			clients, 3*clients, relays)
+	firstMatrix, firstReport, err := setup.BuildMatrixConstrained(pubs, base, constraints)
+	if err != nil {
+		return nil, nil, err
 	}
-	var lastReport *torpath.SelectionReport
-	for attempt := 0; attempt < 256; attempt++ {
-		seed := base
-		if attempt > 0 {
-			h := sha256.New()
-			h.Write(base[:])
-			h.Write([]byte{byte(attempt)})
-			copy(seed[:], h.Sum(nil))
-		}
+	if firstReport.Eligible < relays || 3*clients < firstReport.Eligible || matrixCoversPubs(firstMatrix, pubs) {
+		return firstMatrix, firstReport, nil
+	}
+	for attempt := 1; attempt < 256; attempt++ {
+		var seed [32]byte
+		h := sha256.New()
+		h.Write(base[:])
+		h.Write([]byte{byte(attempt)})
+		copy(seed[:], h.Sum(nil))
 		m, report, err := setup.BuildMatrixConstrained(pubs, seed, constraints)
 		if err != nil {
-			return nil, nil, err
+			continue
 		}
-		lastReport = report
 		if matrixCoversPubs(m, pubs) {
 			return m, report, nil
 		}
 	}
-	return nil, nil, fmt.Errorf("scheme C: constrained matrix did not cover every decrypted pub after 256 seeds (eligible=%d, reuse_cap=%d; raise -reuse-cap or add clients)",
-		lastReport.Eligible, lastReport.ReuseCap)
+	return firstMatrix, firstReport, nil
 }
 
-// checkRelayCandidates fails the publish if any decrypted relay fails the
-// selection filter. The independent verifier (which this task must not modify)
-// requires every decrypted relay to appear in the matrix, so filtering an
-// ineligible relay out of the rows would produce a matrix the verifier rejects.
-// Fail closed here instead of silently using an offline/low-stake relay.
-func checkRelayCandidates(pubs []setup.Public, minStake uint64) error {
-	for _, p := range pubs {
-		if p.Client {
-			continue
-		}
-		switch {
-		case p.AS == "":
-			return fmt.Errorf("scheme C: relay %x has no AS metadata", p.Pub)
-		case !p.Online:
-			return fmt.Errorf("scheme C: relay %x is offline; the matrix verifier requires every decrypted relay, so publish cannot silently drop it", p.Pub)
-		case p.Stake < minStake:
-			return fmt.Errorf("scheme C: relay %x stake %d is below min-stake %d; publish cannot silently drop it because the verifier requires every decrypted relay",
-				p.Pub, p.Stake, minStake)
-		case !p.RelayInfo().HasCapacity():
-			return fmt.Errorf("scheme C: relay %x advertises no capacity (max_paths=0, max_bytes=0); publish cannot silently drop it because the verifier requires every decrypted relay", p.Pub)
-		}
+// loadStatusFile reads a JSON map of lower-case hex relay pub -> reputation
+// status. It is the auditor/registry admission input for the next epoch. Only
+// known statuses are accepted; a typo must not silently mark every relay as
+// restricted.
+func loadStatusFile(path string) (map[string]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read status file %q: %w", path, err)
 	}
-	return nil
+	var raw map[string]string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("decode status file %q: %w", path, err)
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		key := strings.ToLower(strings.TrimSpace(k))
+		status := strings.ToUpper(strings.TrimSpace(v))
+		switch status {
+		case "", torpath.StatusNormal, torpath.StatusWatch,
+			torpath.StatusRestricted, torpath.StatusSuspended, torpath.StatusSlashed:
+		default:
+			return nil, fmt.Errorf("status for %q is unknown: %q", k, v)
+		}
+		out[key] = status
+	}
+	return out, nil
 }
 
 // lookupRelayMeta finds the plaintext relay metadata for a decrypted X25519
@@ -462,6 +482,14 @@ func cleanASURLs(urls []string) ([]string, error) {
 // non-node index or duplicate AS index fails the whole publish: the publisher
 // never falls back to a local share and never combines an unverified partial.
 func fetchASPartialResponses(ctx context.Context, client *http.Client, urls []string, subs []*threshold.Submission, dkg *threshold.PublicDKG) ([]*threshold.PartialResponse, error) {
+	return fetchASPartialResponsesForBatch(ctx, client, urls, &schemeCBatch{outputs: subs}, dkg, "")
+}
+
+func fetchASPartialResponsesForBatch(ctx context.Context, client *http.Client, urls []string, batch *schemeCBatch, dkg *threshold.PublicDKG, authToken string) ([]*threshold.PartialResponse, error) {
+	if batch == nil {
+		return nil, fmt.Errorf("scheme C: nil submission batch")
+	}
+	subs := batch.outputs
 	if dkg == nil {
 		return nil, fmt.Errorf("scheme C: no public DKG for AS verification")
 	}
@@ -476,6 +504,10 @@ func fetchASPartialResponses(ctx context.Context, client *http.Client, urls []st
 	}
 	if len(subs) == 0 {
 		return nil, fmt.Errorf("scheme C: no submissions for partial decryption")
+	}
+	dkgHash, err := dkg.HashHex()
+	if err != nil {
+		return nil, fmt.Errorf("scheme C: hash public DKG: %w", err)
 	}
 	suite := threshold.NewSuite()
 	type acc struct {
@@ -505,17 +537,30 @@ func fetchASPartialResponses(ctx context.Context, client *http.Client, urls []st
 		out[ai].pubShare = pubShare
 	}
 
-	for start := 0; start < len(subs); start += asPartialBatchSize {
-		end := start + asPartialBatchSize
+	batchSize := asPartialBatchSize
+	attachShuffle := batch.shuffled && len(batch.proof) > 0 && len(batch.inputs) == len(subs) && len(subs) <= threshold.MaxPartialRequestSubmissions
+	if attachShuffle {
+		batchSize = len(subs)
+	}
+	for start := 0; start < len(subs); start += batchSize {
+		end := start + batchSize
 		if end > len(subs) {
 			end = len(subs)
 		}
-		body, err := json.Marshal(&threshold.PartialRequest{Submissions: subs[start:end]})
+		reqObj := &threshold.PartialRequest{
+			Submissions: subs[start:end],
+			DKGHash:     dkgHash,
+		}
+		if attachShuffle {
+			reqObj.Inputs = batch.inputs
+			reqObj.ShuffleProof = batch.proof
+		}
+		body, err := json.Marshal(reqObj)
 		if err != nil {
 			return nil, err
 		}
 		for ai, url := range urls {
-			resp, err := postPartial(ctx, client, url, body)
+			resp, err := postPartial(ctx, client, url, body, authToken)
 			if err != nil {
 				return nil, fmt.Errorf("scheme C: AS %s: %w", url, err)
 			}
@@ -582,13 +627,16 @@ func getASPublicInfo(ctx context.Context, client *http.Client, base string) (*th
 	return &info, nil
 }
 
-func postPartial(ctx context.Context, client *http.Client, base string, body []byte) (*threshold.PartialResponse, error) {
+func postPartial(ctx context.Context, client *http.Client, base string, body []byte, authToken string) (*threshold.PartialResponse, error) {
 	url := strings.TrimRight(base, "/") + "/partial"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

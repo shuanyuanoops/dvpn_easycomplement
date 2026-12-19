@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 )
 
@@ -71,7 +70,7 @@ func testBatch(t *testing.T, session, flow string, epoch int64, pos int, dir lin
 		AcceptedBytes:  span * bytesPerFrame,
 		AcceptedBitmap: bitmap,
 		PayloadHash:    payloadHash,
-		CreatedAt:      fixedNow().Unix(),
+		CreatedAt:      fixedNow().UnixNano(),
 	}
 	if err := linkmeter.SignBatchReceipt(&b, receiver.Priv); err != nil {
 		t.Fatal(err)
@@ -86,7 +85,6 @@ type fixture struct {
 	client, pos0, pos1, exit linkmeter.Key
 	manifest                 Manifest
 	records                  []Record
-	meters                   exitmeter.Record
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -118,29 +116,6 @@ func newFixture(t *testing.T) *fixture {
 		b := testBatch(t, testSession, testFlow, testEpoch, sp.pos, sp.dir, 1, 3, sp.sender, sp.receiver, 100, 1)
 		f.records = append(f.records, parsedRecord(t, TypeBatchReceipt, b))
 	}
-
-	meter, err := exitmeter.NewMeter(testSession, testFlow, testEpoch, 10_000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := meter.AddAcceptedIPForward(300); err != nil {
-		t.Fatal(err)
-	}
-	if err := meter.AddEgress(300); err != nil {
-		t.Fatal(err)
-	}
-	if err := meter.AddAcceptedIPReverse(300); err != nil {
-		t.Fatal(err)
-	}
-	if err := meter.AddIngress(300); err != nil {
-		t.Fatal(err)
-	}
-	m := meter.Record()
-	if err := m.Sign(f.exit.Priv); err != nil {
-		t.Fatal(err)
-	}
-	f.meters = m
-	f.records = append(f.records, parsedRecord(t, TypeExitMeter, m))
 
 	f.records = append(f.records, eventRecord(t, f.client, EventStart, fixedNow().Add(-time.Minute)))
 	f.records = append(f.records, eventRecord(t, f.client, EventClose, fixedNow().Add(time.Minute)))
@@ -188,7 +163,7 @@ func buildManifest(t *testing.T, client, pos0, pos1, exit linkmeter.Key, final b
 		ExpectedDirections:    []string{DirectionForward, DirectionReverse},
 		SenderReceiverMapping: mapping,
 		SequencePolicy:        SequencePolicy{StartSeq: 1, EpochBoundBatchIDs: true},
-		ExpectedEvidenceTypes: []EvidenceType{TypeBatchReceipt, TypeExitMeter, TypeSessionEvent},
+		ExpectedEvidenceTypes: []EvidenceType{TypeBatchReceipt, TypeSessionEvent},
 		GrantHash:             strings.Repeat("a", 64),
 		ClaimHash:             strings.Repeat("b", 64),
 		EvidenceDeadline:      FormatTime(deadline),
@@ -251,19 +226,15 @@ func eventRecord(t *testing.T, k linkmeter.Key, event string, at time.Time) Reco
 
 func validInput(f *fixture) AuditInput {
 	return AuditInput{
-		Session:        testSession,
-		FlowID:         testFlow,
-		Epoch:          testEpoch,
-		Manifest:       &f.manifest,
-		Records:        f.records,
-		GrantHash:      strings.Repeat("a", 64),
-		ClaimHash:      strings.Repeat("b", 64),
-		ClientKey:      f.client.Pub,
-		ExitKey:        f.exit.Pub,
-		ForwardL1Bytes: 300,
-		ReverseL1Bytes: 300,
-		ReverseChecked: true,
-		Now:            fixedNow,
+		Session:   testSession,
+		FlowID:    testFlow,
+		Epoch:     testEpoch,
+		Manifest:  &f.manifest,
+		Records:   f.records,
+		GrantHash: strings.Repeat("a", 64),
+		ClaimHash: strings.Repeat("b", 64),
+		ClientKey: f.client.Pub,
+		Now:       fixedNow,
 	}
 }
 
@@ -282,20 +253,17 @@ func TestAuditConsistent(t *testing.T) {
 	if rep.Status != StatusConsistent {
 		t.Fatalf("status=%s findings=%v", rep.Status, rep.FindingLines())
 	}
-	if rep.ExpectedEvidenceCount != 8 || rep.ReceivedEvidenceCount != 8 {
-		t.Fatalf("expected=%d received=%d, want 8/8", rep.ExpectedEvidenceCount, rep.ReceivedEvidenceCount)
+	if rep.ExpectedEvidenceCount != 7 || rep.ReceivedEvidenceCount != 7 {
+		t.Fatalf("expected=%d received=%d, want 7/7", rep.ExpectedEvidenceCount, rep.ReceivedEvidenceCount)
 	}
 	if rep.MissingEvidenceCount != 0 || rep.LateEvidenceCount != 0 {
 		t.Fatalf("missing=%d late=%d", rep.MissingEvidenceCount, rep.LateEvidenceCount)
 	}
-	if rep.ReceiptBatches != 6 || rep.ExitMeters != 1 || rep.SessionEvents != 2 {
-		t.Fatalf("batches=%d meters=%d events=%d", rep.ReceiptBatches, rep.ExitMeters, rep.SessionEvents)
+	if rep.ReceiptBatches != 6 || rep.SessionEvents != 2 {
+		t.Fatalf("batches=%d events=%d", rep.ReceiptBatches, rep.SessionEvents)
 	}
 	if rep.SettlementEligible {
 		t.Fatal("evidence audit must never be settlement eligible")
-	}
-	if rep.ObserverStatus != ObserverStatusNotProvided {
-		t.Fatalf("observer status=%q", rep.ObserverStatus)
 	}
 	if err := rep.Sign(f.client.Priv); err != nil {
 		t.Fatal(err)
@@ -505,25 +473,6 @@ func TestAuditUntrustedProducerIsUnverified(t *testing.T) {
 	}
 	if !hasCode(rep, "manifest_untrusted_producer") {
 		t.Fatalf("expected untrusted producer, got %v", rep.FindingLines())
-	}
-}
-
-func TestAuditMissingExitMeterIsIncomplete(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	var kept []Record
-	for _, r := range f.records {
-		if r.Type != TypeExitMeter {
-			kept = append(kept, r)
-		}
-	}
-	in.Records = kept
-	rep := RunAudit(in)
-	if rep.Status != StatusIncomplete {
-		t.Fatalf("status=%s, want INCOMPLETE; %v", rep.Status, rep.FindingLines())
-	}
-	if rep.MissingEvidenceCount != 1 {
-		t.Fatalf("missing=%d, want 1", rep.MissingEvidenceCount)
 	}
 }
 
@@ -1216,192 +1165,6 @@ func TestAuditTamperedManifestIsConflict(t *testing.T) {
 	}
 }
 
-type fakeObserverEvaluator struct{}
-
-func (fakeObserverEvaluator) EvaluateObserverReports(session string, epoch int64) (ObserverEvaluation, error) {
-	return ObserverEvaluation{
-		ReportHashes: []string{"observer-report-hash-1"},
-		Status:       "OBSERVED",
-		Findings:     []Finding{{Code: "observer_test", Severity: "INFO", Message: "interface-only test evaluator"}},
-	}, nil
-}
-
-func TestAuditObserverEvaluatorInterface(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	in.Observer = ObserverInput{Evaluator: fakeObserverEvaluator{}}
-	rep := RunAudit(in)
-	if rep.Status != StatusConsistent {
-		t.Fatalf("status=%s, want CONSISTENT; %v", rep.Status, rep.FindingLines())
-	}
-	if rep.ObserverStatus != "OBSERVED" {
-		t.Fatalf("observer status=%q", rep.ObserverStatus)
-	}
-	if len(rep.ObserverReportHashes) != 1 || rep.ObserverReportHashes[0] != "observer-report-hash-1" {
-		t.Fatalf("observer hashes=%v", rep.ObserverReportHashes)
-	}
-	if !hasCode(rep, "observer_test") {
-		t.Fatalf("evaluator finding missing: %v", rep.FindingLines())
-	}
-}
-
-func TestAuditObserverReportsObservedIsAdvisory(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
-		{
-			ReportHash: strings.Repeat("c", 64), ObserverID: "exit-observer",
-			ObservationPoint: "exit_tun", Direction: "FORWARD",
-			EvidenceLevel: "sysfs_kernel_interface_counters",
-			WindowStart:   1, WindowEnd: 2, Status: ObserverStatusObserved, Valid: true,
-		},
-	}}
-	rep := RunAudit(in)
-	if rep.Status != StatusConsistent {
-		t.Fatalf("status=%s, want CONSISTENT; %v", rep.Status, rep.FindingLines())
-	}
-	if rep.ObserverStatus != ObserverStatusObserved {
-		t.Fatalf("observer status=%q, want OBSERVED", rep.ObserverStatus)
-	}
-	if len(rep.ObserverReports) != 1 || len(rep.ObserverReportHashes) != 1 ||
-		len(rep.ObserverIDs) != 1 || len(rep.ObserverObservationPoints) != 1 {
-		t.Fatalf("observer report fields missing: %+v", rep.ObserverReports)
-	}
-	if rep.ObserverIDs[0] != "exit-observer" || rep.ObserverObservationPoints[0] != "exit_tun" {
-		t.Fatalf("observer ids/points = %v/%v", rep.ObserverIDs, rep.ObserverObservationPoints)
-	}
-	finding, ok := findingByCode(rep, "observer_report_observed")
-	if !ok || finding.Severity != "INFO" {
-		t.Fatalf("missing INFO observer finding: %v", rep.FindingLines())
-	}
-	if rep.ConflictCount != 0 || rep.SettlementEligible {
-		t.Fatalf("OBSERVED observer evidence changed conflict/settlement: conflicts=%d eligible=%v",
-			rep.ConflictCount, rep.SettlementEligible)
-	}
-}
-
-func TestAuditObserverIncompleteUnavailableAreWarnings(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
-		{
-			ReportHash: strings.Repeat("d", 64), ObserverID: "observer-a",
-			ObservationPoint: "exit_tun", Direction: "FORWARD", Status: ObserverStatusIncomplete,
-			Reason: "counter reset", Valid: true,
-		},
-		{
-			ReportHash: strings.Repeat("e", 64), ObserverID: "observer-b",
-			ObservationPoint: "exit_public", Direction: "REVERSE", Status: ObserverStatusUnavailable,
-			Reason: "interface unavailable", Valid: true,
-		},
-	}}
-	rep := RunAudit(in)
-	if rep.Status != StatusConsistent {
-		t.Fatalf("WARN observer evidence changed status to %s: %v", rep.Status, rep.FindingLines())
-	}
-	if rep.ObserverStatus != ObserverStatusIncomplete {
-		t.Fatalf("observer status=%q, want INCOMPLETE", rep.ObserverStatus)
-	}
-	if len(rep.ObserverReports) != 2 || len(rep.ObserverIDs) != 2 || len(rep.ObserverObservationPoints) != 2 {
-		t.Fatalf("multiple observer reports missing: reports=%d ids=%v points=%v",
-			len(rep.ObserverReports), rep.ObserverIDs, rep.ObserverObservationPoints)
-	}
-	for _, code := range []string{"observer_report_incomplete", "observer_report_unavailable"} {
-		finding, ok := findingByCode(rep, code)
-		if !ok || finding.Severity != "WARN" {
-			t.Fatalf("missing WARN %s: %v", code, rep.FindingLines())
-		}
-	}
-	if rep.ConflictCount != 0 || rep.SettlementEligible {
-		t.Fatalf("WARN observer evidence became conflict/settlement: conflicts=%d eligible=%v",
-			rep.ConflictCount, rep.SettlementEligible)
-	}
-}
-
-func TestAuditObserverInvalidIsConflict(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{
-		{
-			ReportHash: strings.Repeat("f", 64), ObserverID: "exit-observer",
-			ObservationPoint: "exit_tun", Direction: "FORWARD",
-			Status: ObserverStatusInvalid, Valid: false,
-			Reason: "observer signature/hash does not verify under any pinned observer key",
-		},
-	}}
-	rep := RunAudit(in)
-	if rep.Status != StatusConflict {
-		t.Fatalf("status=%s, want CONFLICT; %v", rep.Status, rep.FindingLines())
-	}
-	if rep.ObserverStatus != ObserverStatusInvalid {
-		t.Fatalf("observer status=%q, want INVALID", rep.ObserverStatus)
-	}
-	finding, ok := findingByCode(rep, "observer_report_invalid")
-	if !ok || finding.Severity != "ERROR" {
-		t.Fatalf("missing ERROR observer finding: %v", rep.FindingLines())
-	}
-	if rep.ConflictCount == 0 {
-		t.Fatal("invalid observer report did not increment conflict count")
-	}
-	if rep.SettlementEligible {
-		t.Fatal("invalid observer report made the evidence report settlement eligible")
-	}
-}
-
-func TestAuditObserverReportHashesDeduplicated(t *testing.T) {
-	f := newFixture(t)
-	in := validInput(f)
-	entry := ObserverReportEvidence{
-		ReportHash: strings.Repeat("a", 64), ObserverID: "exit-observer",
-		ObservationPoint: "exit_tun", Direction: "FORWARD",
-		Status: ObserverStatusObserved, Valid: true,
-	}
-	in.Observer = ObserverInput{Reports: []ObserverReportEvidence{entry, entry}}
-	rep := RunAudit(in)
-	if len(rep.ObserverReports) != 1 || len(rep.ObserverReportHashes) != 1 {
-		t.Fatalf("duplicate observer report not deduplicated: reports=%d hashes=%v",
-			len(rep.ObserverReports), rep.ObserverReportHashes)
-	}
-	if rep.Status != StatusConsistent || rep.ObserverStatus != ObserverStatusObserved {
-		t.Fatalf("deduplicated report status=%s observer=%s", rep.Status, rep.ObserverStatus)
-	}
-}
-
-func findingByCode(rep AuditReport, code string) (Finding, bool) {
-	for _, f := range rep.Findings {
-		if f.Code == code {
-			return f, true
-		}
-	}
-	return Finding{}, false
-}
-
-func TestAuditExitMeterRegressionIsConflict(t *testing.T) {
-	f := newFixture(t)
-	second := f.meters
-	second.Counters.AcceptedIPForward -= 10
-	second.Counters.EgressBytes -= 10
-	second.Counters.AcceptedIPReverse -= 10
-	second.Counters.IngressBytes -= 10
-	second.CreatedAt = f.meters.CreatedAt + 10
-	second.Signature = nil
-	if err := second.Sign(f.exit.Priv); err != nil {
-		t.Fatal(err)
-	}
-	in := validInput(f)
-	in.Records = append(append([]Record(nil), in.Records...), parsedRecord(t, TypeExitMeter, second))
-	rep := RunAudit(in)
-	if rep.Status != StatusConflict {
-		t.Fatalf("status=%s, want CONFLICT; %v", rep.Status, rep.FindingLines())
-	}
-	if !hasCode(rep, "exit_meter_regression") {
-		t.Fatalf("expected regression finding, got %v", rep.FindingLines())
-	}
-	if rep.ConflictCount == 0 {
-		t.Fatal("conflict count is zero")
-	}
-}
-
 func TestUploaderCloseDrainsQueue(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1480,5 +1243,26 @@ func TestFinalManifestRequiresClaimHash(t *testing.T) {
 		t.Fatal("final manifest without a claim hash was signed")
 	} else if !strings.Contains(err.Error(), "claim_hash") {
 		t.Fatalf("final manifest error = %v, want a claim_hash error", err)
+	}
+}
+
+// A grant_ref is signed metadata: it must name an expected link/direction and
+// a hash, so the open manifest cannot commit to an unrelated budget.
+func TestManifestGrantRefsAreValidated(t *testing.T) {
+	client, pos0, pos1, exit := newKey(t), newKey(t), newKey(t), newKey(t)
+	m := buildManifest(t, client, pos0, pos1, exit, false, nil, fixedNow().Add(30*time.Minute))
+	m.GrantRefs = []GrantRef{{
+		Node: EncodeKey(pos0.Pub), Link: "bogus/link", Direction: DirectionForward,
+		GrantHash: strings.Repeat("c", 64),
+	}}
+	if err := m.Sign(client.Priv); err == nil || !strings.Contains(err.Error(), "grant_ref") {
+		t.Fatalf("invalid grant_ref error=%v, want a grant_ref error", err)
+	}
+	m.GrantRefs = []GrantRef{{
+		Node: EncodeKey(pos0.Pub), Link: linkmeter.LinkID(testSession, 1),
+		Direction: DirectionForward, GrantHash: strings.Repeat("c", 64),
+	}}
+	if err := m.Sign(client.Priv); err != nil {
+		t.Fatalf("valid grant_ref rejected: %v", err)
 	}
 }

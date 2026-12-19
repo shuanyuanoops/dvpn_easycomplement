@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Client UI · dVPN-sim 客户端</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">dVPN-sim Client</span>
+      <span class="role-tag">角色：Client (Alice · 隔离会话)</span>
+      <span id="cli-sse-pill" class="pill warn">SSE 连接中</span>
+    </div>
+    <div class="topbar-right">
+      <span id="cli-chain-badge" class="env-badge">本地模拟 / Test Only</span>
+      <span id="cli-run-badge" class="role-tag mono">Run: -</span>
+    </div>
+  </header>
+
+  <nav class="subnav">
+    <a href="#sec-conn" class="active">连接与三跳线路</a>
+    <a href="#sec-wallet">盲券钱包</a>
+    <a href="#sec-meter">流量与计量</a>
+    <a href="#sec-billing">Grant 与退款</a>
+  </nav>
+
+  <main class="container">
+    <div id="cli-err-box" class="notice err" style="display:none;"></div>
+
+    <!-- 1. Connection & 3-Hop Circuit -->
+    <section id="sec-conn" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">1. 连接状态与三跳洋葱线路</h2>
+        <span id="cli-updated" class="panel-meta">来源：Client Agent</span>
+      </div>
+      <div class="panel-body">
+        <div class="controls">
+          <label class="inline">Grant TTL
+            <select id="sel-cli-ttl">
+              <option value="120">120s（标准交互演示）</option>
+              <option value="30">30s（快速过期退款演示）</option>
+            </select>
+          </label>
+          <button id="btn-connect" type="button" class="primary">建立三跳连接</button>
+          <button id="btn-reconnect" type="button">重新洗牌并重连</button>
+          <button id="btn-disconnect" type="button" class="danger">断开连接</button>
+          <label class="inline">测试流量大小
+            <select id="sel-payload-bytes">
+              <option value="6400">6.4 KB HTTP 响应（触发 AutoRenew）</option>
+              <option value="1024">1 KB HTTP 响应</option>
+              <option value="16384">16 KB HTTP 响应</option>
+            </select>
+          </label>
+          <button id="btn-send-traffic" type="button" class="primary">发起真实 HTTP 测试流量</button>
+          <button id="btn-cli-refresh" type="button">刷新</button>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">电路状态（真实回传）</div>
+            <div id="c-circuit-state" class="kpi-val">-</div>
+            <div id="c-proc-state" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">传输与填充模式</div>
+            <div id="c-transport" class="kpi-val">-</div>
+            <div id="c-padding" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">客户端 TUN / Circuit ID</div>
+            <div id="c-tun" class="kpi-val">-</div>
+            <div id="c-circ-id" class="kpi-sub mono">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">最近真实 HTTP 探测</div>
+            <div id="c-traffic-ok" class="kpi-val">尚未探测</div>
+            <div id="c-traffic-detail" class="kpi-sub">经由真实 Client TUN → 3跳洋葱 → Exit TUN</div>
+          </div>
+        </div>
+
+        <div class="muted" style="font-size:12px;margin-bottom:4px;">当前盲化分配的三跳路径（由 AS 门限级联洗牌决定，仅本 Client 可解密）：</div>
+        <div id="c-hop-chain" class="hop-chain">
+          <span class="muted">等待建立三跳线路…</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Blind Voucher Wallet -->
+    <section id="sec-wallet" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">2. 盲券钱包（仅展示安全摘要，私钥与盲化因子不出 Go 后端）</h2>
+        <span id="w-updated" class="panel-meta">来源：Client Wallet (0600)</span>
+      </div>
+      <div class="panel-body">
+        <div class="controls">
+          <label class="inline">购买盲券张数
+            <select id="sel-buy-count">
+              <option value="5">5 张（满足 3 跳初始建链）</option>
+              <option value="10" selected>10 张（支持多轮 AutoRenew）</option>
+              <option value="2">2 张</option>
+            </select>
+          </label>
+          <button id="btn-buy-vouchers" type="button" class="primary">购买盲券批次 (RFC 9474)</button>
+          <button id="btn-recover-wallet" type="button">同步 / 恢复未完成 Journal</button>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">我的买家账户</div>
+            <div id="w-account" class="kpi-val" style="font-size:13px;">-</div>
+            <div id="w-ledger-mode" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">链上/账本可用积分余额</div>
+            <div id="w-balance" class="kpi-val">-</div>
+            <div id="w-bal-status" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">可用盲券 / 总计</div>
+            <div id="w-vouchers" class="kpi-val">-</div>
+            <div id="w-voucher-sub" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">当前面额 / Active KeyID</div>
+            <div id="w-denom" class="kpi-val">-</div>
+            <div id="w-keyid" class="kpi-sub mono">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">最近批次购买状态</div>
+            <div id="w-last-status" class="kpi-val">-</div>
+            <div id="w-last-tx" class="kpi-sub mono">-</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Traffic & Metering -->
+    <section id="sec-meter" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">3. 流量与计量（单位：onion_cell_wire_bytes）</h2>
+        <span class="panel-meta">说明：计量口径为洋葱单元线缆字节，不等同于应用层 HTTP payload bytes</span>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">Forward 帧数 / 计量字节</div>
+            <div id="m-fwd" class="kpi-val">0 / 0 B</div>
+            <div class="kpi-sub">onion_cell_wire_bytes</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Reverse 帧数 / 计量字节</div>
+            <div id="m-rev" class="kpi-val">0 / 0 B</div>
+            <div class="kpi-sub">onion_cell_wire_bytes</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Link-0 Grant / Receipt 数</div>
+            <div id="m-gr" class="kpi-val">0 / 0</div>
+            <div id="m-funded" class="kpi-sub">已出资 Grant：0</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">计量丢弃 / Grant 耗尽丢弃</div>
+            <div id="m-drops" class="kpi-val">0 / 0</div>
+            <div id="m-bp" class="kpi-sub">Backpressure 收到：0</div>
+          </div>
+        </div>
+
+        <h3 style="font-size:14px;margin:10px 0 8px;">客户端 Link-0 已确认双签 Receipt</h3>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>GrantHash</th>
+                <th>方向</th>
+                <th>Seq</th>
+                <th>已确认 WireBytes</th>
+                <th>上限 MaxBytes</th>
+                <th>单价</th>
+                <th>待结算估算</th>
+                <th>双签</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-cli-receipts">
+              <tr><td colspan="8" class="muted">暂无 Receipt</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Billing, Grants & Refunds -->
+    <section id="sec-billing" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">4. 预算锁仓、Grant 列表与匿名退款</h2>
+        <span class="panel-meta">未用完的 Grant 需在过期 + Settlement Grace 后方可安全退回至新退款地址</span>
+      </div>
+      <div class="panel-body">
+        <div class="controls">
+          <button id="btn-claim-refund" type="button" class="primary">申请过期 Grant 退款</button>
+          <span id="ref-summary" class="muted"></span>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">累计出资 Grant 数 / 锁仓总额</div>
+            <div id="b-locked" class="kpi-val">0 / 0</div>
+            <div class="kpi-sub">已确认 Journal：<span id="b-jconf">0</span>，Pending：<span id="b-jpend">0</span></div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">已满足退款条件的 Grant 数</div>
+            <div id="b-refundable" class="kpi-val">0</div>
+            <div class="kpi-sub">超过 ExpiresAt + Grace</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">独立退款地址余额</div>
+            <div id="b-refund-bal" class="kpi-val">0</div>
+            <div id="b-refund-dest" class="kpi-sub mono">-</div>
+          </div>
+        </div>
+
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>GrantHash</th>
+                <th>方向</th>
+                <th>Epoch</th>
+                <th>MaxBytes</th>
+                <th>单价</th>
+                <th>Escrow 背书</th>
+                <th>过期状态</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-cli-grants">
+              <tr><td colspan="7" class="muted">暂无 Grant 记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+  <script src="/client/client.js"></script>
+</body>
+</html>

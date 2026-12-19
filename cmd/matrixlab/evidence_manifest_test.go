@@ -72,17 +72,27 @@ func newManifestCLIFixture(t *testing.T) *manifestCLIFixture {
 		t.Fatal(err)
 	}
 	grant := usage.Grant{
-		Session: "matrix", Client: "client", Node: "exit", Epoch: 1,
-		Bytes: 0, Packets: 0, ReceiptPub: []byte(clientKey.Pub), Pub: grantPub,
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: "matrix", Client: "client", BudgetSubject: "budget", Node: "exit",
+		Link: "matrix/2", Direction: usage.DirectionForward, Epoch: 1,
+		MaxBytes: 0, MaxPackets: 0, Price: 1,
+		Expiry: time.Now().Add(time.Hour).Unix(), Nonce: "nonce",
+		ReceiptPub: []byte(clientKey.Pub), Pub: grantPub,
 	}
 	usage.SignGrant(&grant, grantPriv)
+	grantHash, err := usage.GrantHash(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
 	claimPub, claimPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	claim := usage.Claim{
-		Session: "matrix", Node: "exit", Epoch: 1,
-		Bytes: 1200, Packets: 12, ReceiptPub: []byte(exitKey.Pub), Pub: claimPub,
+		Version: usage.ClaimSchemaVersion,
+		Session: "matrix", Node: "exit", Link: "matrix/2", Direction: usage.DirectionForward,
+		Epoch: 1, Bytes: 1200, Packets: 12, GrantHash: grantHash,
+		ReceiptPub: []byte(exitKey.Pub), Pub: claimPub,
 	}
 	usage.SignClaim(&claim, claimPriv)
 

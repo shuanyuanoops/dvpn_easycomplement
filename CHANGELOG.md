@@ -1,3 +1,150 @@
+## [Unreleased] - 2026-12-19
+
+### Added
+- Role-separated loopback-only Lab Supervisor & Web UI (`cmd/dvpn-lab`, `web/`,
+  `internal/lab/{auth,events,supervisor,scenario}`, `internal/runtimeview`):
+  Portal (`/`), Lab Console (`/lab`), Client UI (`/client`), and per-node
+  isolated Relay UIs (`/relay/relay-1..3`) with Path-scoped HttpOnly SameSite
+  cookies, CSRF verification, and strict server-side role scope enforcement.
+- Local Scheme A EVM Treasury + blind-voucher Buyer batch CLI (`buy-vouchers-evm`,
+  `internal/escrow/evm_buyer.go`, `internal/escrow/evm_manifest.go`,
+  `contracts/src/DVPNVoucherTreasury.sol`, `scripts/dev_evm_local.sh`) and
+  one-click launcher `scripts/run_lab_e2e.sh` supporting profiles `component`,
+  `evm-local`, `onion-local`, `scheme-a-local`, and `scheme-a-evm-local`.
+- Hardened isolated E2E scripts (`scripts/run_p2p3_onion_e2e.sh`,
+  `scripts/run_scheme_a_e2e.sh`) using unique `0700` run directories, explicit
+  `.dvpn-lab-run-marker` / `manifest.json` / `report.json`, per-run `bin/`
+  builds (never overwriting repository `bin/`), and marker-verified `--clean-run`.
+- Backend observability: thread-safe route latency/size tracker
+  (`internal/lab/scenario/perf.go`), `GET /api/lab/metrics` (`ScopeLab` only),
+  and SSE `BusStats` (`published_total`, `dropped_slow`, `subscribers`).
+
+### Fixed & Optimized
+- **UI refresh storm & hot-path I/O elimination**:
+  - `LabStatusView()`, `ClientStateView()`, and `RelayStateView()` now serve
+    strictly from read-only in-memory caches (0 UDS calls, 0 wallet disk reads,
+    0 Escrow/RPC calls on HTTP GET).
+  - Moved `dp-agent` process sync (2s) and Escrow/Wallet/Relay balance queries
+    (4s + event-driven wake on writes) to a background sampler with `(mtime, size)`
+    file-signature caching for wallet/journal/funded-grants files.
+  - Filtered high-frequency `relay.metrics_snapshot` out of `ScopeLab` SSE and
+    deduplicated unchanged `Supervisor.MarkExternal` events.
+  - Raised telemetry interval from `400ms` to `1000ms` with `MetricsOnly`
+    counter-only ticks and bounded 50-item UI detail summaries.
+  - Added single-flight, coalescing, visibility-aware `createRefreshScheduler`
+    in `web/shared/app.js`; Client/Relay SSE high-frequency counter ticks update
+    KPI text nodes in place with zero HTTP GETs and skip unchanged table rebuilds.
+- **Full untruncated Relay totals (§14)**:
+  - Added `runtimeview.ComputeReceiptTotals()` deduplicating cumulative receipts
+    per `LinkKey()` by highest `Seq` across all raw receipts so UI 50-item
+    truncation never alters aggregate confirmed bytes or pending estimate totals,
+    and `MetricsOnly` ticks never zero out totals or clear cached details.
+- **Consecutive RPC failure `STALE` preservation (§15)**:
+  - Separated verification history (`hasVerified` / `walletRPCState`) from
+    latest RPC status so 1st, 2nd, and Nth consecutive RPC outages preserve
+    last-known verified Wallet balance, refund balance, active KeySet, and Relay
+    balance as `STALE` until RPC recovery restores `VERIFIED`; never-verified
+    entries stay `UNVERIFIED`.
+- **Collision-resistant `DetailsFingerprintAt` & Grant expiry boundary (§16)**:
+  - Replaced sum-based fingerprint with canonical sorted SHA-256 over all
+    UI-visible Grant/Receipt fields, locked prices, and boolean `Expired` state
+    so ordinary ticks stay `MetricsOnly` while crossing `ExpiresAt` triggers one
+    versioned detail refresh.
+- **Launcher, Preflight & UDS path safety (§17)**:
+  - `scripts/run_lab_e2e.sh` executes `--clean-run` in pure bash (zero Go build)
+    and builds `dvpn-lab` into a per-invocation marker-protected `mktemp -d`
+    launcher directory instead of a fixed shared path.
+  - Unified `PreflightCheck` before `CreateRunDir` across `-run-once`, CLI
+    `-profile`, and Web UI `POST /api/lab/runs`.
+  - Added explicit UTF-8 byte-length validation (`MaxUnixSocketPathBytes = 107`)
+    for Linux `sockaddr_un` paths (`ipc/{tele,dp,esc}.sock`) before directory
+    creation, and added 48-goroutine concurrent `CreateRunDir` `-race` coverage.
+
+### Verified
+- `node --check` on all 4 frontend JS files; `bash -n` on all 3 E2E scripts.
+- `umask 0022 && go vet ./... && go build ./... && go test -p 1 -count=1 ./...`
+  and `go test -race -count=1 ./internal/runtimeview ./internal/lab/... ./internal/escrow ./cmd/matrixlab`.
+- Real local Anvil (ChainID `31337`, test only) + 3-hop TUN E2E:
+  `scheme-a-evm-local --run-once` (9/9 PASS, `conserved=true`),
+  `scripts/run_p2p3_onion_e2e.sh` (PASS), and `scripts/run_scheme_a_e2e.sh` (PASS).
+- Live 5-tab browser functional & API-latency check on `127.0.0.1:17899`:
+  all 5 tabs `HTTP 200` + `SSE CONNECTED`, interactive 3-hop HTTP traffic (2ms)
+  and Relay-1 settlement (`+108000 VERIFIED`), `/api/lab/metrics` P95 <= `0.33ms`,
+  `dropped_slow=0`.
+
+### Known Limits (Not Yet Verified / Out of Scope)
+- 3–5 minute continuous Chromium/Firefox DevTools FPS and JS heap memory
+  profiling was not captured in this environment.
+- Local Anvil ChainID `31337` and loopback `127.0.0.1` Web UI are strictly for
+  local testing and course demonstration, not public production or mainnet use.
+
+## [Unreleased] - 2026-12-16
+
+### Added
+- Persistent local Quota Ledger with Reserve / Commit / Release, Grant cap/expiry
+  enforcement, and exclusive flock Lease to prevent concurrent double spending.
+- Grant-scoped node settlement inputs: Claim, NodeReport and Settlement identity
+  checks across Client / Session / Node / Link / Direction / Epoch.
+- Link-aware Settlement scope and deterministic StateVersion v4 -> v5 migration.
+- Coverage v2 pair-level receipt provenance; NodeReport Builder revalidates the
+  exact listed dual-signed receipts, endpoint identities, ranges and time source.
+
+### Clarified
+- Half Receipt remains a receiver-only statement; it is not a dual-signed
+  BatchReceipt and does not directly increase Verified or payable volume.
+- Exit local TUN full-write success is a local delivery boundary, not proof that
+  the public destination received the packet.
+- `Held` is an accounting difference, not escrow or locked funds.
+
+### Not yet implemented
+- Stage 4B global Link identity / Direction unification.
+- Stage 5 proposed sender/receiver range evidence, Half Receipt Collector,
+  EvidencePackage and Cross-Hop Audit.
+- Real multi-path runtime and full TUN/netns E2E validation.
+
+## [0.70.0] - 2026-12-11
+
+### Removed
+- `internal/observer`, `internal/exitmeter`, `cmd/observer`, Auditor
+  `-observer-report`/`-observer-pub`/`-exit-meter`, and the related scripts/docs.
+  They are no longer part of the formal accountability architecture.
+
+### Added
+- `internal/sampling`: client-side TCP Flow candidates, Merkle commitment,
+  deterministic public-seed selection, selective reveal with inclusion proofs,
+  result classification and statistics.
+- `internal/reputation`: basic/standard/high_assurance tiers, Wilson-bound
+  window evaluation, NORMAL/WATCH/RESTRICTED transitions; SLASHED is governance
+  only, never automatic.
+- `cmd/matrixlab` `-audit-candidates-out`/`-audit-commitment-out` and
+  `cmd/matrixlab/flowaudit.go`: real client TCP flow tracking from the TUN.
+- `cmd/auditor audit-samples`; `cmd/samplinglab`; `scripts/run_sampling_demo.sh`.
+- `AUDIT_ENABLED=1 bash scripts/run_matrix_dist.sh` runs the client sampling and
+  auditor check as part of the E2E.
+- Admission loop: `audit-samples -status-out` -> client
+  `-admission-status-file`/`-required-tier` refuses RESTRICTED or below-tier
+  exits; `matrixlab admit` checks the same policy; `publish` filters restricted
+  or under-tier relays from the eligible pool (a relay may appear 0..reuse-cap
+  times; the verifier does not require exact coverage).
+- Relay metadata `tier`/`operator_id`; client runtime file carries
+  `exit_tier`/`exit_operator_id`.
+
+### Verified
+- `go build ./...`, `go test ./...`.
+- `run_matrix_dist.sh` still passes receipts, manifest, evidence audit and
+  forward/reverse settlement.
+- `AUDIT_ENABLED=1 run_matrix_dist.sh`: real client flow sampled, status NORMAL.
+- `run_sampling_demo.sh`: honest NORMAL; persistent 30% drop -> WATCH/WATCH/
+  RESTRICTED, never auto-slashed.
+- `run_admission_demo.sh`: RESTRICTED exit refused; tier requirement enforced.
+
+### Limits
+- Sampling covers IPv4/TCP bidirectional flows only.
+- Client is assumed honest; the commitment cannot prove candidate-set completeness.
+- Seed is still prototype-trusted; production needs a public beacon/VRF.
+- RESTRICTED is wired into client admission, not matrix-level reroute; no
+  auto-slash/appeal. `operator_id` is self-declared, not chain-bound.
+
 ## [0.69.0] - 2026-12-11
 
 ### Fixed

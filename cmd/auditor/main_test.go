@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/usage"
 )
@@ -96,20 +95,21 @@ func newAuditorFixture(t *testing.T, n int, bytesPer int64) *auditorFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	npub, npriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.grantPriv, f.claimPriv = gpriv, npriv
+	nodeID := hex.EncodeToString(f.keys[3].Pub)
+	f.grantPriv, f.claimPriv = gpriv, f.keys[3].Priv
 	f.grant = usage.Grant{
-		Session: "matrix", Client: "client-1", Node: "node-1", Epoch: 1,
-		Bytes: int64(n) * bytesPer, Packets: int64(n),
+		Version: usage.GrantSchemaVersion, GrantVersion: 1,
+		Session: "matrix", Client: "client-1", BudgetSubject: "budget", Node: nodeID,
+		Link: "matrix/2", Direction: usage.DirectionForward, Epoch: 1,
+		MaxBytes: int64(n) * bytesPer, MaxPackets: int64(n), Price: 1,
+		Expiry: time.Now().Add(time.Hour).Unix(), Nonce: "nonce",
 		ReceiptPub: f.keys[0].Pub, Pub: gpub,
 	}
 	f.claim = usage.Claim{
-		Session: "matrix", Node: "node-1", Epoch: 1,
-		Bytes: int64(n) * bytesPer, Packets: int64(n),
-		ReceiptPub: f.keys[3].Pub, Pub: npub,
+		Version: usage.ClaimSchemaVersion,
+		Session: "matrix", Node: nodeID, Link: "matrix/2", Direction: usage.DirectionForward,
+		Epoch: 1, Bytes: int64(n) * bytesPer, Packets: int64(n),
+		ReceiptPub: f.keys[3].Pub, Pub: f.keys[3].Pub,
 	}
 	f.grantPath = filepath.Join(f.dir, "grant.json")
 	f.claimPath = filepath.Join(f.dir, "claim.json")
@@ -120,6 +120,11 @@ func newAuditorFixture(t *testing.T, n int, bytesPer int64) *auditorFixture {
 func (f *auditorFixture) writeUsage(t *testing.T) {
 	t.Helper()
 	usage.SignGrant(&f.grant, f.grantPriv)
+	gh, err := usage.GrantHash(f.grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.claim.GrantHash = gh
 	usage.SignClaim(&f.claim, f.claimPriv)
 	gb, err := json.MarshalIndent(f.grant, "", "  ")
 	if err != nil {
@@ -188,7 +193,7 @@ func TestAuditorRunPassesGoodLedgers(t *testing.T) {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 	if report.Session != "matrix" || report.Client != "client-1" ||
-		report.Node != "node-1" || report.Epoch != 1 || report.Timestamp == "" {
+		report.Node != hex.EncodeToString(f.keys[3].Pub) || report.Epoch != 1 || report.Timestamp == "" {
 		t.Fatalf("identity/timestamp missing: %+v", report)
 	}
 	if report.PaidBytes != 600 || report.PaidPackets != 5 ||
@@ -279,8 +284,8 @@ func TestAuditorRunWritesSignedFailReport(t *testing.T) {
 // common prefix) must be rejected by the auditor, not silently settled.
 func TestAuditorRunRejectsCommonPrefixTruncation(t *testing.T) {
 	f := newAuditorFixture(t, 5, 120)
-	f.grant.Bytes = 4 * 120
-	f.grant.Packets = 4
+	f.grant.MaxBytes = 4 * 120
+	f.grant.MaxPackets = 4
 	f.claim.Bytes = 4 * 120
 	f.claim.Packets = 4
 	f.writeUsage(t)
@@ -314,7 +319,7 @@ func TestAuditorRunRejectsCommonPrefixTruncation(t *testing.T) {
 // The auditor must not write a PASS (or any) report for a forged grant/claim.
 func TestAuditorRunRejectsForgedGrant(t *testing.T) {
 	f := newAuditorFixture(t, 3, 100)
-	f.grant.Bytes++
+	f.grant.MaxBytes++
 	if err := os.WriteFile(f.grantPath, mustJSON(t, f.grant), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -378,158 +383,6 @@ func TestAuditorRunPassesForwardAndReverse(t *testing.T) {
 	}
 	if !bytes.Contains(stdout.Bytes(), []byte("reverse_link=")) {
 		t.Fatalf("stdout missing reverse links: %s", stdout.String())
-	}
-}
-
-func (f *auditorFixture) writeExitMeter(t *testing.T, exitKey linkmeter.Key, acceptedFwd, egress, acceptedRev, ingress int) string {
-	t.Helper()
-	m, err := exitmeter.NewMeter("matrix", "matrix", 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.AddAcceptedIPForward(acceptedFwd); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.RecordEgress(egress, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.RecordIngress(ingress, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.AddAcceptedIPReverse(acceptedRev); err != nil {
-		t.Fatal(err)
-	}
-	rec := m.Record()
-	if err := rec.Sign(exitKey.Priv); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(f.dir, "exit-meter.json")
-	b, err := exitmeter.Marshal(rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// Exit evidence is included as a separate, independently signed body of
-// evidence. It must not change the L1 totals or make settlement a min().
-func TestAuditorIncludesExitMeterAsSeparateEvidence(t *testing.T) {
-	f := newAuditorFixture(t, 5, 120)
-	auditor, err := linkmeter.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPath := writeAuditorKey(t, f.dir, auditor)
-	out := filepath.Join(f.dir, "audit.json")
-	// L1 forward/reverse each have 600 wire bytes; exit plaintext counters are
-	// intentionally different values with different units.
-	meterPath := f.writeExitMeter(t, f.keys[3], 480, 470, 500, 520)
-
-	args := f.reverseArgs("-key", keyPath, "-out", out, "-exit-meter", meterPath)
-	var stdout, stderr bytes.Buffer
-	if code := run(args, &stdout, &stderr); code != 0 {
-		t.Fatalf("run exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
-	}
-	body, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var report linkmeter.AuditReport
-	if err := json.Unmarshal(body, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Status != linkmeter.AuditPass || report.Totals.Bytes != 600 || report.PaidBytes != 600 {
-		t.Fatalf("exit evidence changed L1 totals/status: %+v", report)
-	}
-	if len(report.ExitEvidence) != 1 {
-		t.Fatalf("exit evidence count=%d", len(report.ExitEvidence))
-	}
-	ev := report.ExitEvidence[0]
-	if ev.Status != linkmeter.AuditPass || ev.Counters.AcceptedIPForward != 480 ||
-		ev.Counters.EgressBytes != 470 || ev.Counters.AcceptedIPReverse != 500 ||
-		ev.Counters.IngressBytes != 520 {
-		t.Fatalf("exit evidence = %+v", ev)
-	}
-	if ev.RecordHash == "" || ev.Units.AcceptedIP != exitmeter.UnitIPBytes {
-		t.Fatalf("exit evidence hash/units missing: %+v", ev)
-	}
-	if err := report.Verify(auditor.Pub); err != nil {
-		t.Fatalf("report signature: %v", err)
-	}
-	if err := report.CheckConsistency(); err != nil {
-		t.Fatalf("report consistency: %v", err)
-	}
-	if !bytes.Contains(stdout.Bytes(), []byte("exit_meter session=matrix")) {
-		t.Fatalf("stdout missing exit meter line: %s", stdout.String())
-	}
-}
-
-// A meter that cannot be tied to the exit named by the signed claim must fail
-// the audit. This is a flag, not a reason to alter L1 bytes.
-func TestAuditorRejectsExitMeterFromWrongExit(t *testing.T) {
-	f := newAuditorFixture(t, 4, 90)
-	auditor, err := linkmeter.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPath := writeAuditorKey(t, f.dir, auditor)
-	out := filepath.Join(f.dir, "audit.json")
-	// keys[0] is the client receipt key, not the exit named by the claim.
-	meterPath := f.writeExitMeter(t, f.keys[0], 300, 300, 300, 300)
-
-	args := f.reverseArgs("-key", keyPath, "-out", out, "-exit-meter", meterPath)
-	var stdout, stderr bytes.Buffer
-	if code := run(args, &stdout, &stderr); code != 1 {
-		t.Fatalf("run exit=%d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-	}
-	body, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var report linkmeter.AuditReport
-	if err := json.Unmarshal(body, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Status != linkmeter.AuditFail || len(report.ExitEvidence) != 1 ||
-		report.ExitEvidence[0].Status != linkmeter.AuditFail {
-		t.Fatalf("wrong-exit meter accepted: %+v", report)
-	}
-}
-
-// A meter claiming more plaintext IP than the verified L1 forward ledger is
-// impossible for genuine data and must be flagged.
-func TestAuditorRejectsExitMeterAboveL1(t *testing.T) {
-	f := newAuditorFixture(t, 3, 100)
-	auditor, err := linkmeter.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPath := writeAuditorKey(t, f.dir, auditor)
-	out := filepath.Join(f.dir, "audit.json")
-	meterPath := f.writeExitMeter(t, f.keys[3], 1000, 1000, 0, 0)
-
-	args := f.args("-key", keyPath, "-out", out, "-exit-meter", meterPath)
-	var stdout, stderr bytes.Buffer
-	if code := run(args, &stdout, &stderr); code != 1 {
-		t.Fatalf("run exit=%d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-	}
-	body, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var report linkmeter.AuditReport
-	if err := json.Unmarshal(body, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Status != linkmeter.AuditFail || len(report.ExitEvidence) != 1 ||
-		report.ExitEvidence[0].Status != linkmeter.AuditFail {
-		t.Fatalf("impossible exit meter accepted: %+v", report)
-	}
-	if report.Totals.Bytes != 300 {
-		t.Fatalf("L1 totals changed by exit evidence: %+v", report.Totals)
 	}
 }
 

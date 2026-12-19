@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 )
 
@@ -22,8 +21,6 @@ type EvidenceType string
 const (
 	// TypeBatchReceipt is one dual-signed L1 BatchReceipt.
 	TypeBatchReceipt EvidenceType = "BatchReceipt"
-	// TypeExitMeter is one signed exit-local counter snapshot.
-	TypeExitMeter EvidenceType = "ExitMeter"
 	// TypeSessionEvent is a signed session lifecycle event.
 	TypeSessionEvent EvidenceType = "SessionEvent"
 	// TypeManifest is a signed session evidence manifest.
@@ -32,13 +29,13 @@ const (
 
 // EvidenceTypes is the complete accepted set.
 func EvidenceTypes() []EvidenceType {
-	return []EvidenceType{TypeBatchReceipt, TypeExitMeter, TypeSessionEvent, TypeManifest}
+	return []EvidenceType{TypeBatchReceipt, TypeSessionEvent, TypeManifest}
 }
 
 // Valid reports whether t is a known evidence type.
 func (t EvidenceType) Valid() bool {
 	switch t {
-	case TypeBatchReceipt, TypeExitMeter, TypeSessionEvent, TypeManifest:
+	case TypeBatchReceipt, TypeSessionEvent, TypeManifest:
 		return true
 	default:
 		return false
@@ -46,8 +43,8 @@ func (t EvidenceType) Valid() bool {
 }
 
 // Direction names used in stored records and manifests. They are the canonical
-// linkmeter/exitmeter spellings, kept as strings so a record never depends on a
-// numeric enum written by a different process.
+// linkmeter spellings, kept as strings so a record never depends on a numeric
+// enum written by a different process.
 const (
 	DirectionForward = "FORWARD"
 	DirectionReverse = "REVERSE"
@@ -62,7 +59,7 @@ func ValidDirection(d string) bool { return d == DirectionForward || d == Direct
 // normalized typed document; unknown JSON fields are dropped on ingestion.
 //
 // Signature is the evidence document's own signature (receiver signature for a
-// batch, meter signature for an exit meter, producer signature for a manifest).
+// batch, producer signature for a manifest).
 // It is hex so the stored JSONL stays human-readable. The full signatures stay
 // in Body.
 type Record struct {
@@ -165,19 +162,6 @@ func ParseEvidence(t EvidenceType, raw []byte) (ParsedEvidence, error) {
 		}
 		return newParsed(t, body, b.Session, b.FlowID, b.LinkID,
 			linkmeter.DirectionName(b.Direction), b.Epoch, b.BatchID, b.Signature)
-	case TypeExitMeter:
-		rec, err := exitmeter.Unmarshal(raw)
-		if err != nil {
-			return ParsedEvidence{}, fmt.Errorf("evidence: decode ExitMeter: %w", err)
-		}
-		if err := rec.Validate(); err != nil {
-			return ParsedEvidence{}, fmt.Errorf("evidence: invalid ExitMeter: %w", err)
-		}
-		body, err := json.Marshal(rec)
-		if err != nil {
-			return ParsedEvidence{}, err
-		}
-		return newParsed(t, body, rec.Session, rec.FlowID, "", "", rec.Epoch, 0, rec.Signature)
 	case TypeSessionEvent:
 		var ev SessionEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -238,18 +222,13 @@ func newParsed(t EvidenceType, body []byte, session, flow, link, direction strin
 // detection. Two documents with the same identity but a different body hash are
 // a conflict, never an overwrite.
 //
-// Exit meters are intentionally keyed by content hash: the exit publishes
-// periodic snapshots and a later, larger snapshot is new evidence, not a
-// conflict. Receipts, events and manifests have a natural stable id and must
-// never change under the same id.
+// Receipts, events and manifests have a natural stable id and must never change
+// under the same id.
 func evidenceIdentity(p ParsedEvidence) string {
 	switch p.Type {
 	case TypeBatchReceipt:
 		return strings.Join([]string{"receipt", p.Session, p.FlowID, p.LinkID, p.Direction,
 			fmt.Sprintf("%d", p.Epoch), fmt.Sprintf("%d", p.BatchID)}, "|")
-	case TypeExitMeter:
-		return strings.Join([]string{"exit-meter", p.Session, p.FlowID,
-			fmt.Sprintf("%d", p.Epoch), p.BodyHash}, "|")
 	case TypeSessionEvent:
 		var ev SessionEvent
 		_ = json.Unmarshal(p.Body, &ev)
@@ -304,7 +283,7 @@ func HashBytes(b []byte) string {
 }
 
 // FormatTime is the canonical stored timestamp. RFC3339Nano keeps sub-second
-// ordering for periodic exit-meter snapshots.
+// ordering for periodic evidence snapshots.
 func FormatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // ParseTime parses a stored timestamp.

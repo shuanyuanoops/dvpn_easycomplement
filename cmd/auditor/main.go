@@ -25,6 +25,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -34,20 +35,9 @@ import (
 	"strings"
 	"time"
 
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/usage"
 )
-
-// stringList is a repeatable string flag: every -exit-meter occurrence appends
-// one path.
-type stringList []string
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error {
-	*s = append(*s, v)
-	return nil
-}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -60,6 +50,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return runServe(args[1:], stdout, stderr)
 		case "audit-evidence":
 			return runAuditEvidence(args[1:], stdout, stderr)
+		case "audit-samples":
+			return runSamplingAudit(args[1:], stdout, stderr)
+		case "coverage":
+			return runCoverage(args[1:], stdout, stderr)
+		case "receipt-state":
+			return runReceiptState(args[1:], stdout, stderr)
+		case "node-settle-report", "audit-node":
+			return runNodeSettleReport(args[1:], stdout, stderr)
 		}
 	}
 	fs := flag.NewFlagSet("auditor", flag.ContinueOnError)
@@ -77,16 +75,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	requireReverse := fs.Bool("reverse", false, "require and verify all three reverse-direction ledgers")
 	keyPath := fs.String("key", "", "auditor Ed25519 key file (hex seed or private key); empty = fresh ephemeral key")
 	out := fs.String("out", "", "signed audit report JSON output")
-	var exitMeterPaths stringList
-	fs.Var(&exitMeterPaths, "exit-meter", "signed exit-meter JSON file (repeatable; separate evidence, never an L1 total)")
 	evidenceDir := fs.String("evidence-dir", "", "collector store directory; enables the separate evidence audit")
 	evidenceManifest := fs.String("manifest", "", "explicit manifest JSON (default: select final/open from the evidence store)")
 	evidenceOut := fs.String("evidence-out", "", "signed evidence-audit report output (required with evidence flags)")
 	evidenceRequireFinal := fs.Bool("evidence-require-final", false, "require a final session evidence manifest")
-	var observerPaths stringList
-	fs.Var(&observerPaths, "observer-report", "signed observer report file (repeatable; requires -observer-pub)")
-	var observerPubs stringList
-	fs.Var(&observerPubs, "observer-pub", "pinned observer Ed25519 public key, 64 hex or a key file (repeatable)")
+	settlementGrace := fs.Duration("settlement-grace", usage.DefaultSettlementGrace, "settlement window after the grant's expiry; must match chaind")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -122,17 +115,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *out == "" {
 		return usageErr("-out is required")
 	}
-	if len(observerPaths) > 0 && len(observerPubs) == 0 {
-		return usageErr("-observer-report requires at least one -observer-pub trust anchor (no trust-on-first-use)")
-	}
-	if len(observerPaths) > 0 && *evidenceDir == "" && *evidenceManifest == "" {
-		return usageErr("-observer-report requires the evidence audit (-evidence-dir or -manifest and -evidence-out)")
-	}
-	observerPins, err := parseObserverPins(observerPubs)
-	if err != nil {
-		return usageErr("%v", err)
-	}
-
 	grant, claim, err := loadGrantClaim(*grantPath, *claimPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "auditor: %v\n", err)
@@ -147,18 +129,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		runSession = *session
 	}
+	if !usage.VerifyGrantForSettlementAt(grant, timeNow(), *settlementGrace) {
+		fmt.Fprintf(stderr, "auditor: grant expired at %d (now %s, grace %s)\n",
+			grant.Expiry, timeNow().UTC().Format(time.RFC3339Nano), *settlementGrace)
+		return 1
+	}
+	if claim.Bytes > grant.MaxBytes || claim.Packets > grant.MaxPackets {
+		fmt.Fprintf(stderr, "auditor: claim bytes=%d packets=%d exceeds grant cap bytes=%d packets=%d\n",
+			claim.Bytes, claim.Packets, grant.MaxBytes, grant.MaxPackets)
+		return 1
+	}
 	paidBytes, paidPackets, _, err := usage.Settle(grant, claim, 1)
 	if err != nil {
 		fmt.Fprintf(stderr, "auditor: usage settlement rejected: %v\n", err)
 		return 1
 	}
-	// The audit boundary is stricter than the min() payment primitive: the
-	// client grant and the exit claim must describe the exact same run. A
-	// common-prefix truncation would otherwise settle a smaller value that
-	// still matches a truncated set of ledgers.
-	if grant.Bytes != claim.Bytes || grant.Packets != claim.Packets {
-		fmt.Fprintf(stderr, "auditor: grant bytes=%d packets=%d != claim bytes=%d packets=%d\n",
-			grant.Bytes, grant.Packets, claim.Bytes, claim.Packets)
+	if paidBytes != claim.Bytes || paidPackets != claim.Packets {
+		fmt.Fprintf(stderr, "auditor: paid bytes=%d packets=%d != claim bytes=%d packets=%d\n",
+			paidBytes, paidPackets, claim.Bytes, claim.Packets)
 		return 1
 	}
 	grantHash, err := usage.GrantHash(grant)
@@ -170,6 +158,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "auditor: claim hash: %v\n", err)
 		return 2
+	}
+	if claim.GrantHash == "" || claim.GrantHash != grantHash {
+		fmt.Fprintf(stderr, "auditor: claim grant_hash=%q does not bind grant %q\n", claim.GrantHash, grantHash)
+		return 1
+	}
+	identityErr := ""
+	if !bytes.Equal(claim.Pub, claim.ReceiptPub) {
+		identityErr = fmt.Sprintf("claim signer pub=%x != claim receipt_pub=%x", claim.Pub, claim.ReceiptPub)
+	} else if hex.EncodeToString(claim.ReceiptPub) != grant.Node {
+		identityErr = fmt.Sprintf("grant node=%q != claim receipt_pub=%x", grant.Node, claim.ReceiptPub)
 	}
 
 	key, err := auditorKey(*keyPath)
@@ -199,36 +197,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		PaidBytes:       paidBytes,
 		PaidPackets:     paidPackets,
 	}
-	exitRecords, err := loadExitMeters(exitMeterPaths)
-	if err != nil {
-		fmt.Fprintf(stderr, "auditor: %v\n", err)
-		return 1
+	report := linkmeter.VerifyLedgers(anchors, paths, timeNow())
+	if identityErr != "" {
+		report.Status = linkmeter.AuditFail
+		if report.Error == "" {
+			report.Error = identityErr
+		} else {
+			report.Error = report.Error + "; " + identityErr
+		}
 	}
-	report := linkmeter.VerifyLedgersWithExit(anchors, paths, exitRecords, timeNow())
 	evidenceCode := 0
 	if *evidenceDir != "" || *evidenceManifest != "" {
 		if *evidenceOut == "" {
 			fmt.Fprintln(stderr, "auditor: -evidence-out is required when evidence flags are set")
 			return 2
 		}
-		observerEvidence, err := loadObserverEvidence(observerPaths, observerPins)
-		if err != nil {
-			fmt.Fprintf(stderr, "auditor: %v\n", err)
-			return 1
-		}
 		cfg := evidenceAuditConfig{
 			Session: runSession, Flow: flowID, Epoch: grant.Epoch,
 			DataDir: *evidenceDir, ManifestPath: *evidenceManifest, OutPath: *evidenceOut,
 			GrantHash: grantHash, ClaimHash: claimHash,
-			ClientKey: grant.ReceiptPub, ExitKey: claim.ReceiptPub,
-			ForwardL1Bytes:  report.Totals.Bytes,
-			RequireFinal:    *evidenceRequireFinal,
-			ObserverReports: observerEvidence,
-			Key:             key,
-		}
-		if report.ReverseTotals != nil {
-			cfg.ReverseL1Bytes = report.ReverseTotals.Bytes
-			cfg.ReverseChecked = true
+			ClientKey:    grant.ReceiptPub,
+			RequireFinal: *evidenceRequireFinal,
+			Key:          key,
 		}
 		var code int
 		code, _ = runEvidenceAuditCore(cfg, stdout, stderr)
@@ -273,18 +263,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "reverse_link=%s error=%s\n", link.LinkID, link.Error)
 		}
 	}
-	for _, ev := range report.ExitEvidence {
-		fmt.Fprintf(stdout, "exit_meter session=%s flow=%s epoch=%d status=%s accepted_ip_forward=%d accepted_ip_reverse=%d egress=%d ingress=%d record_hash=%s\n",
-			ev.Session, ev.FlowID, ev.Epoch, ev.Status,
-			ev.Counters.AcceptedIPForward, ev.Counters.AcceptedIPReverse,
-			ev.Counters.EgressBytes, ev.Counters.IngressBytes, ev.RecordHash)
-		if ev.Error != "" {
-			fmt.Fprintf(stdout, "exit_meter error=%s\n", ev.Error)
-		}
-		for _, note := range ev.Notes {
-			fmt.Fprintf(stdout, "exit_meter note=%s\n", note)
-		}
-	}
 	if report.Error != "" {
 		fmt.Fprintf(stdout, "auditor: error=%s\n", report.Error)
 	}
@@ -293,9 +271,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		reverseStatus = fmt.Sprintf("bytes=%d packets=%d match=%v",
 			report.ReverseTotals.Bytes, report.ReverseTotals.Packets, report.ReverseTotals.Match)
 	}
-	fmt.Fprintf(stdout, "auditor: status=%s session=%s flow=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d exit_meters=%d bytes=%d packets=%d match=%v reverse=[%s] hash=%s out=%s\n",
+	fmt.Fprintf(stdout, "auditor: status=%s session=%s flow=%s client=%s node=%s epoch=%d grant_hash=%s claim_hash=%s links=%d bytes=%d packets=%d match=%v reverse=[%s] hash=%s out=%s\n",
 		report.Status, report.Session, flowID, report.Client, report.Node, report.Epoch,
-		grantHash, claimHash, len(report.Links), len(report.ExitEvidence),
+		grantHash, claimHash, len(report.Links),
 		report.Totals.Bytes, report.Totals.Packets, report.Totals.Match, reverseStatus, hash, *out)
 	if report.Status != linkmeter.AuditPass {
 		fmt.Fprintf(stderr, "auditor: FAIL (signed report written to %s)\n", *out)
@@ -306,26 +284,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return evidenceCode
 	}
 	return 0
-}
-
-// loadExitMeters reads zero or more signed exit-meter records. Malformed JSON
-// or an unreadable file is an input error. A structurally invalid record is
-// still passed to the report so the auditor can flag it as FAIL evidence rather
-// than silently dropping it.
-func loadExitMeters(paths []string) ([]exitmeter.Record, error) {
-	out := make([]exitmeter.Record, 0, len(paths))
-	for _, path := range paths {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read exit meter %q: %w", path, err)
-		}
-		rec, err := exitmeter.Unmarshal(b)
-		if err != nil {
-			return nil, fmt.Errorf("decode exit meter %q: %w", path, err)
-		}
-		out = append(out, rec)
-	}
-	return out, nil
 }
 
 // loadGrantClaim reads and cryptographically verifies the two usage documents.

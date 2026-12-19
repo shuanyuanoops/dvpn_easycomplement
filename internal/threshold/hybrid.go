@@ -34,8 +34,8 @@ func Encrypt(suite *edwards25519.SuiteEd25519, thresholdKey kyber.Point, msg []b
 	if suite == nil {
 		return nil, errors.New("threshold: nil suite")
 	}
-	if thresholdKey == nil {
-		return nil, errors.New("threshold: nil threshold public key")
+	if err := ValidatePrimeOrderPoint(suite, thresholdKey, false); err != nil {
+		return nil, fmt.Errorf("threshold: threshold public key: %w", err)
 	}
 	if len(msg) == 0 {
 		return nil, errors.New("threshold: empty plaintext")
@@ -92,6 +92,9 @@ func PartialDecrypt(suite *edwards25519.SuiteEd25519, keyShare *dkg.DistKeyShare
 	if ct == nil || ct.C1 == nil {
 		return nil, ErrInvalidCiphertext
 	}
+	if err := ValidatePrimeOrderPoint(suite, ct.C1, false); err != nil {
+		return nil, fmt.Errorf("%w: C1: %v", ErrInvalidCiphertext, err)
+	}
 	return &DecryptShare{
 		Index: keyShare.Share.I,
 		Point: suite.Point().Mul(keyShare.Share.V, ct.C1),
@@ -119,6 +122,9 @@ func CombinePartialDecryptions(suite *edwards25519.SuiteEd25519, shares []*Decry
 	for _, s := range shares {
 		if s == nil || s.Point == nil {
 			return nil, errors.New("threshold: nil decryption share")
+		}
+		if err := ValidatePrimeOrderPoint(suite, s.Point, true); err != nil {
+			return nil, fmt.Errorf("threshold: decryption share %d: %w", s.Index, err)
 		}
 		if _, ok := byIndex[s.Index]; ok {
 			return nil, fmt.Errorf("%w: index %d", ErrDuplicateShare, s.Index)

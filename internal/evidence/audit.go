@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/linkmeter"
 )
 
@@ -30,7 +29,7 @@ const auditDomain = "dvpn-evidence-audit-v1"
 
 // ScopeText is copied into every report so a reader cannot mistake CONSISTENT
 // for a physical-delivery proof.
-const ScopeText = "collector-submitted evidence only; manifest completeness and receipt/meter signature checks; not proof of physical delivery, not a settlement amount"
+const ScopeText = "collector-submitted evidence only; manifest completeness and receipt signature checks; not proof of physical delivery, not a settlement amount"
 
 // SettlementEligible is always false: this report never changes a settlement
 // amount or the existing PASS/FAIL linkmeter audit.
@@ -53,64 +52,6 @@ type EvidenceKey struct {
 	Direction string `json:"direction,omitempty"`
 }
 
-// Observer status labels used in the evidence audit. They mirror the signed
-// observer report statuses and add NOT_PROVIDED / INVALID / INTERFACE_ONLY.
-const (
-	ObserverStatusNotProvided   = "NOT_PROVIDED"
-	ObserverStatusObserved      = "OBSERVED"
-	ObserverStatusIncomplete    = "INCOMPLETE"
-	ObserverStatusUnavailable   = "UNAVAILABLE"
-	ObserverStatusInvalid       = "INVALID"
-	ObserverStatusEvaluated     = "EVALUATED"
-	ObserverStatusInterfaceOnly = "INTERFACE_ONLY"
-)
-
-// ObserverReportEvidence is one independently signed observer report after the
-// Auditor has verified its structure, hash and signature under a caller-pinned
-// key. It is advisory evidence only: it is never compared to L1/interface-byte
-// totals, never used with min(), and never changes a settlement amount or the
-// PASS/FAIL linkmeter audit. Valid is false when verification failed; Status is
-// then INVALID and Reason explains why.
-type ObserverReportEvidence struct {
-	ReportHash       string `json:"report_hash,omitempty"`
-	ObserverID       string `json:"observer_id,omitempty"`
-	ObservationPoint string `json:"observation_point,omitempty"`
-	Direction        string `json:"direction,omitempty"`
-	EvidenceLevel    string `json:"evidence_level,omitempty"`
-	WindowStart      int64  `json:"window_start_unix_nano,omitempty"`
-	WindowEnd        int64  `json:"window_end_unix_nano,omitempty"`
-	Status           string `json:"status"`
-	Valid            bool   `json:"valid"`
-	Reason           string `json:"reason,omitempty"`
-}
-
-// ObserverEvaluation is the interface another workstream can implement. The
-// collector/auditor never captures observer data itself.
-type ObserverEvaluation struct {
-	ReportHashes []string  `json:"report_hashes,omitempty"`
-	Findings     []Finding `json:"findings,omitempty"`
-	// Status is advisory, for example OBSERVED/INCOMPLETE/UNAVAILABLE.
-	Status string `json:"status,omitempty"`
-}
-
-// ObserverReportEvaluator is the reserved integration point for ObserverReport
-// verification. A nil evaluator means interface-only: report hashes are
-// recorded and no observer claim is made.
-type ObserverReportEvaluator interface {
-	EvaluateObserverReports(session string, epoch int64) (ObserverEvaluation, error)
-}
-
-// ObserverInput carries verified observer evidence and optional evaluator
-// results. Evaluator is the legacy reserved interface; Reports is the concrete
-// auditor-side verification result. The collector never captures observer data
-// itself and the two sources are merely recorded.
-type ObserverInput struct {
-	ReportHashes []string
-	Reports      []ObserverReportEvidence
-	Evaluation   *ObserverEvaluation
-	Evaluator    ObserverReportEvaluator
-}
-
 // AuditInput is everything the evidence audit is allowed to look at.
 type AuditInput struct {
 	Session string
@@ -129,17 +70,8 @@ type AuditInput struct {
 	GrantHash string
 	ClaimHash string
 	ClientKey ed25519.PublicKey // grant receipt key = trusted manifest producer
-	ExitKey   ed25519.PublicKey // claim receipt key = expected exit meter key
-
-	// Existing L1 totals, used only for the existing plausibility cross-check
-	// inside linkmeter.VerifyExitEvidence. They are never added to or compared
-	// for equality with exit counters.
-	ForwardL1Bytes int64
-	ReverseL1Bytes int64
-	ReverseChecked bool
 
 	RequireFinal bool
-	Observer     ObserverInput
 	Now          func() time.Time
 }
 
@@ -173,20 +105,11 @@ type AuditReport struct {
 	Missing                 []EvidenceKey `json:"missing,omitempty"`
 
 	ReceiptEvidenceHashes []string `json:"receipt_evidence_hashes,omitempty"`
-	ExitMeterHashes       []string `json:"exit_meter_hashes,omitempty"`
-	ExitMeterHash         string   `json:"exit_meter_hash,omitempty"`
 	SessionEventHashes    []string `json:"session_event_hashes,omitempty"`
 
 	ReceiptBatches int `json:"receipt_batches"`
-	ExitMeters     int `json:"exit_meters"`
 	SessionEvents  int `json:"session_events"`
 	Manifests      int `json:"manifests"`
-
-	ObserverReportHashes      []string                 `json:"observer_report_hashes,omitempty"`
-	ObserverReports           []ObserverReportEvidence `json:"observer_reports,omitempty"`
-	ObserverIDs               []string                 `json:"observer_ids,omitempty"`
-	ObserverObservationPoints []string                 `json:"observer_observation_points,omitempty"`
-	ObserverStatus            string                   `json:"observer_status,omitempty"`
 
 	Scope              string   `json:"scope"`
 	Limits             []string `json:"limits,omitempty"`
@@ -211,8 +134,8 @@ type pairState struct {
 }
 
 // RunAudit verifies collected evidence against a manifest. It reuses the
-// existing linkmeter batch and exit-meter validators; it does not implement a
-// second receipt verifier.
+// existing linkmeter batch validators; it does not implement a second receipt
+// verifier.
 func RunAudit(in AuditInput) AuditReport {
 	now := time.Now
 	if in.Now != nil {
@@ -230,11 +153,9 @@ func RunAudit(in AuditInput) AuditReport {
 		AuditTimestamp:     FormatTime(at),
 		Scope:              ScopeText,
 		SettlementEligible: SettlementEligible,
-		ObserverStatus:     ObserverStatusNotProvided,
 		Limits: []string{
 			"evidence is submitted by participants and can be withheld or fabricated by colluding parties",
-			"independent observer reports are advisory only and never a settlement input",
-			"missing evidence or missing observer reports are not proof of fraud and do not change any settlement amount",
+			"missing evidence is not proof of fraud and does not change any settlement amount",
 		},
 	}
 
@@ -247,47 +168,6 @@ func RunAudit(in AuditInput) AuditReport {
 	findLink := func(code, severity, msg, link, dir, evID string) {
 		rep.Findings = append(rep.Findings, Finding{Code: code, Severity: severity, Message: msg,
 			LinkID: link, Direction: dir, EvidenceID: evID})
-	}
-
-	// Observer reports are advisory. A valid OBSERVED report is INFO, an
-	// INCOMPLETE/UNAVAILABLE report is WARN, and a report that does not verify
-	// under a pinned key is an ERROR finding (CONFLICT). None of these paths
-	// touches L1 totals, an amount, a price or settlement eligibility.
-	if len(in.Observer.ReportHashes) > 0 {
-		rep.ObserverReportHashes = append([]string(nil), in.Observer.ReportHashes...)
-		rep.ObserverStatus = ObserverStatusInterfaceOnly
-		rep.Findings = append(rep.Findings, Finding{
-			Code: "observer_interface_only", Severity: "INFO",
-			Message: "observer report hashes recorded without verification; this path is legacy",
-		})
-	}
-	if o := in.Observer.Evaluation; o != nil {
-		rep.ObserverReportHashes = append(rep.ObserverReportHashes, o.ReportHashes...)
-		rep.Findings = append(rep.Findings, o.Findings...)
-		if o.Status != "" {
-			rep.ObserverStatus = o.Status
-		} else {
-			rep.ObserverStatus = ObserverStatusEvaluated
-		}
-	}
-	if ev := in.Observer.Evaluator; ev != nil {
-		eval, err := ev.EvaluateObserverReports(in.Session, in.Epoch)
-		if err != nil {
-			rep.Findings = append(rep.Findings, Finding{Code: "observer_evaluation_failed", Severity: "WARN", Message: err.Error()})
-		} else {
-			rep.ObserverReportHashes = append(rep.ObserverReportHashes, eval.ReportHashes...)
-			rep.Findings = append(rep.Findings, eval.Findings...)
-			if eval.Status != "" {
-				rep.ObserverStatus = eval.Status
-			} else {
-				rep.ObserverStatus = ObserverStatusEvaluated
-			}
-		}
-	}
-	if len(in.Observer.Reports) > 0 {
-		if applyObserverReports(&rep, in.Observer.Reports) {
-			conflict = true
-		}
 	}
 
 	if in.Session == "" {
@@ -387,7 +267,7 @@ func RunAudit(in AuditInput) AuditReport {
 	expectedTypes := m.ExpectedTypes()
 	pairs := m.ExpectedPairs()
 	pairMap := make(map[string]*pairState, len(pairs))
-	expectedKeys := make([]EvidenceKey, 0, len(pairs)+2)
+	expectedKeys := make([]EvidenceKey, 0, len(pairs)+1)
 	for _, p := range pairs {
 		ps := &pairState{
 			mapping:     p,
@@ -402,10 +282,6 @@ func RunAudit(in AuditInput) AuditReport {
 		}
 		pairMap[pairKey(p.LinkID, p.Direction)] = ps
 		expectedKeys = append(expectedKeys, EvidenceKey{Kind: string(TypeBatchReceipt), LinkID: p.LinkID, Direction: p.Direction})
-	}
-	expectExit := expectedTypes[TypeExitMeter]
-	if expectExit {
-		expectedKeys = append(expectedKeys, EvidenceKey{Kind: string(TypeExitMeter)})
 	}
 	expectEvents := expectedTypes[TypeSessionEvent]
 	if expectEvents {
@@ -426,11 +302,8 @@ func RunAudit(in AuditInput) AuditReport {
 	// ---- records ----
 	seenEvidence := map[string]string{} // evidence id -> body hash
 	seenBatch := map[string]string{}    // link/direction/batch id -> evidence id
-	seenMeterHash := map[string]bool{}
 	validReceipts := 0
-	var meters []exitmeter.Record
 	var startEvent, closeEvent bool
-	var exitKeySet = len(in.ExitKey) == ed25519.PublicKeySize
 
 	sorted := append([]Record(nil), in.Records...)
 	sort.SliceStable(sorted, func(i, j int) bool {
@@ -508,17 +381,30 @@ func RunAudit(in AuditInput) AuditReport {
 				continue
 			}
 			seenBatch[batchKey] = rec.EvidenceID
+			if b.FlowID != m.FlowID {
+				conflict = true
+				findLink("receipt_flow_mismatch", "ERROR",
+					fmt.Sprintf("batch flow %q, manifest expects %q", b.FlowID, m.FlowID),
+					b.LinkID, linkmeter.DirectionName(b.Direction), rec.EvidenceID)
+				continue
+			}
+			endpointMismatch := false
 			if len(ps.sender) > 0 && !bytes.Equal(ps.sender, b.Sender) {
 				conflict = true
+				endpointMismatch = true
 				findLink("receipt_sender_mismatch", "ERROR",
 					fmt.Sprintf("batch sender %x, manifest expects %x", b.Sender, ps.sender),
 					b.LinkID, linkmeter.DirectionName(b.Direction), rec.EvidenceID)
 			}
 			if len(ps.receiver) > 0 && !bytes.Equal(ps.receiver, b.Receiver) {
 				conflict = true
+				endpointMismatch = true
 				findLink("receipt_receiver_mismatch", "ERROR",
 					fmt.Sprintf("batch receiver %x, manifest expects %x", b.Receiver, ps.receiver),
 					b.LinkID, linkmeter.DirectionName(b.Direction), rec.EvidenceID)
+			}
+			if endpointMismatch {
+				continue
 			}
 			if err := linkmeter.BitmapForeach(b.AcceptedBitmap, b.FirstSeq, func(seq uint64) error {
 				if other, ok := ps.seqs[seq]; ok && other != rec.EvidenceID {
@@ -551,30 +437,6 @@ func RunAudit(in AuditInput) AuditReport {
 				conflict = true
 				findLink("receipt_batch_epoch_mismatch", "ERROR", "batch id does not embed the manifest epoch", b.LinkID, linkmeter.DirectionName(b.Direction), rec.EvidenceID)
 			}
-		case TypeExitMeter:
-			recMeter, err := decodeExitMeter(rec)
-			if err != nil {
-				conflict = true
-				findLink("exit_meter_invalid", "ERROR", err.Error(), "", "", rec.EvidenceID)
-				continue
-			}
-			hash, _ := recMeter.Hash()
-			if seenMeterHash[hash] {
-				rep.DuplicateEvidenceCount++
-				continue
-			}
-			seenMeterHash[hash] = true
-			if !exitKeySet {
-				unverified = true
-				find("exit_meter_key_unverified", "ERROR", "no claim receipt key available to verify the exit meter")
-			} else if err := recMeter.Verify(in.ExitKey); err != nil {
-				conflict = true
-				findLink("exit_meter_bad_signature", "ERROR", err.Error(), "", "", rec.EvidenceID)
-				continue
-			}
-			meters = append(meters, recMeter)
-			rep.ExitMeterHashes = append(rep.ExitMeterHashes, rec.EvidenceID)
-			rep.ExitMeters++
 		case TypeSessionEvent:
 			ev, err := decodeEvent(rec)
 			if err != nil {
@@ -600,46 +462,6 @@ func RunAudit(in AuditInput) AuditReport {
 			rep.SessionEvents++
 		}
 	}
-	// Exit-meter monotonicity across snapshots.
-	if len(meters) > 1 {
-		sort.SliceStable(meters, func(i, j int) bool {
-			if meters[i].CreatedAt != meters[j].CreatedAt {
-				return meters[i].CreatedAt < meters[j].CreatedAt
-			}
-			hi, _ := meters[i].Hash()
-			hj, _ := meters[j].Hash()
-			return hi < hj
-		})
-		for i := 1; i < len(meters); i++ {
-			// CreatedAt has second granularity in the signed exit-meter schema.
-			// Two snapshots inside the same second cannot be ordered reliably,
-			// so monotonicity is only enforced across distinct timestamps.
-			if meters[i].CreatedAt == meters[i-1].CreatedAt {
-				continue
-			}
-			if counterRegression(meters[i-1].Counters, meters[i].Counters) {
-				conflict = true
-				find("exit_meter_regression", "ERROR", "exit meter counters decreased between snapshots")
-			}
-		}
-	}
-	if exitKeySet && len(meters) > 0 {
-		anchors := linkmeter.AuditAnchors{
-			Session: in.Session, FlowID: rep.FlowID, Epoch: in.Epoch,
-			ClaimReceiptPub: in.ExitKey,
-		}
-		evs := linkmeter.VerifyExitEvidence(anchors, meters, in.ForwardL1Bytes, in.ReverseL1Bytes, in.ReverseChecked)
-		for _, ev := range evs {
-			if ev.Status != linkmeter.AuditPass {
-				conflict = true
-				find("exit_meter_cross_check", "ERROR", ev.Error)
-			}
-			for _, note := range ev.Notes {
-				rep.Findings = append(rep.Findings, Finding{Code: "exit_meter_note", Severity: "INFO", Message: note})
-			}
-		}
-	}
-
 	// ---- expected ranges and per-pair completeness ----
 	rangeMap := map[string]EvidenceRange{}
 	for _, r := range m.ActualRanges {
@@ -711,13 +533,6 @@ func RunAudit(in AuditInput) AuditReport {
 			}
 		}
 	}
-	if expectExit {
-		if rep.ExitMeters == 0 {
-			missing = append(missing, EvidenceKey{Kind: string(TypeExitMeter)})
-		} else {
-			received++
-		}
-	}
 	if expectEvents {
 		if !startEvent {
 			missing = append(missing, EvidenceKey{Kind: string(TypeSessionEvent)})
@@ -767,9 +582,6 @@ func RunAudit(in AuditInput) AuditReport {
 
 	rep.ConflictCount = countConflictFindings(rep.Findings)
 	rep.finishHashes()
-	if len(rep.ExitMeterHashes) > 0 {
-		rep.ExitMeterHash = rep.ExitMeterHashes[0]
-	}
 
 	switch {
 	case conflict || rep.ConflictCount > 0:
@@ -782,121 +594,6 @@ func RunAudit(in AuditInput) AuditReport {
 		rep.Status = StatusConsistent
 	}
 	return rep
-}
-
-// applyObserverReports records verified observer evidence and maps its status
-// to an audit finding. It returns true only for a report that failed
-// verification (tampered/malformed/wrong key), which is the only observer
-// condition that becomes a CONFLICT. INCOMPLETE/UNAVAILABLE are WARN and never
-// change the overall evidence status by themselves. The function never reads
-// or compares interface/L1 byte totals.
-func applyObserverReports(rep *AuditReport, reports []ObserverReportEvidence) (conflict bool) {
-	seenHash := map[string]bool{}
-	ids := map[string]bool{}
-	points := map[string]bool{}
-	anyInvalid, anyIncomplete, anyUnavailable := false, false, false
-
-	for _, o := range reports {
-		if o.ReportHash != "" {
-			if seenHash[o.ReportHash] {
-				continue
-			}
-			seenHash[o.ReportHash] = true
-			rep.ObserverReportHashes = append(rep.ObserverReportHashes, o.ReportHash)
-		}
-		rep.ObserverReports = append(rep.ObserverReports, o)
-		if o.ObserverID != "" {
-			ids[o.ObserverID] = true
-		}
-		if o.ObservationPoint != "" {
-			points[o.ObservationPoint] = true
-		}
-		label := o.ObserverID
-		if label == "" {
-			label = "unknown-observer"
-		}
-		where := o.ObservationPoint
-		if where == "" {
-			where = "unknown-point"
-		}
-		if o.Direction != "" {
-			where += "/" + o.Direction
-		}
-		switch {
-		case !o.Valid:
-			anyInvalid = true
-			conflict = true
-			rep.Findings = append(rep.Findings, Finding{
-				Code: "observer_report_invalid", Severity: "ERROR",
-				Message:   fmt.Sprintf("observer report %s at %s is not trusted: %s", label, where, o.Reason),
-				Direction: o.Direction, EvidenceID: o.ReportHash,
-			})
-		case o.Status == ObserverStatusObserved:
-			rep.Findings = append(rep.Findings, Finding{
-				Code: "observer_report_observed", Severity: "INFO",
-				Message:   fmt.Sprintf("observer %s reported OBSERVED at %s; advisory only, not a settlement input", label, where),
-				Direction: o.Direction, EvidenceID: o.ReportHash,
-			})
-		case o.Status == ObserverStatusIncomplete:
-			anyIncomplete = true
-			rep.Findings = append(rep.Findings, Finding{
-				Code: "observer_report_incomplete", Severity: "WARN",
-				Message: fmt.Sprintf("observer %s reported INCOMPLETE at %s: %s; advisory only, not a settlement input",
-					label, where, o.Reason),
-				Direction: o.Direction, EvidenceID: o.ReportHash,
-			})
-		case o.Status == ObserverStatusUnavailable:
-			anyUnavailable = true
-			rep.Findings = append(rep.Findings, Finding{
-				Code: "observer_report_unavailable", Severity: "WARN",
-				Message: fmt.Sprintf("observer %s reported UNAVAILABLE at %s: %s; advisory only, not a settlement input",
-					label, where, o.Reason),
-				Direction: o.Direction, EvidenceID: o.ReportHash,
-			})
-		default:
-			anyInvalid = true
-			conflict = true
-			rep.Findings = append(rep.Findings, Finding{
-				Code: "observer_report_invalid", Severity: "ERROR",
-				Message: fmt.Sprintf("observer report %s at %s has unknown status %q; advisory only, not a settlement input",
-					label, where, o.Status),
-				Direction: o.Direction, EvidenceID: o.ReportHash,
-			})
-		}
-	}
-
-	switch {
-	case anyInvalid:
-		rep.ObserverStatus = ObserverStatusInvalid
-	case anyIncomplete:
-		rep.ObserverStatus = ObserverStatusIncomplete
-	case anyUnavailable:
-		rep.ObserverStatus = ObserverStatusUnavailable
-	default:
-		rep.ObserverStatus = ObserverStatusObserved
-	}
-	for id := range ids {
-		rep.ObserverIDs = append(rep.ObserverIDs, id)
-	}
-	for p := range points {
-		rep.ObserverObservationPoints = append(rep.ObserverObservationPoints, p)
-	}
-	sort.Strings(rep.ObserverIDs)
-	sort.Strings(rep.ObserverObservationPoints)
-	sort.SliceStable(rep.ObserverReports, func(i, j int) bool {
-		a, b := rep.ObserverReports[i], rep.ObserverReports[j]
-		if a.ObserverID != b.ObserverID {
-			return a.ObserverID < b.ObserverID
-		}
-		if a.ObservationPoint != b.ObservationPoint {
-			return a.ObservationPoint < b.ObservationPoint
-		}
-		if a.Direction != b.Direction {
-			return a.Direction < b.Direction
-		}
-		return a.ReportHash < b.ReportHash
-	})
-	return conflict
 }
 
 // maxCoverageScan bounds the sequence-by-sequence coverage loop so a hostile
@@ -915,7 +612,6 @@ func countConflictFindings(fs []Finding) int {
 		"manifest_untrusted_producer":  true,
 		"manifest_deadline_invalid":    true,
 		"grant_claim_anchor_missing":   true,
-		"exit_meter_key_unverified":    true,
 		"manifest_not_final":           true,
 		"receipt_range_incomplete":     true,
 		"receipt_range_not_covered":    true,
@@ -959,20 +655,6 @@ func decodeReceipt(rec Record) (linkmeter.BatchReceipt, error) {
 	return b, nil
 }
 
-func decodeExitMeter(rec Record) (exitmeter.Record, error) {
-	r, err := exitmeter.Unmarshal(rec.Body)
-	if err != nil {
-		return r, err
-	}
-	if err := r.Validate(); err != nil {
-		return r, fmt.Errorf("invalid ExitMeter: %w", err)
-	}
-	if r.Session != rec.Session || r.Epoch != rec.Epoch || r.FlowID != rec.FlowID {
-		return r, fmt.Errorf("stored record summary does not match the ExitMeter body")
-	}
-	return r, nil
-}
-
 func decodeEvent(rec Record) (SessionEvent, error) {
 	var ev SessionEvent
 	if err := json.Unmarshal(rec.Body, &ev); err != nil {
@@ -994,37 +676,10 @@ func decodeEvent(rec Record) (SessionEvent, error) {
 	return ev, nil
 }
 
-func counterRegression(prev, cur exitmeter.Counters) bool {
-	return cur.AcceptedIPForward < prev.AcceptedIPForward ||
-		cur.AcceptedIPReverse < prev.AcceptedIPReverse ||
-		cur.EgressBytes < prev.EgressBytes ||
-		cur.IngressBytes < prev.IngressBytes ||
-		cur.ConsumedCredits < prev.ConsumedCredits
-}
-
 func (r *AuditReport) finishHashes() {
 	sort.Strings(r.ReceiptEvidenceHashes)
-	sort.Strings(r.ExitMeterHashes)
 	sort.Strings(r.SessionEventHashes)
 	sort.Strings(r.ManifestHashes)
-	r.ObserverReportHashes = dedupeSorted(r.ObserverReportHashes)
-	r.ObserverIDs = dedupeSorted(r.ObserverIDs)
-	r.ObserverObservationPoints = dedupeSorted(r.ObserverObservationPoints)
-}
-
-// dedupeSorted sorts and removes duplicate strings in place.
-func dedupeSorted(in []string) []string {
-	if len(in) == 0 {
-		return in
-	}
-	sort.Strings(in)
-	out := in[:1]
-	for _, s := range in[1:] {
-		if s != out[len(out)-1] {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func (r AuditReport) message() []byte {
@@ -1078,12 +733,11 @@ func (r AuditReport) Hash() (string, error) { return HashBytes(r.message()), nil
 // StatusLine is a compact one-line summary for CLI output.
 func (r AuditReport) StatusLine() string {
 	h, _ := r.Hash()
-	return fmt.Sprintf("status=%s session=%s flow=%s epoch=%d manifest=%s source=%s expected=%d received=%d missing=%d late=%d duplicates=%d conflicts=%d batches=%d exit_meters=%d events=%d observer=%s observer_reports=%d hash=%s",
+	return fmt.Sprintf("status=%s session=%s flow=%s epoch=%d manifest=%s source=%s expected=%d received=%d missing=%d late=%d duplicates=%d conflicts=%d batches=%d events=%d hash=%s",
 		r.Status, r.Session, r.FlowID, r.Epoch, r.ManifestID, r.ManifestSource,
 		r.ExpectedEvidenceCount, r.ReceivedEvidenceCount, r.MissingEvidenceCount,
 		r.LateEvidenceCount, r.DuplicateEvidenceCount, r.ConflictCount,
-		r.ReceiptBatches, r.ExitMeters, r.SessionEvents,
-		r.ObserverStatus, len(r.ObserverReports), h)
+		r.ReceiptBatches, r.SessionEvents, h)
 }
 
 // FindingLines returns printable finding lines, most severe first.

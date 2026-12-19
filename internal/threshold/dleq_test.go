@@ -2,8 +2,11 @@ package threshold
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
+
+	"go.dedis.ch/kyber/v4"
 )
 
 func TestSubmissionShareDLEQAndJSONRoundTrip(t *testing.T) {
@@ -210,5 +213,113 @@ func TestMissingDLEQDecodesButDoesNotValidate(t *testing.T) {
 	}
 	if err := VerifySubmissionShareDLEQ(suite, sub, 0, pubShare, &decoded); err == nil {
 		t.Fatal("VerifySubmissionShareDLEQ accepted a missing DLEQ")
+	}
+}
+
+func TestPrimeOrderSubgroupRejectsTorsionAttacks(t *testing.T) {
+	suite := NewSuite()
+	d := mustRunDKG(t)
+
+	// Standard edwards25519 torsion points:
+	// order-2 point (0, -1): ecff...7f
+	// order-8 point: c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a
+	mustPoint := func(hexStr string) kyber.Point {
+		raw, err := hex.DecodeString(hexStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := suite.Point()
+		if err := p.UnmarshalBinary(raw); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t2 := mustPoint("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+	t8 := mustPoint("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+
+	sub, err := EncryptSubmission(suite, d.PublicKey, randomBytes(t, PublicKeyLen))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Small-subgroup attack on PartialDecryptSubmission (s_i mod 8 leak):
+	// pure torsion C1 and mixed-order C1 + T_2 must both be rejected.
+	for name, badC1 := range map[string]kyber.Point{
+		"order-2": t2,
+		"order-8": t8,
+		"mixed":   suite.Point().Add(sub.Pairs[0].C1, t2),
+	} {
+		badSub := *sub
+		badSub.Pairs[0].C1 = badC1
+		if _, err := PartialDecryptSubmission(suite, d.Shares[0], &badSub); err == nil {
+			t.Fatalf("PartialDecryptSubmission accepted %s torsion C1", name)
+		}
+	}
+
+	// 2. Hybrid PartialDecrypt must also reject torsion C1.
+	ct, err := Encrypt(suite, d.PublicKey, []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCT := *ct
+	badCT.C1 = t8
+	if _, err := PartialDecrypt(suite, d.Shares[0], &badCT); err == nil {
+		t.Fatal("PartialDecrypt accepted order-8 torsion C1")
+	}
+
+	// 3. Cofactor-8 DLEQ bypass PoC: craft Part' = s_0*C1 + T_2 and grind a
+	// nonce `a` until challenge `e` is even (so e*T_2 == O and z*C1 == B + e*Part'
+	// holds algebraically). VerifySubmissionShareDLEQ MUST reject Part' because
+	// it is outside the prime-order subgroup.
+	honest, err := PartialDecryptSubmission(suite, d.Shares[0], sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubShare, err := PublicShare(suite, d.Commits, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := submissionDigest(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPart := suite.Point().Add(honest.Parts[0], t2)
+	s0 := d.Shares[0].Share.V
+	var forgedProof *DLEQProof
+	for attempt := 0; attempt < 256; attempt++ {
+		a := suite.Scalar().Pick(suite.RandomStream())
+		A := suite.Point().Mul(a, nil)
+		B := suite.Point().Mul(a, sub.Pairs[0].C1)
+		e, err := dleqChallenge(suite, 0, 0, digest, sub.Pairs[0].C1, pubShare, forgedPart, A, B)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eb, _ := e.MarshalBinary()
+		if eb[0]&1 == 0 {
+			z := suite.Scalar().Add(a, suite.Scalar().Mul(e, s0))
+			forgedProof = &DLEQProof{A: A, B: B, Z: z}
+			break
+		}
+	}
+	if forgedProof == nil {
+		t.Fatal("failed to grind even challenge for torsion PoC")
+	}
+	forgedShare := *honest
+	forgedShare.Parts[0] = forgedPart
+	forgedShare.DLEQ[0] = forgedProof
+	if err := VerifySubmissionShareDLEQ(suite, sub, 0, pubShare, &forgedShare); err == nil {
+		t.Fatal("VerifySubmissionShareDLEQ accepted order-2 torsion bypass")
+	}
+
+	// 4. Torsion-polluted A, B, or pubShare must also be rejected.
+	badA := *honest
+	pA := *honest.DLEQ[0]
+	pA.A = suite.Point().Add(pA.A, t2)
+	badA.DLEQ[0] = &pA
+	if err := VerifySubmissionShareDLEQ(suite, sub, 0, pubShare, &badA); err == nil {
+		t.Fatal("VerifySubmissionShareDLEQ accepted torsion-polluted A")
+	}
+	if err := VerifySubmissionShareDLEQ(suite, sub, 0, suite.Point().Add(pubShare, t2), honest); err == nil {
+		t.Fatal("VerifySubmissionShareDLEQ accepted torsion-polluted pubShare")
 	}
 }

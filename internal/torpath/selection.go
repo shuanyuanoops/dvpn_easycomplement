@@ -8,6 +8,7 @@ import (
 	"fmt"
 	mrand "math/rand/v2"
 	"sort"
+	"strings"
 )
 
 // Default relay-selection values used by cmd/matrixlab. They are simulation
@@ -30,13 +31,31 @@ const (
 // across epochs by that fingerprint. This is accepted for the prototype and
 // documented as a limitation.
 type RelayInfo struct {
-	Pub      []byte
-	AS       string
-	Online   bool
-	Stake    uint64
-	MaxPaths int    // max concurrent paths (rows) this epoch; 0 = not offered
-	MaxBytes uint64 // max admitted wire bytes this epoch; 0 = not offered
-	Price    uint64 // opaque price unit chosen by the deployment; 0 = free
+	Pub        []byte
+	AS         string
+	Online     bool
+	Stake      uint64
+	Tier       string // advertised service tier: basic/standard/high_assurance
+	OperatorID string // stable-ish audit/admission id; empty = per-epoch pub only
+	MaxPaths   int    // max concurrent paths (rows) this epoch; 0 = not offered
+	MaxBytes   uint64 // max admitted wire bytes this epoch; 0 = not offered
+	Price      uint64 // opaque price unit chosen by the deployment; 0 = free
+}
+
+// TierRank returns the ordering of a service tier. Empty is treated as basic so
+// old metadata stays selectable under the default required tier. Unknown
+// non-empty tiers return -1 and are never eligible.
+func TierRank(tier string) int {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "", "basic":
+		return 0
+	case "standard":
+		return 1
+	case "high_assurance", "high":
+		return 2
+	default:
+		return -1
+	}
 }
 
 // HasCapacity reports whether the relay advertises any usable capacity. Capacity
@@ -60,6 +79,12 @@ func (r RelayInfo) Eligible(minStake uint64) bool {
 type SelectionConstraints struct {
 	MinStake uint64
 	ReuseCap int
+	// RequiredTier filters relays below the requested service tier. Callers
+	// that must preserve exact decrypted-relay coverage (the Scheme C
+	// publisher) pre-check every relay and fail closed instead of silently
+	// filtering one out, because the matrix verifier requires every decrypted
+	// relay to appear exactly once.
+	RequiredTier string
 }
 
 // RelayUsage is one relay's use count after a successful build. Pub copies the
@@ -82,6 +107,7 @@ type SelectionReport struct {
 	LowStake   int
 	NoCapacity int
 	NoAS       int
+	BelowTier  int
 	Usage      []RelayUsage // sorted by Pub
 }
 
@@ -186,6 +212,9 @@ func BuildMatrixConstrained(clientPubs [][]byte, relays []RelayInfo, seed [32]by
 	if constraints.ReuseCap <= 0 {
 		return nil, nil, fmt.Errorf("torpath: reuse cap must be positive, got %d", constraints.ReuseCap)
 	}
+	if constraints.RequiredTier != "" && TierRank(constraints.RequiredTier) < 0 {
+		return nil, nil, fmt.Errorf("torpath: unknown required tier %q", constraints.RequiredTier)
+	}
 
 	seenClients := make(map[string]bool, len(clientPubs))
 	for i, cp := range clientPubs {
@@ -238,6 +267,8 @@ func BuildMatrixConstrained(clientPubs [][]byte, relays []RelayInfo, seed [32]by
 			report.Offline++
 		case r.Stake < constraints.MinStake:
 			report.LowStake++
+		case TierRank(r.Tier) < TierRank(constraints.RequiredTier):
+			report.BelowTier++
 		case !r.HasCapacity():
 			report.NoCapacity++
 		default:
@@ -246,8 +277,8 @@ func BuildMatrixConstrained(clientPubs [][]byte, relays []RelayInfo, seed [32]by
 	}
 	report.Eligible = len(eligible)
 	if len(eligible) < 3 {
-		return nil, nil, fmt.Errorf("torpath: %d eligible relays, need at least 3 for a path (offline=%d low_stake=%d no_capacity=%d no_as=%d)",
-			len(eligible), report.Offline, report.LowStake, report.NoCapacity, report.NoAS)
+		return nil, nil, fmt.Errorf("torpath: %d eligible relays, need at least 3 for a path (offline=%d low_stake=%d below_tier=%d no_capacity=%d no_as=%d)",
+			len(eligible), report.Offline, report.LowStake, report.BelowTier, report.NoCapacity, report.NoAS)
 	}
 	asSet := make(map[string]bool, len(eligible))
 	for _, r := range eligible {
@@ -313,6 +344,8 @@ func sameRelayInfo(a, b RelayInfo) bool {
 		a.AS == b.AS &&
 		a.Online == b.Online &&
 		a.Stake == b.Stake &&
+		a.Tier == b.Tier &&
+		a.OperatorID == b.OperatorID &&
 		a.MaxPaths == b.MaxPaths &&
 		a.MaxBytes == b.MaxBytes &&
 		a.Price == b.Price

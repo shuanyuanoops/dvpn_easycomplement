@@ -106,6 +106,11 @@ type BatchReceipt struct {
 
 	PayloadHash []byte `json:"payload_hash"`
 
+	// CreatedAt is the receiver's generation time as Unix nanoseconds
+	// (time.Time.UnixNano). This has been the v1 wire value since the batch
+	// receipt schema was introduced; readers must use CreatedAtTime(), never
+	// time.Unix(raw, 0). Changing the unit requires a schema version bump and a
+	// compatibility reader, not a silent magnitude guess.
 	CreatedAt int64 `json:"created_at"`
 
 	// Signature is the receiver's Ed25519 signature over the batch header.
@@ -113,6 +118,16 @@ type BatchReceipt struct {
 	// SenderSignature is the sender's Ed25519 countersignature over the batch
 	// header and the receiver signature.
 	SenderSignature []byte `json:"sender_signature,omitempty"`
+}
+
+// CreatedAtTime decodes the signed CreatedAt field. BatchReceipt v1 stores Unix
+// nanoseconds, so this is time.Unix(0, r.CreatedAt).UTC(). A zero/negative
+// value yields the Unix epoch rather than a fabricated future time.
+func (r BatchReceipt) CreatedAtTime() time.Time {
+	if r.CreatedAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, r.CreatedAt).UTC()
 }
 
 // BatchIDBase is the first BatchID of an epoch. BatchIDs embed the epoch so a

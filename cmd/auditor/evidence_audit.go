@@ -28,14 +28,8 @@ type evidenceAuditConfig struct {
 	GrantHash string
 	ClaimHash string
 	ClientKey ed25519.PublicKey
-	ExitKey   ed25519.PublicKey
 
-	ForwardL1Bytes int64
-	ReverseL1Bytes int64
-	ReverseChecked bool
-	RequireFinal   bool
-
-	ObserverReports []evidence.ObserverReportEvidence
+	RequireFinal bool
 
 	Key linkmeter.Key
 }
@@ -98,22 +92,17 @@ func runEvidenceAuditCore(cfg evidenceAuditConfig, stdout, stderr io.Writer) (in
 		}
 	}
 	rep := evidence.RunAudit(evidence.AuditInput{
-		Session:        cfg.Session,
-		FlowID:         flow,
-		Epoch:          cfg.Epoch,
-		Manifest:       manifest,
-		Records:        records,
-		Conflicts:      store.ConflictsForSession(cfg.Session),
-		GrantHash:      cfg.GrantHash,
-		ClaimHash:      cfg.ClaimHash,
-		ClientKey:      cfg.ClientKey,
-		ExitKey:        cfg.ExitKey,
-		ForwardL1Bytes: cfg.ForwardL1Bytes,
-		ReverseL1Bytes: cfg.ReverseL1Bytes,
-		ReverseChecked: cfg.ReverseChecked,
-		RequireFinal:   cfg.RequireFinal,
-		Observer:       evidence.ObserverInput{Reports: cfg.ObserverReports},
-		Now:            timeNow,
+		Session:      cfg.Session,
+		FlowID:       flow,
+		Epoch:        cfg.Epoch,
+		Manifest:     manifest,
+		Records:      records,
+		Conflicts:    store.ConflictsForSession(cfg.Session),
+		GrantHash:    cfg.GrantHash,
+		ClaimHash:    cfg.ClaimHash,
+		ClientKey:    cfg.ClientKey,
+		RequireFinal: cfg.RequireFinal,
+		Now:          timeNow,
 	})
 	if err := rep.Sign(cfg.Key.Priv); err != nil {
 		fmt.Fprintf(stderr, "auditor evidence: sign report: %v\n", err)
@@ -131,15 +120,6 @@ func runEvidenceAuditCore(cfg evidenceAuditConfig, stdout, stderr io.Writer) (in
 	}
 	fmt.Fprintf(stdout, "evidence_audit: %s source=%s out=%s\n",
 		rep.StatusLine(), source, cfg.OutPath)
-	for _, o := range rep.ObserverReports {
-		valid := "valid"
-		if !o.Valid {
-			valid = "invalid"
-		}
-		fmt.Fprintf(stdout, "evidence_audit: observer_report id=%s hash=%s point=%s direction=%s status=%s evidence_level=%s window=%d..%d %s\n",
-			o.ObserverID, o.ReportHash, o.ObservationPoint, o.Direction, o.Status,
-			o.EvidenceLevel, o.WindowStart, o.WindowEnd, valid)
-	}
 	for _, line := range rep.FindingLines() {
 		fmt.Fprintf(stdout, "evidence_audit: %s\n", line)
 	}
@@ -174,23 +154,7 @@ func runAuditEvidence(args []string, stdout, stderr io.Writer) int {
 	grantPath := fs.String("grant", "", "optional client usage grant for trust anchors")
 	claimPath := fs.String("claim", "", "optional exit usage claim for trust anchors")
 	requireFinal := fs.Bool("require-final", false, "require a final manifest")
-	forwardBytes := fs.Int64("forward-l1-bytes", 0, "existing L1 forward total for exit-meter plausibility (optional)")
-	reverseBytes := fs.Int64("reverse-l1-bytes", 0, "existing L1 reverse total for exit-meter plausibility (optional)")
-	reverseChecked := fs.Bool("reverse-checked", false, "existing audit checked reverse ledgers")
-	var observerPaths stringList
-	fs.Var(&observerPaths, "observer-report", "signed observer report file (repeatable; requires -observer-pub)")
-	var observerPubs stringList
-	fs.Var(&observerPubs, "observer-pub", "pinned observer Ed25519 public key, 64 hex or a key file (repeatable)")
 	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if len(observerPaths) > 0 && len(observerPubs) == 0 {
-		fmt.Fprintln(stderr, "auditor evidence: -observer-report requires at least one -observer-pub trust anchor (no trust-on-first-use)")
-		return 2
-	}
-	pins, err := parseObserverPins(observerPubs)
-	if err != nil {
-		fmt.Fprintf(stderr, "auditor evidence: %v\n", err)
 		return 2
 	}
 	key, err := auditorKey(*keyPath)
@@ -202,8 +166,6 @@ func runAuditEvidence(args []string, stdout, stderr io.Writer) int {
 		Session: *session, Flow: *flow, Epoch: *epoch,
 		DataDir: *dataDir, ManifestPath: *manifestPath, OutPath: *out,
 		RequireFinal: *requireFinal, Key: key,
-		ForwardL1Bytes: *forwardBytes, ReverseL1Bytes: *reverseBytes,
-		ReverseChecked: *reverseChecked,
 	}
 	if (*grantPath == "") != (*claimPath == "") {
 		fmt.Fprintln(stderr, "auditor evidence: supply both -grant and -claim or neither")
@@ -232,12 +194,6 @@ func runAuditEvidence(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		cfg.ClientKey = g.ReceiptPub
-		cfg.ExitKey = c.ReceiptPub
-	}
-	cfg.ObserverReports, err = loadObserverEvidence(observerPaths, pins)
-	if err != nil {
-		fmt.Fprintf(stderr, "auditor evidence: %v\n", err)
-		return 1
 	}
 	code, _ := runEvidenceAuditCore(cfg, stdout, stderr)
 	return code

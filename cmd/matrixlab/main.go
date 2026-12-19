@@ -22,12 +22,12 @@ import (
 	"time"
 
 	"dvpn-sim/internal/dhtnet"
-	"dvpn-sim/internal/exitmeter"
 	"dvpn-sim/internal/frame"
 	"dvpn-sim/internal/handshake"
 	"dvpn-sim/internal/linkmeter"
 	"dvpn-sim/internal/matrix"
 	"dvpn-sim/internal/padding"
+	"dvpn-sim/internal/privroute"
 	"dvpn-sim/internal/setup"
 	"dvpn-sim/internal/threshold"
 	"dvpn-sim/internal/torpath"
@@ -38,7 +38,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: matrixlab init|dkg|publish|tuple|resolve|as-share|evidence-manifest|relay|client ...")
+		log.Fatal("usage: matrixlab init|dkg|publish|tuple|resolve|as-share|evidence-manifest|relay|client|admit|sign-directory|assign-private|fetch-route|verify-ticket|onion-relay|onion-client|settle-onion ...")
 	}
 	switch os.Args[1] {
 	case "relay":
@@ -59,6 +59,32 @@ func main() {
 		resolve(os.Args[2:])
 	case "evidence-manifest":
 		evidenceManifest(os.Args[2:])
+	case "admit":
+		admitCmd(os.Args[2:])
+	case "sign-directory":
+		signDirectoryCmd(os.Args[2:])
+	case "assign-private":
+		assignPrivateCmd(os.Args[2:])
+	case "fetch-route":
+		fetchRouteCmd(os.Args[2:])
+	case "verify-ticket":
+		verifyTicketCmd(os.Args[2:])
+	case "onion-relay":
+		onionRelayCmd(os.Args[2:])
+	case "onion-client":
+		onionClientCmd(os.Args[2:])
+	case "settle-onion":
+		settleOnionCmd(os.Args[2:])
+	case "buy-vouchers":
+		buyVouchersCmd(os.Args[2:])
+	case "buy-vouchers-evm":
+		buyVouchersEVMCmd(os.Args[2:])
+	case "settle-escrow":
+		settleEscrowCmd(os.Args[2:])
+	case "refund-escrow":
+		refundEscrowCmd(os.Args[2:])
+	case "recover-wallet":
+		recoverWalletCmd(os.Args[2:])
 	default:
 		log.Fatalf("unknown mode %q", os.Args[1])
 	}
@@ -117,6 +143,361 @@ func formatSenderStatus(prefix string, st linkmeter.Status) string {
 		prefix, st.LinkID, st.Sent, st.Confirmed, st.Bytes, st.Packets, st.Pending, st.Complete, st.Batches)
 }
 
+// relayGrantLink is the one directed link on which this relay settles the
+// service for dir. dir is the business flow direction (Forward Client ->
+// Destination; Reverse = historical wire name for Destination -> Client), not
+// a local send/receive role; this function only chooses the service endpoint
+// link by the node's role: a forward relay is paid on its downstream link (the
+// link it sends on), the exit is the terminal receiver on its incoming link,
+// and reverse service is settled on the link the relay sends reverse data on
+// (the reverse link of its position).
+func relayGrantLink(session string, position int, isExit bool, dir linkmeter.Direction) string {
+	if dir == linkmeter.Forward {
+		if isExit {
+			return linkmeter.LinkID(session, position)
+		}
+		return linkmeter.LinkID(session, position+1)
+	}
+	return linkmeter.ReverseLinkID(session, position)
+}
+
+// relayChainNodeID is the canonical chain-registered node id for every
+// position, including the exit: the hex Ed25519 receipt public key. The X25519
+// exit key remains only the payload encryption key, never a settlement NodeID.
+func relayChainNodeID(r matrix.RelayFile) (string, error) {
+	if len(r.ReceiptPub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("relay receipt_pub is %d bytes", len(r.ReceiptPub))
+	}
+	return hex.EncodeToString(r.ReceiptPub), nil
+}
+
+// loadRelayGrant reads and validates a pre-session client grant for this exact
+// session/epoch/node/link/direction. The relay refuses to start with a grant
+// that names a different target: forwarding against the wrong budget is worse
+// than not forwarding at all.
+func loadRelayGrant(path, session string, epoch int64, node, link, direction string, now time.Time) (*usage.Grant, string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("read grant %q: %w", path, err)
+	}
+	var g usage.Grant
+	if err := json.Unmarshal(b, &g); err != nil {
+		return nil, "", fmt.Errorf("decode grant %q: %w", path, err)
+	}
+	if !usage.VerifyGrantAt(g, now) {
+		return nil, "", fmt.Errorf("grant %q failed signature/expiry validation", path)
+	}
+	if g.Session != session || g.Epoch != epoch || g.Node != node {
+		return nil, "", fmt.Errorf("grant %q names session=%q epoch=%d node=%q, want session=%q epoch=%d node=%q",
+			path, g.Session, g.Epoch, g.Node, session, epoch, node)
+	}
+	if g.Link != link || g.Direction != direction {
+		return nil, "", fmt.Errorf("grant %q names %s/%s, want %s/%s",
+			path, g.Direction, g.Link, direction, link)
+	}
+	hash, err := usage.GrantHash(g)
+	if err != nil {
+		return nil, "", err
+	}
+	return &g, hash, nil
+}
+
+// usageQuota is the relay's local view of one grant cap. Reserve holds an
+// allowance for an in-flight delivery, Commit converts it to used after the
+// confirmation point, and Release returns it on any failure. All three are
+// mutex-protected and Commit/Release are idempotent per reservation.
+//
+// The in-memory constructor is used by unit tests and legacy callers. Production
+// relay paths for a real Grant use openPersistentUsageQuota: it validates the
+// signed Grant (including Expiry > 0), holds an exclusive local lease, and
+// persists debited bytes/packets so a restart cannot reset the cap. The
+// expiry <= 0 "no clock check" compatibility exception is deliberately limited
+// to direct in-memory test fixtures and is never reachable through
+// loadRelayGrant or the persistent constructor.
+type usageQuota struct {
+	maxBytes   int64
+	maxPackets int64
+	expiry     int64
+	now        func() time.Time
+
+	mu            sync.Mutex
+	usedBytes     int64
+	usedPkts      int64
+	reservedBytes int64
+	reservedPkts  int64
+	ledger        *quotaLedger
+	closed        bool
+	fatalErr      error
+}
+
+// usageQuotaReservation is one in-flight allowance. Commit moves it to used;
+// Release returns it to the cap. Both operations are idempotent and protected
+// by the owning quota's mutex.
+type usageQuotaReservation struct {
+	q       *usageQuota
+	bytes   int64
+	packets int64
+	active  bool
+}
+
+func newUsageQuota(g *usage.Grant) *usageQuota {
+	if g == nil {
+		return nil
+	}
+	return &usageQuota{
+		maxBytes:   g.MaxBytes,
+		maxPackets: g.MaxPackets,
+		expiry:     g.Expiry,
+		now:        time.Now,
+	}
+}
+
+// quotaFits reports whether delta fits under max given used and reserved
+// without any int64 addition overflow. Negative values and malformed caps are
+// rejected fail-closed.
+func quotaFits(used, reserved, delta, max int64) bool {
+	if used < 0 || reserved < 0 || delta < 0 || max < 0 {
+		return false
+	}
+	if used > max {
+		return false
+	}
+	rem := max - used
+	if reserved > rem {
+		return false
+	}
+	rem -= reserved
+	return delta <= rem
+}
+
+func (q *usageQuota) nowLocked() time.Time {
+	if q.now != nil {
+		return q.now()
+	}
+	return time.Now()
+}
+
+// expiredAt uses the same whole-second boundary as usage.VerifyGrantAt:
+// service in the Expiry second is accepted, now.Unix() > Expiry is expired.
+// SettlementGrace is intentionally never consulted here.
+func (q *usageQuota) expiredAt(now time.Time) bool {
+	if q == nil || q.expiry <= 0 {
+		return false
+	}
+	return now.Unix() > q.expiry
+}
+
+// ExpiredNow reports whether the configured grant expiry has passed at the
+// quota's clock. A nil quota (no grant configured) is not expired.
+func (q *usageQuota) ExpiredNow() bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.expiredAt(q.nowLocked())
+}
+
+func (q *usageQuota) canUseLocked() bool {
+	return !q.closed && q.fatalErr == nil
+}
+
+func (q *usageQuota) totalDebitedLocked() (int64, int64, bool) {
+	// Invariant: 0 <= used, reserved and used+reserved <= max. Compute without
+	// ever adding two unconstrained values.
+	if q.usedBytes < 0 || q.reservedBytes < 0 || q.usedPkts < 0 || q.reservedPkts < 0 {
+		return 0, 0, false
+	}
+	if q.usedBytes > q.maxBytes || q.usedPkts > q.maxPackets {
+		return 0, 0, false
+	}
+	if q.reservedBytes > q.maxBytes-q.usedBytes || q.reservedPkts > q.maxPackets-q.usedPkts {
+		return 0, 0, false
+	}
+	return q.usedBytes + q.reservedBytes, q.usedPkts + q.reservedPkts, true
+}
+
+// persistDebitedLocked writes the current debited total (used + reserved)
+// before an allowance is handed out. Commit needs no disk write because the
+// reservation was already persisted when it was granted.
+func (q *usageQuota) persistDebitedLocked() bool {
+	if q.ledger == nil {
+		return true
+	}
+	totalB, totalP, ok := q.totalDebitedLocked()
+	if !ok {
+		q.fatalErr = fmt.Errorf("matrixlab: quota state invariant violated")
+		return false
+	}
+	if err := q.ledger.setDebited(totalB, totalP); err != nil {
+		q.fatalErr = err
+		return false
+	}
+	return true
+}
+
+// Allow reports whether bytes/packets fit without consuming. It is retained for
+// compatibility/tests; relay data paths use Reserve/Commit/Release.
+func (q *usageQuota) Allow(bytes, packets int64) bool {
+	if bytes < 0 || packets < 0 {
+		return false
+	}
+	if q == nil {
+		return true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.canUseLocked() || q.expiredAt(q.nowLocked()) {
+		return false
+	}
+	return quotaFits(q.usedBytes, q.reservedBytes, bytes, q.maxBytes) &&
+		quotaFits(q.usedPkts, q.reservedPkts, packets, q.maxPackets)
+}
+
+// Consume commits an already-allowed amount. It is retained for compatibility;
+// it still enforces the same safe boundary and persists the debit when this
+// quota is persistent.
+func (q *usageQuota) Consume(bytes, packets int64) bool {
+	if bytes < 0 || packets < 0 {
+		return false
+	}
+	if q == nil {
+		return true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.canUseLocked() || q.expiredAt(q.nowLocked()) {
+		return false
+	}
+	if !quotaFits(q.usedBytes, q.reservedBytes, bytes, q.maxBytes) ||
+		!quotaFits(q.usedPkts, q.reservedPkts, packets, q.maxPackets) {
+		return false
+	}
+	q.usedBytes += bytes
+	q.usedPkts += packets
+	if !q.persistDebitedLocked() {
+		q.usedBytes -= bytes
+		q.usedPkts -= packets
+		return false
+	}
+	return true
+}
+
+// Reserve atomically checks the cap/expiry and holds bytes/packets for an
+// in-flight delivery. The caller must Commit after the confirmation point
+// succeeds or Release on any failure. A nil quota allows everything and
+// returns a nil reservation.
+func (q *usageQuota) Reserve(bytes, packets int64) (*usageQuotaReservation, bool) {
+	if bytes < 0 || packets < 0 {
+		return nil, false
+	}
+	if q == nil {
+		return nil, true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.canUseLocked() || q.expiredAt(q.nowLocked()) {
+		return nil, false
+	}
+	if !quotaFits(q.usedBytes, q.reservedBytes, bytes, q.maxBytes) ||
+		!quotaFits(q.usedPkts, q.reservedPkts, packets, q.maxPackets) {
+		return nil, false
+	}
+	q.reservedBytes += bytes
+	q.reservedPkts += packets
+	if !q.persistDebitedLocked() {
+		q.reservedBytes -= bytes
+		q.reservedPkts -= packets
+		return nil, false
+	}
+	return &usageQuotaReservation{q: q, bytes: bytes, packets: packets, active: true}, true
+}
+
+// Commit converts a reserved allowance into consumed usage. It never needs a
+// ledger write because Reserve already persisted the debited total.
+func (r *usageQuotaReservation) Commit() {
+	if r == nil || r.q == nil {
+		return
+	}
+	r.q.mu.Lock()
+	defer r.q.mu.Unlock()
+	if !r.active {
+		return
+	}
+	r.active = false
+	if r.q.reservedBytes < r.bytes || r.q.reservedPkts < r.packets {
+		r.q.fatalErr = fmt.Errorf("matrixlab: quota reservation underflow")
+		return
+	}
+	r.q.reservedBytes -= r.bytes
+	r.q.reservedPkts -= r.packets
+	r.q.usedBytes += r.bytes
+	r.q.usedPkts += r.packets
+}
+
+// Release returns a reserved allowance without consuming it. If the persistent
+// ledger cannot record the refund the quota is poisoned and rejects all future
+// reservations (fail closed); the on-disk debit remains conservative.
+func (r *usageQuotaReservation) Release() {
+	if r == nil || r.q == nil {
+		return
+	}
+	r.q.mu.Lock()
+	defer r.q.mu.Unlock()
+	if !r.active {
+		return
+	}
+	r.active = false
+	if r.q.reservedBytes < r.bytes || r.q.reservedPkts < r.packets {
+		r.q.fatalErr = fmt.Errorf("matrixlab: quota reservation underflow")
+		return
+	}
+	r.q.reservedBytes -= r.bytes
+	r.q.reservedPkts -= r.packets
+	if !r.q.persistDebitedLocked() {
+		// persistDebitedLocked already set fatalErr; fail closed.
+	}
+}
+
+// Close releases the local ledger lease. It is idempotent and safe on a nil or
+// memory-only quota. Any in-flight reservation at Close remains counted in the
+// persisted debited total (conservative recovery).
+func (q *usageQuota) Close() error {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return nil
+	}
+	q.closed = true
+	if q.ledger != nil {
+		err := q.ledger.Close()
+		q.ledger = nil
+		return err
+	}
+	return nil
+}
+
+func (q *usageQuota) Used() (bytes, packets int64) {
+	if q == nil {
+		return 0, 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.usedBytes, q.usedPkts
+}
+
+func (q *usageQuota) Reserved() (bytes, packets int64) {
+	if q == nil {
+		return 0, 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.reservedBytes, q.reservedPkts
+}
+
 // relay is a generic forwarding node. It learns its position (0/1/2) from its
 // runtime file. Position 0/1 forwards the opaque inner cell; only position 2
 // (exit) opens the single-layer payload with its temporary private key.
@@ -133,16 +514,22 @@ func relay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	file := fs.String("file", "", "relay json")
 	tunMode := fs.Bool("tun", false, "exit TUN data plane")
+	dropForward := fs.Bool("drop-forward", false, "simulate a malicious exit that drops forward data without TUN injection or success confirmation (accountability demo)")
 	claimOut := fs.String("claim-out", "", "node-signed usage claim JSON output (exit position only)")
+	nodeClaimOut := fs.String("node-claim-out", "", "node-signed forward usage claim JSON output (relay positions; node id = receipt pub)")
+	nodeClaimOutRev := fs.String("node-claim-out-rev", "", "node-signed reverse usage claim JSON output (relay positions; node id = receipt pub)")
+	grantFwdPath := fs.String("grant-fwd", "", "client-signed pre-session grant for this relay's forward service (quota enforcement + claim binding)")
+	grantRevPath := fs.String("grant-rev", "", "client-signed pre-session grant for this relay's reverse service")
+	quotaStateDir := fs.String("quota-state-dir", "", "directory for persistent quota ledgers and leases (default: grant file directory)")
 	usageSession := fs.String("usage-session", "matrix", "usage session id")
 	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "claim refresh interval")
-	exitMeterOut := fs.String("exit-meter-out", "", "signed per-session/flow exit meter JSON (exit position only)")
-	authorizedBytes := fs.Uint64("authorized-bytes", 0, "explicit forward byte authorization reported by the exit (0 = not available at the exit)")
 	session := fs.String("session", "matrix", "metering session shared by all links")
 	flow := fs.String("flow", "", "logical flow id (default: same as session)")
 	receiptOut := fs.String("receipt-out", "", "verified forward batch ledger for the out link (JSONL)")
 	receiptOutRev := fs.String("receipt-out-rev", "", "verified reverse batch ledger for the in link (JSONL)")
+	halfOut := fs.String("half-out", "", "receiver-signed half receipts for the forward in link (JSONL)")
+	halfOutRev := fs.String("half-out-rev", "", "receiver-signed half receipts for the reverse out link (JSONL)")
 	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
 	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
 	padFlags := addPaddingFlags(fs)
@@ -164,6 +551,59 @@ func relay(args []string) {
 		log.Fatal(err)
 	}
 	cfg := batchConfig(*batchFrames, *batchInterval)
+
+	// Pre-session grants: the client signed a hard cap before this relay
+	// started. The relay checks the cap before accepting a frame, so it never
+	// does the forwarding work and then discovers it cannot be paid.
+	chainNodeID, err := relayChainNodeID(r)
+	if err != nil {
+		log.Fatalf("relay pos=%d chain node id: %v", r.Position, err)
+	}
+	forwardLink := relayGrantLink(*usageSession, r.Position, r.IsExit(), linkmeter.Forward)
+	reverseLink := relayGrantLink(*usageSession, r.Position, r.IsExit(), linkmeter.Reverse)
+	var grantFwd, grantRev *usage.Grant
+	var grantFwdHash, grantRevHash string
+	if *grantFwdPath != "" {
+		grantFwd, grantFwdHash, err = loadRelayGrant(*grantFwdPath, *usageSession, *usageEpoch,
+			chainNodeID, forwardLink, usage.DirectionForward, time.Now())
+		if err != nil {
+			log.Fatalf("relay pos=%d forward grant: %v", r.Position, err)
+		}
+	}
+	if *grantRevPath != "" {
+		grantRev, grantRevHash, err = loadRelayGrant(*grantRevPath, *usageSession, *usageEpoch,
+			chainNodeID, reverseLink, usage.DirectionReverse, time.Now())
+		if err != nil {
+			log.Fatalf("relay pos=%d reverse grant: %v", r.Position, err)
+		}
+	}
+	quotaFwd, err := openRelayUsageQuota(grantFwd, *grantFwdPath, *quotaStateDir)
+	if err != nil {
+		log.Fatalf("relay pos=%d forward quota: %v", r.Position, err)
+	}
+	quotaRev, err := openRelayUsageQuota(grantRev, *grantRevPath, *quotaStateDir)
+	if err != nil {
+		if quotaFwd != nil {
+			_ = quotaFwd.Close()
+		}
+		log.Fatalf("relay pos=%d reverse quota: %v", r.Position, err)
+	}
+	defer func() {
+		if quotaFwd != nil {
+			_ = quotaFwd.Close()
+		}
+		if quotaRev != nil {
+			_ = quotaRev.Close()
+		}
+	}()
+	if grantFwd != nil {
+		fmt.Printf("relay pos=%d forward grant: node=%s link=%s max_bytes=%d max_packets=%d expiry=%d hash=%s\n",
+			r.Position, chainNodeID, forwardLink, grantFwd.MaxBytes, grantFwd.MaxPackets, grantFwd.Expiry, grantFwdHash)
+	}
+	if grantRev != nil {
+		fmt.Printf("relay pos=%d reverse grant: node=%s link=%s max_bytes=%d max_packets=%d expiry=%d hash=%s\n",
+			r.Position, chainNodeID, reverseLink, grantRev.MaxBytes, grantRev.MaxPackets, grantRev.Expiry, grantRevHash)
+	}
 
 	// in link: forward receiver + reverse sender.
 	inFwdRecv, err := linkmeter.NewReceiver(linkmeter.LinkSpec{
@@ -205,6 +645,64 @@ func relay(args []string) {
 			log.Fatal(err)
 		}
 	}
+	if *halfOut != "" {
+		if err := inFwdRecv.OpenHalfLedger(*halfOut); err != nil {
+			log.Fatalf("relay pos=%d half ledger: %v", r.Position, err)
+		}
+		defer inFwdRecv.Close()
+	}
+	if *halfOutRev != "" && outRevRecv != nil {
+		if err := outRevRecv.OpenHalfLedger(*halfOutRev); err != nil {
+			log.Fatalf("relay pos=%d reverse half ledger: %v", r.Position, err)
+		}
+		defer outRevRecv.Close()
+	}
+
+	// Relay node claims: the relay signs its own downstream-confirmed service
+	// volume with its receipt key. The node id is hex(receipt_pub), the same
+	// self-certifying id the client uses in the per-node grant. The exit's old
+	// -claim-out path above is intentionally untouched.
+	nodeClaimStats := func(dir linkmeter.Direction) (int64, int64) {
+		if dir == linkmeter.Forward {
+			if outFwdSend != nil {
+				st := outFwdSend.Status()
+				return st.Bytes, st.Packets
+			}
+			// Exit position: its forward service is the L2 forward data it
+			// committed on the in link after a successful local delivery (TUN
+			// write, or non-TUN echo send in tests).
+			c := inFwdRecv.Counters().Forward
+			return int64(c.WireBytes), int64(c.Frames)
+		}
+		st := inRevSend.Status()
+		return st.Bytes, st.Packets
+	}
+	writeNodeClaim := func(path string, dir linkmeter.Direction) error {
+		bytes, packets := nodeClaimStats(dir)
+		link, direction, grantHash := forwardLink, usage.DirectionForward, grantFwdHash
+		if dir == linkmeter.Reverse {
+			link, direction, grantHash = reverseLink, usage.DirectionReverse, grantRevHash
+		}
+		claim := signNodeClaim(*usageSession, *usageEpoch, r.ReceiptPub, recvKey, link, direction, grantHash, bytes, packets)
+		return writeUsageJSON(path, claim)
+	}
+	var nodeClaimFwd, nodeClaimRev *usageWriter
+	if *nodeClaimOut != "" {
+		if err := writeNodeClaim(*nodeClaimOut, linkmeter.Forward); err != nil {
+			log.Fatalf("relay pos=%d node forward claim: %v", r.Position, err)
+		}
+		nodeClaimFwd = startUsageWriter(*usageInterval, func() error {
+			return writeNodeClaim(*nodeClaimOut, linkmeter.Forward)
+		})
+	}
+	if *nodeClaimOutRev != "" {
+		if err := writeNodeClaim(*nodeClaimOutRev, linkmeter.Reverse); err != nil {
+			log.Fatalf("relay pos=%d node reverse claim: %v", r.Position, err)
+		}
+		nodeClaimRev = startUsageWriter(*usageInterval, func() error {
+			return writeNodeClaim(*nodeClaimOutRev, linkmeter.Reverse)
+		})
+	}
 
 	// Per-link MAC keys are derived from X25519 ECDH with the adjacent
 	// participants. A relay only ever sees its own keypair and the two neighbor
@@ -224,6 +722,8 @@ func relay(args []string) {
 	rs.inRevSend = inRevSend
 	rs.outFwdSend = outFwdSend
 	rs.outRevRecv = outRevRecv
+	rs.quotaFwd = quotaFwd
+	rs.quotaRev = quotaRev
 
 	addr, err := net.ResolveUDPAddr("udp", r.Listen)
 	if err != nil {
@@ -325,68 +825,39 @@ func relay(args []string) {
 		fmt.Println(formatSenderStatus(fmt.Sprintf("relay pos=%d", r.Position), inRevSend.Status()))
 	}
 
-	// Only the exit position decrypts payload and can claim usage. Its claim
-	// key is fresh Ed25519; the Node field is the X25519 public key derived
-	// from ExitPriv, i.e. exactly the hex(ExitPub) the client signs against.
+	// Only the exit position decrypts payload and can claim usage. The legacy
+	// forward claim advances only after the exit forward confirmation point (a
+	// complete local TUN write, or a complete non-TUN echo send in tests); it
+	// never claims that a public destination received the packet. It is signed
+	// by and identifies the exit's Ed25519 receipt key, matching the canonical
+	// chain NodeID, the pre-session grant Node and the node report Node.
 	var exitBytes, exitPackets atomic.Int64
 	var claimWriter *usageWriter
 	var writeClaim func() error
 	var claimNode string
 	if r.IsExit() && *claimOut != "" {
-		claimPub, claimPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			log.Fatal(err)
-		}
-		exitKey, err := ecdh.X25519().NewPrivateKey(r.ExitPriv)
-		if err != nil {
-			log.Fatal(err)
-		}
-		claimNode = hex.EncodeToString(exitKey.PublicKey().Bytes())
+		claimNode = hex.EncodeToString(r.ReceiptPub)
 		writeClaim = func() error {
 			claim := usage.Claim{
+				Version:    usage.ClaimSchemaVersion,
 				Session:    *usageSession,
 				Node:       claimNode,
+				Link:       linkmeter.LinkID(*usageSession, r.Position),
+				Direction:  usage.DirectionForward,
 				Epoch:      *usageEpoch,
 				Bytes:      exitBytes.Load(),
 				Packets:    exitPackets.Load(),
+				GrantHash:  grantFwdHash,
 				ReceiptPub: r.ReceiptPub,
-				Pub:        claimPub,
+				Pub:        recvKey.Pub,
 			}
-			usage.SignClaim(&claim, claimPriv)
+			usage.SignClaim(&claim, recvKey.Priv)
 			return writeUsageJSON(*claimOut, claim)
 		}
 		if err := writeClaim(); err != nil {
 			log.Fatalf("usage claim: %v", err)
 		}
 		claimWriter = startUsageWriter(*usageInterval, writeClaim)
-	}
-
-	// The exit owns a second, independent measurement body: per session/flow
-	// plaintext IP counters and local TUN send/receive results. It is never
-	// added to L1 WireBytes and never used as a settlement amount here.
-	var exitMeter *exitmeter.Meter
-	var exitMeterWriter *usageWriter
-	var writeExitMeter func() error
-	if r.IsExit() {
-		exitMeter, err = exitmeter.NewMeter(*session, flowID, *usageEpoch, *authorizedBytes)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if *exitMeterOut != "" {
-			writeExitMeter = func() error {
-				rec := exitMeter.Record()
-				if err := rec.Sign(recvKey.Priv); err != nil {
-					return err
-				}
-				return writeUsageJSON(*exitMeterOut, rec)
-			}
-			if err := writeExitMeter(); err != nil {
-				log.Fatalf("exit meter: %v", err)
-			}
-			exitMeterWriter = startUsageWriter(*usageInterval, writeExitMeter)
-			fmt.Printf("relay pos=%d exit meter out=%q (independent of L1 WireBytes)\n",
-				r.Position, *exitMeterOut)
-		}
 	}
 
 	// The flush ticker closes low-traffic batches; the query ticker repairs
@@ -425,11 +896,16 @@ func relay(args []string) {
 		<-sig
 		stopTickerLoop()
 		flushAll()
+		if err := inFwdRecv.Close(); err != nil {
+			log.Printf("relay pos=%d half ledger close: %v", r.Position, err)
+		}
+		if outRevRecv != nil {
+			if err := outRevRecv.Close(); err != nil {
+				log.Printf("relay pos=%d reverse half ledger close: %v", r.Position, err)
+			}
+		}
 		if claimWriter != nil {
 			claimWriter.stop()
-		}
-		if exitMeterWriter != nil {
-			exitMeterWriter.stop()
 		}
 		if writeClaim != nil {
 			if err := writeClaim(); err != nil {
@@ -439,17 +915,29 @@ func relay(args []string) {
 					r.Position, exitBytes.Load(), exitPackets.Load(), claimNode)
 			}
 		}
-		if exitMeter != nil {
-			_ = exitMeter.Close("relay shutdown")
-			if writeExitMeter != nil {
-				if err := writeExitMeter(); err != nil {
-					log.Printf("exit meter final write: %v", err)
-				}
+		if nodeClaimFwd != nil {
+			nodeClaimFwd.stop()
+		}
+		if nodeClaimRev != nil {
+			nodeClaimRev.stop()
+		}
+		if *nodeClaimOut != "" {
+			if err := writeNodeClaim(*nodeClaimOut, linkmeter.Forward); err != nil {
+				log.Printf("relay pos=%d node forward claim: %v", r.Position, err)
+			} else {
+				b, p := nodeClaimStats(linkmeter.Forward)
+				fmt.Printf("relay pos=%d node forward claim bytes=%d packets=%d node=%s\n",
+					r.Position, b, p, hex.EncodeToString(r.ReceiptPub))
 			}
-			c := exitMeter.Counters()
-			fmt.Printf("relay pos=%d exit meter accepted_ip_forward=%d accepted_ip_reverse=%d egress=%d ingress=%d units=%s\n",
-				r.Position, c.AcceptedIPForward, c.AcceptedIPReverse, c.EgressBytes, c.IngressBytes,
-				exitmeter.UnitIPBytes+"/"+exitmeter.UnitEgress+"/"+exitmeter.UnitIngress)
+		}
+		if *nodeClaimOutRev != "" {
+			if err := writeNodeClaim(*nodeClaimOutRev, linkmeter.Reverse); err != nil {
+				log.Printf("relay pos=%d node reverse claim: %v", r.Position, err)
+			} else {
+				b, p := nodeClaimStats(linkmeter.Reverse)
+				fmt.Printf("relay pos=%d node reverse claim bytes=%d packets=%d node=%s\n",
+					r.Position, b, p, hex.EncodeToString(r.ReceiptPub))
+			}
 		}
 		logSenders()
 		for _, line := range rs.stats.lines(fmt.Sprintf("relay pos=%d", r.Position)) {
@@ -469,6 +957,16 @@ func relay(args []string) {
 		}
 		_ = sessObj.BeginClose()
 		_ = sessObj.Close("signal")
+		if quotaFwd != nil {
+			if err := quotaFwd.Close(); err != nil {
+				log.Printf("relay pos=%d forward quota close: %v", r.Position, err)
+			}
+		}
+		if quotaRev != nil {
+			if err := quotaRev.Close(); err != nil {
+				log.Printf("relay pos=%d reverse quota close: %v", r.Position, err)
+			}
+		}
 		os.Exit(0)
 	}()
 
@@ -497,17 +995,6 @@ func relay(args []string) {
 				if n == 0 {
 					continue
 				}
-				// Reverse ingress is the local TUN read result. It is a
-				// different boundary from L1 reverse WireBytes and is never
-				// min()-ed with it.
-				if exitMeter != nil {
-					if err := exitMeter.RecordIngress(n, nil); err != nil {
-						log.Printf("relay pos=%d exit meter ingress: %v", r.Position, err)
-					}
-					if err := exitMeter.AddAcceptedIPReverse(n); err != nil {
-						log.Printf("relay pos=%d exit meter accepted reverse: %v", r.Position, err)
-					}
-				}
 				// The session reverse key is established by session-init/ack
 				// before any forward data can arrive. Without a session there is
 				// no reverse key and the packet is dropped, never sealed with an
@@ -516,12 +1003,23 @@ func relay(args []string) {
 				if err != nil {
 					continue
 				}
+				reservation, ok := quotaRev.Reserve(int64(len(enc)), 1)
+				if !ok {
+					log.Printf("relay pos=%d reverse quota exhausted or expired: drop reply bytes=%d", r.Position, len(enc))
+					continue
+				}
 				out, err := encodePaddedFrame(rs.pad, enc, frame.TypeReply, revTag, seq, keys.revOut, keys.outRev)
 				if err != nil {
+					reservation.Release()
 					continue
 				}
 				rs.stats.recordData(false, true, n, len(enc), len(out))
+				// Existing best-effort boundary: the reverse frame has been sealed
+				// (advancing the reverse sender seq) and handed to send; this path
+				// has no confirmed UDP write receipt, so Commit after send preserves
+				// the prior accounting boundary.
 				send(conn, out, r.Prev)
+				reservation.Commit()
 			}
 		}()
 	}
@@ -543,65 +1041,50 @@ func relay(args []string) {
 			// position 0, the batch cache, the session replay window and the
 			// exit usage counters all move only after the frame authenticates.
 			if r.IsExit() {
-				batches, payload, fresh, err := rs.acceptExitData(af)
+				var exitWriter exitPacketWriter
+				if tunDev != nil {
+					exitWriter = tunDev
+				}
+				// No exit TUN: echo the plaintext so the non-TUN client mode
+				// can still exercise the same single-layer path. This callback
+				// succeeds only after the complete echo frame is handed to the
+				// UDP socket; it confirms this test echo path, not a public
+				// destination and not a TUN write.
+				echo := func(payload []byte) error {
+					return sendExitEcho(rs, payload, af.Tag, r.Prev, conn.WriteToUDP)
+				}
+				res, err := rs.handleExitForward(af, exitForwardConfig{
+					quota:    quotaFwd,
+					writer:   exitWriter,
+					drop:     *dropForward,
+					echo:     echo,
+					frameLen: frameLen,
+					onDelivered: func(d exitForwardResult) {
+						// Exit forward confirmation point: only after the full
+						// TUN write (or non-TUN echo send) succeeded do the L2
+						// receiver Accept/receipt, exit usage claim counters and
+						// quota commit advance. The receipt/ack confirms only a
+						// local TUN write, never public-destination delivery.
+						exitBytes.Add(d.WireBytes)
+						exitPackets.Add(1)
+						rs.stats.recordData(true, false, d.PlainBytes, int(d.WireBytes), frameLen)
+					},
+				})
 				if err != nil {
 					log.Printf("relay pos=%d drop exit data seq=%d: %v", r.Position, af.Seq, err)
 					continue
 				}
-				sendBatches(remote, batches, keys.revOut, keys.outRev)
-				if !fresh {
-					continue
+				if res.Delivered {
+					rs.setPeer(rs.inFwdRecv, remote)
 				}
-				wireBytes := int64(len(af.Inner))
-				// Claim and forward batches use the same wire-byte metric:
-				// one settled byte is one ciphertext byte accepted on L2.
-				exitBytes.Add(wireBytes)
-				exitPackets.Add(1)
-				// AcceptedIPForward counts decrypted plaintext IP bytes, not
-				// wire bytes. Egress is only the local TUN write result and is
-				// counted after the write, never as proof of delivery.
-				pkt := payload
-				if len(pkt) >= 20 && pkt[0]>>4 == 4 {
-					n := int(binary.BigEndian.Uint16(pkt[2:4]))
-					if n >= 20 && n <= len(pkt) {
-						pkt = pkt[:n]
-					}
+				sendBatches(remote, res.Batches, keys.revOut, keys.outRev)
+				if res.Dropped {
+					log.Printf("relay pos=%d drop-forward seq=%d: not written to TUN and not confirmed", r.Position, af.Seq)
 				}
-				// Record the plaintext IP bytes and the exact AEAD expansion
-				// before any TUN write. len(af.Inner)-len(payload) is the real
-				// per-frame session overhead, not a formula.
-				rs.stats.recordData(true, false, len(pkt), len(af.Inner), frameLen)
-				if exitMeter != nil {
-					if err := exitMeter.AddAcceptedIPForward(len(pkt)); err != nil {
-						log.Printf("relay pos=%d exit meter accepted forward: %v", r.Position, err)
-					}
-				}
-				if tunDev != nil {
-					n, werr := tunDev.Write(pkt)
-					if exitMeter != nil {
-						if err := exitMeter.RecordEgress(n, werr); err != nil {
-							log.Printf("relay pos=%d exit meter egress: %v", r.Position, err)
-						}
-					}
-					continue
-				}
-				// No exit TUN: echo the plaintext so the non-TUN client mode
-				// can still exercise the same single-layer path. The echo is
-				// reverse session data and gets its own reverse sequence.
-				enc, seq, err := rs.sealReverse(payload, frame.TypeReply, af.Tag)
-				if err != nil {
-					continue
-				}
-				out, err := encodePaddedFrame(rs.pad, enc, frame.TypeReply, af.Tag, seq, keys.revOut, keys.outRev)
-				if err != nil {
-					continue
-				}
-				rs.stats.recordData(false, true, len(payload), len(enc), len(out))
-				send(conn, out, r.Prev)
 				continue
 			}
 
-			batches, fresh, err := rs.acceptData(af, remote)
+			batches, fresh, err := rs.acceptForwardWithQuota(af, remote, quotaFwd)
 			if err != nil {
 				log.Printf("relay pos=%d drop data seq=%d: %v", r.Position, af.Seq, err)
 				continue
@@ -639,7 +1122,7 @@ func relay(args []string) {
 			// Reverse data arrives from the downstream neighbor on the reverse
 			// direction of the downstream link. It is metered here before being
 			// re-MACed with the reverse key of the upstream link.
-			batches, fresh, err := rs.acceptReverseData(af, remote)
+			batches, fresh, err := rs.acceptReverseWithQuota(af, remote, quotaRev)
 			if err != nil {
 				log.Printf("relay pos=%d drop reverse data seq=%d: %v", r.Position, af.Seq, err)
 				continue
@@ -768,8 +1251,61 @@ func send(conn *net.UDPConn, b []byte, addr string) {
 	conn.WriteToUDP(b, a)
 }
 
+// sendExitEcho performs the production non-TUN Exit echo send for one forward
+// payload. It returns nil only after the complete echo frame was built and
+// writeToUDP reported a complete write (err == nil and n == len(out)).
+//
+// sealReverse allocates/records the reverse sender sequence before the UDP
+// write, so a failed echo send can leave a pending reverse sender ledger entry;
+// this function preserves that existing protocol behavior rather than rolling
+// the reverse sequence back.
+func sendExitEcho(rs *relaySession, payload []byte, tag uint64, prev string, writeToUDP func([]byte, *net.UDPAddr) (int, error)) error {
+	enc, seq, err := rs.sealReverse(payload, frame.TypeReply, tag)
+	if err != nil {
+		return err
+	}
+	out, err := encodePaddedFrame(rs.pad, enc, frame.TypeReply, tag, seq, rs.keys.revOut, rs.keys.outRev)
+	if err != nil {
+		return err
+	}
+	addr, err := net.ResolveUDPAddr("udp", prev)
+	if err != nil {
+		return err
+	}
+	wn, err := writeToUDP(out, addr)
+	if err != nil {
+		return err
+	}
+	if wn != len(out) {
+		return fmt.Errorf("short UDP echo write: wrote %d of %d bytes", wn, len(out))
+	}
+	rs.stats.recordData(false, true, len(payload), len(enc), len(out))
+	return nil
+}
+
 // writeUsageJSON replaces path atomically (temp file + rename) so a reader can
 // never observe a half-written signed grant/claim while a periodic writer runs.
+// signNodeClaim builds the relay's own usage claim. The relay signs with the
+// receipt key it already owns; Node and ReceiptPub are its self-certifying
+// receipt public key, so the claim cannot be confused with the client key.
+func signNodeClaim(session string, epoch int64, receiptPub []byte, key linkmeter.Key, link, direction, grantHash string, bytes, packets int64) usage.Claim {
+	claim := usage.Claim{
+		Version:    usage.ClaimSchemaVersion,
+		Session:    session,
+		Node:       hex.EncodeToString(receiptPub),
+		Link:       link,
+		Direction:  direction,
+		Epoch:      epoch,
+		Bytes:      bytes,
+		Packets:    packets,
+		GrantHash:  grantHash,
+		ReceiptPub: append([]byte(nil), receiptPub...),
+		Pub:        append([]byte(nil), key.Pub...),
+	}
+	usage.SignClaim(&claim, key.Priv)
+	return claim
+}
+
 func writeUsageJSON(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -885,11 +1421,21 @@ func client(args []string) {
 	usageSession := fs.String("usage-session", "matrix", "usage session id")
 	usageEpoch := fs.Int64("usage-epoch", 1, "usage epoch")
 	usageClient := fs.String("usage-client", "client", "client label in grants")
+	usageBudget := fs.String("usage-budget", "client-budget", "budget subject bound into grants")
+	grantPrice := fs.Int64("grant-price", 1, "per-byte price in the legacy exit grant")
+	grantTTL := fs.Duration("grant-ttl", time.Hour, "legacy exit grant expiry from now")
 	usageInterval := fs.Duration("usage-interval", 200*time.Millisecond, "grant refresh interval")
 	usageKeyHex := fs.String("usage-key", "", "optional Ed25519 usage private key (hex seed or private key)")
+	auditCandidatesOut := fs.String("audit-candidates-out", "", "client-side randomized-audit candidate JSON output (TUN mode)")
+	auditCommitmentOut := fs.String("audit-commitment-out", "", "signed sampling commitment JSON output (TUN mode)")
+	auditTier := fs.String("audit-tier", "basic", "audit service tier: basic|standard|high_assurance")
+	auditIdle := fs.Duration("audit-idle", 2*time.Second, "TCP idle window before classifying NO_RESPONSE")
+	requiredTier := fs.String("required-tier", "", "require the exit to advertise at least this service tier")
+	admissionStatusFile := fs.String("admission-status-file", "", "JSON map of node/operator id -> NORMAL|WATCH|RESTRICTED|SUSPENDED|SLASHED")
 	session := fs.String("session", "matrix", "metering session shared by all links")
 	flow := fs.String("flow", "", "logical flow id (default: same as session)")
 	receiptOut := fs.String("receipt-out", "", "verified L0 forward batch ledger (JSONL)")
+	halfOut := fs.String("half-out", "", "receiver-signed half receipts for L0 reverse (JSONL)")
 	batchFrames := fs.Int("batch-frames", linkmeter.MaxBatchFrames, "close a batch after this many accepted frames")
 	batchInterval := fs.Duration("batch-interval", linkmeter.DefaultMaxBatchInterval, "close a low-traffic batch after this interval")
 	sessionWait := fs.Duration("session-wait", 750*time.Millisecond, "wait for one session-ack before retrying session-init")
@@ -911,6 +1457,13 @@ func client(args []string) {
 	c, err := matrix.ReadClient(*file)
 	if err != nil {
 		log.Fatal(err)
+	}
+	admissionStatus, err := loadAdmissionStatus(*admissionStatusFile)
+	if err != nil {
+		log.Fatalf("client admission: %v", err)
+	}
+	if err := checkExitAdmission(c, *requiredTier, admissionStatus); err != nil {
+		log.Fatalf("client admission: %v", err)
 	}
 	// The client derives the two L0 keys from ECDH with position 0's published
 	// X25519 public key. It never learns any other hop's key or address.
@@ -980,6 +1533,12 @@ func client(args []string) {
 	}, clientKey, c.EntryReceiptPub, sessObj, cfg)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *halfOut != "" {
+		if err := revRecv.OpenHalfLedger(*halfOut); err != nil {
+			log.Fatalf("matrix client half ledger: %v", err)
+		}
+		defer revRecv.Close()
 	}
 	fmt.Printf("matrix client forward receipt_send_link=%s receipt_out=%q\n", sender.LinkID(), *receiptOut)
 	fmt.Printf("matrix client reverse receive_link=%s\n", revRecv.LinkID())
@@ -1055,6 +1614,8 @@ func client(args []string) {
 	var tunDev *tun.Native
 	var usageBytes, usagePackets atomic.Int64
 	var finalGrant func()
+	var auditTracker *flowTracker
+	var finalAudit func()
 	if *tunMode {
 		tunDev, err = tun.Open(c.TUNName)
 		if err != nil {
@@ -1065,24 +1626,63 @@ func client(args []string) {
 			log.Fatal(err)
 		}
 		fmt.Printf("matrix client TUN %s ip=%s (single layer to exit)\n", tunDev.Name(), c.TUNIP)
+		// Client-side randomized audit is opt-in. It observes the same TUN
+		// packets the data plane already forwards; it never delays forwarding
+		// and never sends anything to the Exit.
+		if *auditCandidatesOut != "" || *auditCommitmentOut != "" {
+			if *auditCandidatesOut == "" || *auditCommitmentOut == "" {
+				log.Fatal("client audit: set both -audit-candidates-out and -audit-commitment-out")
+			}
+			if *usageKeyHex == "" {
+				log.Fatal("client audit: -usage-key is required to sign the sampling commitment")
+			}
+			_, auditPriv, err := usageEd25519(*usageKeyHex)
+			if err != nil {
+				log.Fatalf("client audit key: %v", err)
+			}
+			auditTracker = newFlowTracker(*session, *usageClient, auditNodeID(c), *usageEpoch)
+			finalAudit = func() {
+				if err := auditTracker.WriteOutputs(*auditCandidatesOut, *auditCommitmentOut, *auditTier, auditPriv, time.Now(), *auditIdle); err != nil {
+					log.Printf("matrix client audit: %v", err)
+				}
+			}
+		}
 		if *usageOut != "" {
 			grantPub, grantPriv, err := usageEd25519(*usageKeyHex)
 			if err != nil {
 				log.Fatal(err)
 			}
-			// The grant names the exit by the same hex string the exit
-			// derives from its X25519 private key.
-			node := hex.EncodeToString(c.ExitPub)
+			// The legacy dynamic grant names the exit by the same canonical
+			// Ed25519 receipt-pub node id used by grants, claims and reports.
+			if len(c.ExitReceiptPub) != ed25519.PublicKeySize {
+				log.Fatal("matrix client usage grant: runtime file lacks exit_receipt_pub; re-run resolve")
+			}
+			node := hex.EncodeToString(c.ExitReceiptPub)
+			exitLink := linkmeter.LinkID(*usageSession, 2)
+			nonceBytes := make([]byte, 16)
+			if _, err := rand.Read(nonceBytes); err != nil {
+				log.Fatalf("usage grant nonce: %v", err)
+			}
+			grantNonce := hex.EncodeToString(nonceBytes)
+			grantExpiry := time.Now().Add(*grantTTL).Unix()
 			writeGrant := func() error {
 				grant := usage.Grant{
-					Session:    *usageSession,
-					Client:     *usageClient,
-					Node:       node,
-					Epoch:      *usageEpoch,
-					Bytes:      usageBytes.Load(),
-					Packets:    usagePackets.Load(),
-					ReceiptPub: c.ReceiptPub,
-					Pub:        grantPub,
+					Version:       usage.GrantSchemaVersion,
+					GrantVersion:  1,
+					Session:       *usageSession,
+					Client:        *usageClient,
+					BudgetSubject: *usageBudget,
+					Node:          node,
+					Link:          exitLink,
+					Direction:     usage.DirectionForward,
+					Epoch:         *usageEpoch,
+					MaxBytes:      usageBytes.Load(),
+					MaxPackets:    usagePackets.Load(),
+					Price:         *grantPrice,
+					Expiry:        grantExpiry,
+					Nonce:         grantNonce,
+					ReceiptPub:    c.ReceiptPub,
+					Pub:           grantPub,
 				}
 				usage.SignGrant(&grant, grantPriv)
 				return writeUsageJSON(*usageOut, grant)
@@ -1202,6 +1802,9 @@ func client(args []string) {
 				}
 				clientStats.recordData(false, false, len(plain), len(af.Inner), len(frameBytes))
 				if tunDev != nil {
+					if auditTracker != nil && len(plain) > 0 {
+						auditTracker.ObserveReverse(plain, time.Now())
+					}
 					tunDev.Write(plain)
 				} else {
 					replies.Add(1)
@@ -1303,6 +1906,9 @@ func client(args []string) {
 		// read loop alive for any final retransmission query.
 		sendBatchReceipts(revRecv.FlushAll())
 		time.Sleep(200 * time.Millisecond)
+		if err := revRecv.Close(); err != nil {
+			log.Printf("matrix client half ledger close: %v", err)
+		}
 		st := sender.Status()
 		fmt.Println(formatSenderStatus("matrix client", st))
 		rc := revRecv.Counters()
@@ -1326,6 +1932,9 @@ func client(args []string) {
 		if finalGrant != nil {
 			finalGrant()
 		}
+		if finalAudit != nil {
+			finalAudit()
+		}
 	}
 	runShutdown := func() { shutdownOnce.Do(shutdown) }
 
@@ -1345,7 +1954,11 @@ func client(args []string) {
 			close(watchDone)
 			os.Exit(0)
 		}()
-		buf := make([]byte, c.MTU)
+		mtu := c.MTU
+		if mtu <= 0 {
+			mtu = 1500
+		}
+		buf := make([]byte, mtu)
 		for {
 			nn, err := tunDev.Read(buf)
 			if err != nil {
@@ -1353,6 +1966,9 @@ func client(args []string) {
 			}
 			if nn == 0 {
 				continue
+			}
+			if auditTracker != nil {
+				auditTracker.ObserveForward(buf[:nn], time.Now())
 			}
 			// The session nonce is the same L0 sequence number the linkmeter
 			// sender allocates, so one key never sees a reused nonce. No
@@ -1450,11 +2066,15 @@ func initParticipant(args []string) {
 	asName := fs.String("as", "AS0", "public relay AS label (relays only; selections require distinct AS within a path)")
 	online := fs.Bool("online", true, "public relay online flag (relays only)")
 	stake := fs.Uint64("stake", 1000, "public relay stake (relays only)")
+	tier := fs.String("tier", "basic", "public advertised service tier: basic|standard|high_assurance (relays only)")
+	operatorID := fs.String("operator-id", "", "public stable-ish operator id for audit/admission (relays only; empty = per-epoch key only)")
 	maxPaths := fs.Int("max-paths", 8, "public max concurrent paths per epoch (0 = no path capacity)")
 	maxBytes := fs.Uint64("max-bytes", 0, "public max admitted wire bytes per epoch (0 = no byte capacity)")
 	price := fs.Uint64("price", 0, "public opaque relay price unit (0 = free)")
 	dhtBootstrap := fs.String("dht", "", "DHT bootstrap; submit under a random token")
 	dkgFile := fs.String("dkg", "", "Scheme C DKG file; encrypt the submitted public key")
+	privateMode := fs.Bool("private", false, "Stage P1 private-routing mode: clients upload only encrypted subc: (no plaintext rcpt:); relays emit RelayDescriptor instead of unsigned DHT meta:/rcpt:")
+	gateway := fs.String("gateway", "", "optional TLS+ECH gateway listen address advertised in RelayDescriptor (-private relay mode)")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist", "output directory")
 	fs.Parse(args)
 	if *label == "" {
@@ -1462,6 +2082,9 @@ func initParticipant(args []string) {
 	}
 	if *maxPaths < 0 {
 		log.Fatal("init: -max-paths must be >= 0")
+	}
+	if torpath.TierRank(*tier) < 0 {
+		log.Fatalf("init: unknown -tier %q", *tier)
 	}
 	p, err := setup.New(*label, *kind, *ip, *tunIP)
 	if err != nil {
@@ -1472,8 +2095,9 @@ func initParticipant(args []string) {
 	// pub-*.json and DHT meta:<pub>) so publish can filter without changing the
 	// threshold ciphertext format.
 	p.Meta = setup.RelayMeta{
-		AS: *asName, Online: *online, Stake: *stake,
-		MaxPaths: *maxPaths, MaxBytes: *maxBytes, Price: *price,
+		AS: *asName, Online: *online, Stake: *stake, Tier: *tier,
+		OperatorID: *operatorID,
+		MaxPaths:   *maxPaths, MaxBytes: *maxBytes, Price: *price,
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
 		log.Fatal(err)
@@ -1485,6 +2109,64 @@ func initParticipant(args []string) {
 	b, _ := json.MarshalIndent(pub, "", "  ")
 	if err := os.WriteFile(filepath.Join(*out, "pub-"+*label+".json"), b, 0o644); err != nil {
 		log.Fatal(err)
+	}
+	if *privateMode {
+		if *kind == "relay" {
+			desc := privroute.RelayDescriptor{
+				Pub:        p.Pub(),
+				ReceiptPub: p.ReceiptPub(),
+				Addr:       *ip,
+				Gateway:    *gateway,
+				AS:         p.Meta.AS,
+				OperatorID: p.Meta.OperatorID,
+				Tier:       p.Meta.Tier,
+				Stake:      p.Meta.Stake,
+				MaxPaths:   p.Meta.MaxPaths,
+				MaxBytes:   p.Meta.MaxBytes,
+				Price:      p.Meta.Price,
+				Status:     torpath.StatusNormal,
+			}
+			db, err := json.MarshalIndent(desc, "", "  ")
+			if err != nil {
+				log.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(*out, "desc-"+*label+".json"), db, 0o644); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Printf("init -private label=%s kind=relay: wrote descriptor desc-%s.json (no unsigned DHT meta:/rcpt: published)\n", *label, *label)
+		} else if *dhtBootstrap != "" {
+			if *dkgFile == "" {
+				log.Fatal("init -private -kind client: -dkg is required to encrypt client submission")
+			}
+			d, err := threshold.LoadPublicDKG(*dkgFile, threshold.NewSuite())
+			if err != nil {
+				log.Fatal(err)
+			}
+			sub, err := threshold.EncryptSubmission(threshold.NewSuite(), d.PublicKey, p.Pub())
+			if err != nil {
+				log.Fatal(err)
+			}
+			raw, err := sub.MarshalBinary()
+			if err != nil {
+				log.Fatal(err)
+			}
+			token := make([]byte, 32)
+			if _, err := rand.Read(token); err != nil {
+				log.Fatal(err)
+			}
+			tok := hex.EncodeToString(token)
+			tokenFile := filepath.Join(*out, "token-c-"+tok[:16]+".hex")
+			if err := os.WriteFile(tokenFile, []byte(tok), 0o644); err != nil {
+				log.Fatal(err)
+			}
+			if err := dhtPut("subc:"+tok, raw, *dhtBootstrap); err != nil {
+				log.Fatalf("dht subc: %v", err)
+			}
+			fmt.Printf("init -private label=%s kind=client: encrypted submission in DHT under random token (no plaintext rcpt: published)\n", *label)
+		}
+		fmt.Printf("init label=%s kind=%s pub=%x receipt_pub=%x as=%q online=%v stake=%d max_paths=%d max_bytes=%d price=%d\n",
+			*label, *kind, p.Pub(), p.ReceiptPub(), p.Meta.AS, p.Meta.Online, p.Meta.Stake, p.Meta.MaxPaths, p.Meta.MaxBytes, p.Meta.Price)
+		return
 	}
 	if *dhtBootstrap != "" {
 		token := make([]byte, 32)
@@ -1529,14 +2211,16 @@ func initParticipant(args []string) {
 			log.Fatalf("dht receipt pub: %v", err)
 		}
 		// Relay selection metadata is plaintext public metadata for the same
-		// key. It necessarily links the temporary key to an AS/stake/capacity
-		// fingerprint; see setup.RelayMeta.
-		metaJSON, err := relayMetaRecord(p)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if err := dhtPut("meta:"+hex.EncodeToString(p.Pub()), metaJSON, *dhtBootstrap); err != nil {
-			log.Fatalf("dht relay meta: %v", err)
+		// key (relays only). It necessarily links the temporary key to an
+		// AS/stake/capacity fingerprint; see setup.RelayMeta.
+		if *kind == "relay" {
+			metaJSON, err := relayMetaRecord(p)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if err := dhtPut("meta:"+hex.EncodeToString(p.Pub()), metaJSON, *dhtBootstrap); err != nil {
+				log.Fatalf("dht relay meta: %v", err)
+			}
 		}
 		fmt.Printf("init label=%s kind=%s: submission in DHT under random token; receipt pub and relay metadata are public\n", *label, *kind)
 	}
@@ -1611,14 +2295,21 @@ func publish(args []string) {
 	dkgFile := fs.String("dkg", "", "Scheme C public DKG file (never a share file)")
 	as0 := fs.String("as0", "http://127.0.0.1:17180", "Scheme C first AS partial-decryption URL")
 	as1 := fs.String("as1", "http://127.0.0.1:17181", "Scheme C second AS partial-decryption URL")
+	asToken := fs.String("as-token", "", "optional shared bearer token for AS POST /partial")
+	asTokenFile := fs.String("as-token-file", "", "optional file containing bearer token for AS POST /partial")
 	asTimeout := fs.Duration("as-timeout", 10*time.Second, "timeout per AS HTTP request")
 	publication := fs.String("publication", "", "public evidence bundle output (default: <matrix dir>/publication.json)")
 	minStake := fs.Uint64("min-stake", torpath.DefaultMinStake, "minimum public relay stake for selection")
 	reuseCap := fs.Int("reuse-cap", torpath.DefaultReuseCap, "max rows a relay may appear in this epoch")
+	requiredTier := fs.String("required-tier", "", "minimum advertised service tier for every relay in the matrix")
+	statusFile := fs.String("status-file", "", "optional JSON map of relay pub -> NORMAL/WATCH/RESTRICTED/...; restricted relays are excluded before selection")
 	out := fs.String("out", "/tmp/dvpn-matrix-dist/matrix.json", "matrix output")
 	fs.Parse(args)
 	if *reuseCap <= 0 {
 		log.Fatalf("publish: -reuse-cap must be positive, got %d", *reuseCap)
+	}
+	if *requiredTier != "" && torpath.TierRank(*requiredTier) < 0 {
+		log.Fatalf("publish: unknown -required-tier %q", *requiredTier)
 	}
 	// The former central path read XOR share files and generated AS nodes in
 	// process. Both are gone: a publisher is only a shuffle prover/combiner and
@@ -1632,8 +2323,17 @@ func publish(args []string) {
 	if *tokensArg != "" {
 		log.Printf("publish: -tokens is retired for Scheme C; using token-*.hex in -dir")
 	}
+	token := strings.TrimSpace(*asToken)
+	if *asTokenFile != "" {
+		b, err := os.ReadFile(*asTokenFile)
+		if err != nil {
+			log.Fatalf("publish: read -as-token-file: %v", err)
+		}
+		token = strings.TrimSpace(string(b))
+	}
 	if err := publishSchemeC(*dir, *dhtBootstrap, *dkgFile, *out, *publication, []string{*as0, *as1}, *asTimeout,
-		publishOptions{MinStake: *minStake, ReuseCap: *reuseCap}); err != nil {
+		publishOptions{MinStake: *minStake, ReuseCap: *reuseCap,
+			RequiredTier: *requiredTier, StatusFile: *statusFile, ASToken: token}); err != nil {
 		log.Fatal(err)
 	}
 }

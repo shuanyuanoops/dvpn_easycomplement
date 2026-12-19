@@ -2,8 +2,10 @@ package linkmeter
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -34,6 +36,17 @@ type Receiver struct {
 	seenDigest map[uint64][32]byte
 	counter    uint64
 	counters   Counters
+
+	// halfPath/halfFile are the optional receiver-only half-signed ledger. Every
+	// closed batch is appended here as one JSONL line carrying this receiver's
+	// Signature and NO sender countersignature. That is exactly what lets a
+	// reader tell UNCOUNTERSIGNED (a receiver-signed half receipt exists) from
+	// MISSING_RECEIVER (no receiver signature exists anywhere). halfErr keeps
+	// the first best-effort write failure for HalfLedgerError, because
+	// closeLocked must still return a receipt when the disk is unhappy.
+	halfPath string
+	halfFile *os.File
+	halfErr  error
 }
 
 type batchBuilder struct {
@@ -82,6 +95,65 @@ func (r *Receiver) SetClock(now func() time.Time) {
 	if now != nil {
 		r.now = now
 	}
+}
+
+// OpenHalfLedger starts writing every closed batch to path as one JSONL line
+// and truncates any previous content. Each line is the receiver-signed
+// BatchReceipt exactly as closeLocked produced it, so Signature is set and
+// SenderSignature is empty. An empty path disables (and closes) the ledger.
+//
+// The half ledger is the receiver's own copy of what it attested. Persisting it
+// is what lets settlement tell a batch the sender never countersigned
+// (UNCOUNTERSIGNED) from a batch the receiver never signed at all
+// (MISSING_RECEIVER), instead of treating both as one missing-evidence case.
+func (r *Receiver) OpenHalfLedger(path string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.halfFile != nil {
+		f, old := r.halfFile, r.halfPath
+		r.halfFile, r.halfPath = nil, ""
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("linkmeter: close previous half-signed batch ledger %q: %w", old, err)
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("linkmeter: open half-signed batch ledger %q: %w", path, err)
+	}
+	r.halfPath = path
+	r.halfFile = f
+	r.halfErr = nil
+	return nil
+}
+
+// Close closes the half-signed ledger if one is open. It is safe to call more
+// than once and when no ledger was opened. The in-memory closed-batch cache is
+// left intact because it is the retransmission source, not disk state.
+func (r *Receiver) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, path := r.halfFile, r.halfPath
+	r.halfFile, r.halfPath = nil, ""
+	if f == nil {
+		return nil
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("linkmeter: close half-signed batch ledger %q: %w", path, err)
+	}
+	return nil
+}
+
+// HalfLedgerError returns the first best-effort half-ledger write failure, or
+// nil when every closed batch reached the file. A write failure never blocks
+// closeLocked: the receipt stays in the in-memory cache so a BatchQuery can
+// still repair it, but that batch is absent from the half ledger.
+func (r *Receiver) HalfLedgerError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.halfErr
 }
 
 // Spec returns the directed link identity.
@@ -333,8 +405,18 @@ func (r *Receiver) closeLocked(b *batchBuilder, now time.Time) BatchReceipt {
 	// SignBatchReceipt validates the receipt before signing. A construction bug
 	// would leave Signature empty; Accept returns that receipt and the sender
 	// rejects it rather than silently counting it.
+	signed := true
 	if err := SignBatchReceipt(&rec, r.key.Priv); err != nil {
 		rec.Signature = nil
+		signed = false
+	}
+	// Persist the receiver's half of the record before the batch is cached. A
+	// line is written only for a fully signed receipt, never for a malformed or
+	// unsigned one, and one line per close is the whole contract. A write error
+	// is kept for HalfLedgerError instead of failing closeLocked, whose
+	// signature has to stay BatchReceipt.
+	if signed && r.halfFile != nil {
+		r.appendHalfLocked(rec)
 	}
 	for i := uint64(0); i < uint64(len(b.bitmap))*8; i++ {
 		if b.bitmap[i/8]&(1<<(i%8)) == 0 {
@@ -354,6 +436,24 @@ func (r *Receiver) closeLocked(b *batchBuilder, now time.Time) BatchReceipt {
 		_ = r.sess.RecordBatch(r.spec.Direction)
 	}
 	return rec
+}
+
+// appendHalfLocked appends the receiver-signed receipt as exactly one JSONL
+// line. The caller must hold r.mu and must have verified rec.Signature. The
+// stored line deliberately carries no SenderSignature: a half receipt means
+// "the receiver signed this accepted set, no sender countersigned it", and
+// writing anything else here would blur the UNCOUNTERSIGNED vs
+// MISSING_RECEIVER distinction the ledger exists to make.
+func (r *Receiver) appendHalfLocked(rec BatchReceipt) {
+	rec.SenderSignature = nil
+	line, err := json.Marshal(rec)
+	if err == nil {
+		line = append(line, '\n')
+		_, err = r.halfFile.Write(line)
+	}
+	if err != nil && r.halfErr == nil {
+		r.halfErr = fmt.Errorf("linkmeter: write half-signed batch ledger %q: %w", r.halfPath, err)
+	}
 }
 
 // Flush closes every open batch whose MaxBatchInterval has elapsed. The data

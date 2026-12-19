@@ -318,13 +318,22 @@ func main() {
 			return
 		}
 		g := usage.Grant{
-			Session: clientID,
-			Client:  *name,
-			Node:    string(path[2]),
-			Epoch:   *usageEpoch,
-			Bytes:   usageBytes.Load(),
-			Packets: usagePackets.Load(),
-			Pub:     usagePub,
+			Version:       usage.GrantSchemaVersion,
+			GrantVersion:  1,
+			Session:       clientID,
+			Client:        *name,
+			BudgetSubject: "legacy",
+			Node:          string(path[2]),
+			Link:          clientID + "/0",
+			Direction:     usage.DirectionForward,
+			Epoch:         *usageEpoch,
+			MaxBytes:      usageBytes.Load(),
+			MaxPackets:    usagePackets.Load(),
+			Price:         0,
+			Expiry:        time.Now().Add(time.Hour).Unix(),
+			Nonce:         "legacy",
+			ReceiptPub:    usagePub,
+			Pub:           usagePub,
 		}
 		usage.SignGrant(&g, usagePriv)
 		b, err := json.Marshal(g)

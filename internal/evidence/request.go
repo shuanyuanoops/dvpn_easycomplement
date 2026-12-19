@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -290,13 +291,20 @@ func (c *nonceCache) accept(nodeID, nonce string, now time.Time) bool {
 		if evict < 1 {
 			evict = 1
 		}
-		n := 0
-		for k := range c.seen {
-			delete(c.seen, k)
-			n++
-			if n >= evict {
-				break
-			}
+		type entry struct {
+			k  string
+			at time.Time
+		}
+		entries := make([]entry, 0, len(c.seen))
+		for k, at := range c.seen {
+			entries = append(entries, entry{k: k, at: at})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
+		if evict > len(entries) {
+			evict = len(entries)
+		}
+		for i := 0; i < evict; i++ {
+			delete(c.seen, entries[i].k)
 		}
 	}
 	c.seen[key] = now
