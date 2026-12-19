@@ -36,6 +36,7 @@ func (r *RelayNode) handleGrantInstallAck(raw []byte) {
 	if !ok {
 		return
 	}
+	st.reverseInstall.apply(payload)
 	select {
 	case st.installAckCh <- append([]byte(nil), payload...):
 	default:
@@ -120,6 +121,17 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		return
 	}
 	st.lastActive.Store(time.Now().UnixNano())
+	var phase byte
+	var parent string
+	if plain[0] == prepareVoucher || plain[0] == activateVoucher {
+		if !r.Meter.DoubleBuffer || len(plain) != 1+parentSize+2+blindvoucher.OrderBinarySize {
+			return
+		}
+		phase, parent, plain = plain[0], string(plain[1:1+parentSize]), plain[1+parentSize:]
+		if (plain[0] != voucherSubLink0 && plain[0] != voucherSubDownLink) || plain[1] != voucherFlagRenew {
+			return
+		}
+	}
 	subCmd := plain[0]
 
 	switch subCmd {
@@ -168,19 +180,33 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		}
 
 		cidHex := hex.EncodeToString(st.upCircID[:])
-		grant, err := r.Meter.EscrowRedeemer.RedeemVoucherForGrant(st.ctx, order, cidHex)
+		slot := 0
+		if phase != 0 {
+			st.standby[slot].mu.Lock()
+			defer st.standby[slot].mu.Unlock()
+		} else if renew && r.Meter.DoubleBuffer {
+			return
+		}
+		grant, err := r.voucherGrant(st, slot, phase, parent, order, cidHex)
 		if err != nil {
 			r.Stats.DroppedAuth.Add(1)
 			log.Printf("onion relay %s: link-0 voucher redeem failed: %v", r.Label, err)
 			return
 		}
-		if err := grant.VerifyEscrowBacking(r.Meter.EscrowPub); err != nil {
-			r.Stats.DroppedAuth.Add(1)
+		r.archiveGrant(grant)
+		if phase == prepareVoucher {
+			r.sendVoucherAckUpstream(st, grant, phase)
 			return
 		}
-		r.archiveGrant(grant)
 		r.flushReceiptBatch()
 
+		if st.streaming && renew && grant.Direction == onionmeter.DirectionReverse {
+			st.streamRev.Lock()
+			defer st.streamRev.Unlock() // install ACK precedes the first new data cell
+			if !r.drained(st, st.upRevSend, st.upAddr, st.upCircID, st.ctrlPadLen) {
+				return
+			}
+		}
 		var closingAck *onionmeter.LinkReceipt
 		var startWorker bool
 		var workerQ chan []byte
@@ -254,7 +280,7 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		if closingAck != nil {
 			r.sendMeterAck(st.upAddr, st.upCircID, closingAck, st.ctrlPadLen)
 		}
-		r.sendVoucherAckUpstream(st, grant)
+		r.sendVoucherAckUpstream(st, grant, phase)
 
 	case voucherSubDownLink:
 		// Terminal at Entry (Link 1) or Middle (Link 2): redeem client blind
@@ -299,17 +325,27 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		}
 
 		cidHex := hex.EncodeToString(downCircID[:])
-		grant, err := r.Meter.EscrowRedeemer.RedeemVoucherForGrant(st.ctx, order, cidHex)
+		slot := 1
+		if order.Auth.Direction == onionmeter.DirectionReverse {
+			slot = 2
+		}
+		if phase != 0 {
+			st.standby[slot].mu.Lock()
+			defer st.standby[slot].mu.Unlock()
+		} else if renew && r.Meter.DoubleBuffer {
+			return
+		}
+		grant, err := r.voucherGrant(st, slot, phase, parent, order, cidHex)
 		if err != nil {
 			r.Stats.DroppedAuth.Add(1)
 			log.Printf("onion relay %s: down-link voucher redeem failed: %v", r.Label, err)
 			return
 		}
-		if err := grant.VerifyEscrowBacking(r.Meter.EscrowPub); err != nil {
-			r.Stats.DroppedAuth.Add(1)
+		r.archiveGrant(grant)
+		if phase == prepareVoucher {
+			r.sendVoucherAckUpstream(st, grant, phase)
 			return
 		}
-		r.archiveGrant(grant)
 		r.flushReceiptBatch()
 
 		if !renew {
@@ -408,6 +444,38 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 			if cerr != nil {
 				return
 			}
+			if st.streaming {
+				if grant.Direction == onionmeter.DirectionForward {
+					st.streamFwd.Lock()
+					defer st.streamFwd.Unlock()
+					if !r.drained(st, st.downFwdSend, downAddr, downCircID, 0) {
+						return
+					}
+				} else {
+					st.streamInstall.Lock()
+					defer st.streamInstall.Unlock()
+					if phase == activateVoucher {
+						if err := armFullReceiver(st.downRevRecv, grant, r.Meter.EscrowPub, func(a *onionmeter.LinkReceipt) { r.sendMeterAck(downAddr, downCircID, a, 0) }); err != nil {
+							return
+						}
+					}
+					st.reverseInstall.set(func(payload []byte) {
+						kind, status, h, other, err := decodeAndVerifyGrantInstallAck(downCircID, desc.ReceiptPub, payload)
+						if err != nil || status != installAckStatusOK || kind != installAckKindRenew || !strings.EqualFold(h, grant.GrantHash) || other != "" {
+							return
+						}
+						st.meterMu.RLock()
+						rm := st.downRevRecv
+						st.meterMu.RUnlock()
+						if rm != nil {
+							if ack, err := rm.RenewGrant(grant, r.Meter.EscrowPub); err == nil && ack != nil {
+								r.sendMeterAck(downAddr, downCircID, ack, 0)
+							}
+						}
+					})
+					defer st.reverseInstall.set(nil)
+				}
+			}
 			if err := r.sendAndWaitInstallAck(st, downAddr, downCircID, rcell, desc.ReceiptPub, installAckKindRenew, grant.GrantHash, ""); err != nil {
 				log.Printf("onion relay %s: downstream GrantRenew install failed (keeping old Grant): %v", r.Label, err)
 				return
@@ -431,14 +499,17 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 			}
 		}
 
-		r.sendVoucherAckUpstream(st, grant)
+		r.sendVoucherAckUpstream(st, grant, phase)
 	}
 }
 
-func (r *RelayNode) sendVoucherAckUpstream(st *circuitHop, grant *onionmeter.LinkGrant) {
+func (r *RelayNode) sendVoucherAckUpstream(st *circuitHop, grant *onionmeter.LinkGrant, phase byte) {
 	gBin, err := grant.MarshalBinary()
 	if err != nil {
 		return
+	}
+	if phase != 0 {
+		gBin = append([]byte{phase}, gBin...)
 	}
 	wrapped, err := sealControl(&st.keys.RevKey, st.hop, dirReverse, gBin)
 	if err != nil {
@@ -534,6 +605,13 @@ func (r *RelayNode) handleGrantRenew(raw []byte) {
 		}
 	case onionmeter.DirectionReverse:
 		if upSend != nil {
+			if st.streaming {
+				st.streamRev.Lock()
+				defer st.streamRev.Unlock()
+				if !r.drained(st, upSend, st.upAddr, st.upCircID, st.ctrlPadLen) {
+					return
+				}
+			}
 			if _, rerr := upSend.RenewGrant(grant, r.Meter.EscrowPub); rerr != nil {
 				if errors.Is(rerr, onionmeter.ErrRetiringSlotsFull) {
 					r.sendMeterFlushProbe(st.upAddr, st.upCircID, "", st.ctrlPadLen)
@@ -908,6 +986,10 @@ func (c *ClientCircuit) RenewLinkGrant(hop int, dir string, entry *blindvoucher.
 	if err != nil {
 		return nil, err
 	}
+	return c.finishFlowControl(hop, dir, grant)
+}
+
+func (c *ClientCircuit) finishFlowControl(hop int, dir string, grant *onionmeter.LinkGrant) (*onionmeter.LinkGrant, error) {
 	// When Link 1 FORWARD (Entry -> Middle) is renewed with a fresh Escrow Grant,
 	// reliably install a matching Link 0 FORWARD flow-control Grant on Entry
 	// BEFORE switching c.fwdSend (D-2).
@@ -957,9 +1039,15 @@ func (c *ClientCircuit) persistWalletLocked() error {
 }
 
 func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.WalletEntry, renew bool) (*onionmeter.LinkGrant, error) {
+	return c.fundOrPrepare(hop, dir, entry, renew, nil)
+}
+
+func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.WalletEntry, renew bool, staged *preparedGrant) (*onionmeter.LinkGrant, error) {
 	c.fundMu.Lock()
 	defer c.fundMu.Unlock()
-
+	if staged != nil && (!renew || !c.meterCfg.DoubleBuffer || len(staged.parent) != parentSize) {
+		return nil, errStandby
+	}
 	if hop < 0 || hop > 2 {
 		return nil, fmt.Errorf("onioncircuit: invalid link hop %d (want 0..2)", hop)
 	}
@@ -1032,31 +1120,119 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 		return nil, fmt.Errorf("onioncircuit: persist wallet pending (aborting send; recover via journal): %w", werr)
 	}
 
+	phase, parent := byte(0), ""
+	if staged != nil {
+		phase, parent = prepareVoucher, staged.parent
+	}
+	nullifier := entry.Voucher.Nullifier
+	request := func(op byte) (*onionmeter.LinkGrant, error) {
+		return c.exchangeVoucher(hop, dir, renew, op, parent, orderBin, nodePub, peerPub, nullifier)
+	}
+	grant, err := request(phase)
+	if err != nil {
+		return nil, err
+	}
+
+	// D-5 Commit Journal CONFIRMED -> Wallet Spent=true/Pending=false.
+	// Never swallow marshal, journal, or wallet persistence errors, and NEVER
+	// report local redemption success unless local persistence succeeded!
+	// If RecordConfirmed fails, Journal remains PENDING on disk (rolled back by
+	// RecordConfirmed) and entry stays Pending=true so ReconcilePending() can
+	// recover the exact remotely-minted Grant from Escrow.
+	// If RecordConfirmed succeeds but final Wallet save fails, keep entry.Spent=true
+	// in memory (preventing reuse in this process), return an explicit error, and
+	// let ReconcilePending() / SyncWallet() align Wallet from CONFIRMED Journal on restart.
+	gRaw, merr := json.Marshal(grant)
+	if merr != nil {
+		return nil, fmt.Errorf("onioncircuit: marshal confirmed grant (recoverable via journal/escrow): %w", merr)
+	}
+	if c.journal != nil {
+		if jerr := c.journal.RecordConfirmed(entry.Voucher.Nullifier, grant.GrantHash, gRaw); jerr != nil {
+			return nil, fmt.Errorf("onioncircuit: persist redemption journal confirmed (grant redeemed remotely; recoverable via journal/escrow): %w", jerr)
+		}
+	}
+	entry.Pending = false
+	entry.Spent = true
+	if werr := c.persistWalletLocked(); werr != nil {
+		return nil, fmt.Errorf("onioncircuit: persist wallet spent after journal confirmed (sync wallet from journal on restart): %w", werr)
+	}
+
+	c.grantsMu.Lock()
+	c.grants[grant.GrantHash] = grant.Clone()
+	c.grantsMu.Unlock()
+	c.fundedMu.Lock()
+	c.fundedGrants = append(c.fundedGrants, &ClientFundedGrant{
+		Hop:        hop,
+		Grant:      grant.Clone(),
+		RedeemPriv: append([]byte(nil), redeemPriv...),
+	})
+	c.fundedMu.Unlock()
+
+	if staged != nil {
+		staged.grant = grant
+		staged.activate = func() (*onionmeter.LinkGrant, error) {
+			installed, err := request(activateVoucher)
+			if err != nil {
+				return nil, err
+			}
+			if installed.GrantHash != grant.GrantHash {
+				return nil, errStandby
+			}
+			return c.finishFlowControl(hop, dir, installed)
+		}
+		return grant, nil
+	}
+	if hop == 0 && renew {
+		if dir == onionmeter.DirectionForward && c.fwdSend != nil {
+			if _, err := c.fwdSend.RenewGrant(grant, c.meterCfg.EscrowPub); err != nil {
+				return nil, err
+			}
+		} else if dir == onionmeter.DirectionReverse && c.revRecv != nil {
+			closingAck, err := c.revRecv.RenewGrant(grant, c.meterCfg.EscrowPub)
+			if err != nil {
+				return nil, err
+			}
+			if closingAck != nil {
+				c.sendMeterAck(closingAck)
+			}
+		}
+	}
+	return grant, nil
+}
+
+func (c *ClientCircuit) exchangeVoucher(hop int, dir string, renew bool, phase byte, parent string, orderBin []byte, nodePub, peerPub ed25519.PublicKey, nullifier string) (*onionmeter.LinkGrant, error) {
+	inbox := c.voucherAckCh
+	if phase == activateVoucher {
+		var release func()
+		inbox, release = c.activationReplies.listen(hop)
+		defer release()
+	}
 	var flags byte
 	if renew {
 		flags |= voucherFlagRenew
 	}
 	buildCell := func() ([]byte, error) {
 		var encOuter []byte
+		var err error
 		switch hop {
 		case 0:
 			plain := make([]byte, 2+len(orderBin))
 			plain[0] = voucherSubLink0
 			plain[1] = flags
 			copy(plain[2:], orderBin)
-			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, plain)
+			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, wrapPhase(phase, parent, plain))
 		case 1:
 			plain := make([]byte, 2+len(orderBin))
 			plain[0] = voucherSubDownLink
 			plain[1] = flags
 			copy(plain[2:], orderBin)
-			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, plain)
+			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, wrapPhase(phase, parent, plain))
 		case 2:
 			innerPlain := make([]byte, 2+len(orderBin))
 			innerPlain[0] = voucherSubDownLink
 			innerPlain[1] = flags
 			copy(innerPlain[2:], orderBin)
-			innerEnc, serr := sealControl(&c.Keys[1].FwdKey, 1, dirForward, innerPlain)
+			innerEnc, serr := sealControl(&c.Keys[1].FwdKey, 1, dirForward, wrapPhase(phase, parent, innerPlain))
 			if serr != nil {
 				return nil, serr
 			}
@@ -1087,6 +1263,12 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 		if oerr != nil {
 			return nil, oerr
 		}
+		if phase != 0 {
+			if len(grantBin) < 2 || grantBin[0] != phase {
+				return nil, errStandby
+			}
+			grantBin = grantBin[1:]
+		}
 		g, uerr := onionmeter.UnmarshalLinkGrantBinary(grantBin)
 		if uerr != nil {
 			return nil, uerr
@@ -1094,7 +1276,7 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 		if verr := g.VerifyEscrowBacking(c.meterCfg.EscrowPub); verr != nil {
 			return nil, verr
 		}
-		if !strings.EqualFold(g.VoucherNullifier, entry.Voucher.Nullifier) {
+		if !strings.EqualFold(g.VoucherNullifier, nullifier) {
 			return nil, errors.New("onioncircuit: CmdVoucherAck nullifier mismatch")
 		}
 		if g.Direction != dir || !bytes.Equal(g.NodePub, nodePub) || !bytes.Equal(g.PeerPub, peerPub) {
@@ -1103,6 +1285,17 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 		return g, nil
 	}
 
+	if phase != prepareVoucher && c.stream != nil && renew && hop == 0 && dir == onionmeter.DirectionReverse {
+		// Receive in transport order. Disk I/O remains on the funding worker.
+		c.reverseInstall.set(func(payload []byte) {
+			if g, err := unwrapAndVerifyAck(payload); err == nil {
+				if ack, err := c.revRecv.RenewGrant(g, c.meterCfg.EscrowPub); err == nil && ack != nil {
+					c.sendMeterAck(ack)
+				}
+			}
+		})
+		defer c.reverseInstall.set(nil)
+	}
 	// D-1 Reliable Retry Loop: retransmit identical orderBin on timeout until
 	// matching CmdVoucherAck arrives; Escrow returns the exact original Grant
 	// idempotently without double-locking or false double-spend!
@@ -1126,7 +1319,7 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 			timer := time.NewTimer(retryWait)
 			for grant == nil {
 				select {
-				case ackPayload := <-c.voucherAckCh:
+				case ackPayload := <-inbox:
 					if g, uerr := unwrapAndVerifyAck(ackPayload); uerr == nil {
 						grant = g
 					}
@@ -1182,55 +1375,5 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 		return nil, fmt.Errorf("onioncircuit: timeout waiting for CmdVoucherAck hop %d %s", hop, dir)
 	}
 
-	// D-5 Commit Journal CONFIRMED -> Wallet Spent=true/Pending=false.
-	// Never swallow marshal, journal, or wallet persistence errors, and NEVER
-	// report local redemption success unless local persistence succeeded!
-	// If RecordConfirmed fails, Journal remains PENDING on disk (rolled back by
-	// RecordConfirmed) and entry stays Pending=true so ReconcilePending() can
-	// recover the exact remotely-minted Grant from Escrow.
-	// If RecordConfirmed succeeds but final Wallet save fails, keep entry.Spent=true
-	// in memory (preventing reuse in this process), return an explicit error, and
-	// let ReconcilePending() / SyncWallet() align Wallet from CONFIRMED Journal on restart.
-	gRaw, merr := json.Marshal(grant)
-	if merr != nil {
-		return nil, fmt.Errorf("onioncircuit: marshal confirmed grant (recoverable via journal/escrow): %w", merr)
-	}
-	if c.journal != nil {
-		if jerr := c.journal.RecordConfirmed(entry.Voucher.Nullifier, grant.GrantHash, gRaw); jerr != nil {
-			return nil, fmt.Errorf("onioncircuit: persist redemption journal confirmed (grant redeemed remotely; recoverable via journal/escrow): %w", jerr)
-		}
-	}
-	entry.Pending = false
-	entry.Spent = true
-	if werr := c.persistWalletLocked(); werr != nil {
-		return nil, fmt.Errorf("onioncircuit: persist wallet spent after journal confirmed (sync wallet from journal on restart): %w", werr)
-	}
-
-	c.grantsMu.Lock()
-	c.grants[grant.GrantHash] = grant.Clone()
-	c.grantsMu.Unlock()
-	c.fundedMu.Lock()
-	c.fundedGrants = append(c.fundedGrants, &ClientFundedGrant{
-		Hop:        hop,
-		Grant:      grant.Clone(),
-		RedeemPriv: append([]byte(nil), redeemPriv...),
-	})
-	c.fundedMu.Unlock()
-
-	if hop == 0 && renew {
-		if dir == onionmeter.DirectionForward && c.fwdSend != nil {
-			if _, err := c.fwdSend.RenewGrant(grant, c.meterCfg.EscrowPub); err != nil {
-				return nil, err
-			}
-		} else if dir == onionmeter.DirectionReverse && c.revRecv != nil {
-			closingAck, err := c.revRecv.RenewGrant(grant, c.meterCfg.EscrowPub)
-			if err != nil {
-				return nil, err
-			}
-			if closingAck != nil {
-				c.sendMeterAck(closingAck)
-			}
-		}
-	}
 	return grant, nil
 }

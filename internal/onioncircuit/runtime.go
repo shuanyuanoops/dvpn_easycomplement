@@ -80,11 +80,15 @@ const (
 // circuitHop holds one relay's per-circuit state. A single RelayNode can hold
 // many concurrent circuitHops across different roles (hop 0, 1, or 2).
 type circuitHop struct {
-	upCircID   CircID
-	upAddr     *net.UDPAddr
-	downCircID CircID
-	downAddr   *net.UDPAddr
-	downReady  bool
+	standby                             [3]standbySlot // up reverse, down forward, down reverse
+	streaming                           bool
+	streamFwd, streamRev, streamInstall sync.Mutex
+	reverseInstall                      installHook
+	upCircID                            CircID
+	upAddr                              *net.UDPAddr
+	downCircID                          CircID
+	downAddr                            *net.UDPAddr
+	downReady                           bool
 
 	hop        uint8
 	epoch      uint64
@@ -117,22 +121,24 @@ type circuitHop struct {
 
 // RelayStats tracks per-relay circuit and data-plane counters.
 type RelayStats struct {
-	CircuitsCreated       atomic.Uint64
-	CircuitsReaped        atomic.Uint64
-	TicketsRejected       atomic.Uint64
-	FwdFrames             atomic.Uint64
-	FwdBytes              atomic.Uint64
-	RevFrames             atomic.Uint64
-	RevBytes              atomic.Uint64
-	DroppedAuth           atomic.Uint64
-	MeterDropped          atomic.Uint64
-	GrantExhaustedDropped atomic.Uint64
-	EarlyDropped          atomic.Uint64
-	QueueOverflowDropped  atomic.Uint64
-	BackpressureSent      atomic.Uint64
-	BackpressureRecv      atomic.Uint64
-	ReceiptsSigned        atomic.Uint64
-	GrantsRecorded        atomic.Uint64
+	ForwardQuotaWaits, ReverseQuotaWaits atomic.Uint64
+	ForwardWaitUS, ReverseWaitUS         atomic.Uint64
+	CircuitsCreated                      atomic.Uint64
+	CircuitsReaped                       atomic.Uint64
+	TicketsRejected                      atomic.Uint64
+	FwdFrames                            atomic.Uint64
+	FwdBytes                             atomic.Uint64
+	RevFrames                            atomic.Uint64
+	RevBytes                             atomic.Uint64
+	DroppedAuth                          atomic.Uint64
+	MeterDropped                         atomic.Uint64
+	GrantExhaustedDropped                atomic.Uint64
+	EarlyDropped                         atomic.Uint64
+	QueueOverflowDropped                 atomic.Uint64
+	BackpressureSent                     atomic.Uint64
+	BackpressureRecv                     atomic.Uint64
+	ReceiptsSigned                       atomic.Uint64
+	GrantsRecorded                       atomic.Uint64
 }
 
 // RelayNode is a multi-circuit Stage P2/P3 onion relay. It needs ONLY its own
@@ -260,6 +266,19 @@ func (r *RelayNode) flushReceiptBatch() {
 
 func (r *RelayNode) newSenderMeter(grant *onionmeter.LinkGrant, peerStatus string) (*onionmeter.SenderMeter, error) {
 	wcfg := r.Meter.creditWindowFor(peerStatus)
+	if r.Meter.StreamPolicy != "" {
+		wcfg.WaitForRenewal = true
+		reverse := grant.Direction == onionmeter.DirectionReverse
+		wcfg.OnRenewalWait = func(d time.Duration) {
+			if reverse {
+				r.Stats.ReverseQuotaWaits.Add(1)
+				r.Stats.ReverseWaitUS.Add(uint64(d.Microseconds()))
+			} else {
+				r.Stats.ForwardQuotaWaits.Add(1)
+				r.Stats.ForwardWaitUS.Add(uint64(d.Microseconds()))
+			}
+		}
+	}
 	if b := r.getReceiptBatcher(); b != nil {
 		wcfg.ArchiveLookup = b.LookupByGrant
 	}
@@ -641,7 +660,7 @@ func (r *RelayNode) runMeteredSendWorker(st *circuitHop, q <-chan []byte, sender
 		case <-st.ctx.Done():
 			return
 		case pkt := <-q:
-			res, err := sender.WaitReserveWithProbe(st.ctx, uint64(len(pkt)), probeFn)
+			res, release, err := st.reserveData(sender, uint64(len(pkt)), dir, probeFn)
 			if err != nil {
 				if errors.Is(err, onionmeter.ErrGrantExhausted) || errors.Is(err, onionmeter.ErrGrantExpired) {
 					r.Stats.GrantExhaustedDropped.Add(1)
@@ -652,12 +671,15 @@ func (r *RelayNode) runMeteredSendWorker(st *circuitHop, q <-chan []byte, sender
 			if r.Observer != nil {
 				r.Observer(r.Label, st.hop, dir, pkt)
 			}
-			if err := r.writeUDP(pkt, dstAddr); err != nil {
-				_ = sender.Release(res)
+			err = sender.WriteReserved(res, func() error { return r.writeUDP(pkt, dstAddr) })
+			release()
+			if err != nil {
+				if errors.Is(err, onionmeter.ErrGrantExpired) {
+					r.Stats.GrantExhaustedDropped.Add(1)
+				}
 				r.Stats.MeterDropped.Add(1)
 				continue
 			}
-			_ = sender.MarkSent(res)
 			if dir == "reverse" {
 				r.Stats.RevFrames.Add(1)
 				r.Stats.RevBytes.Add(uint64(len(pkt)))
@@ -703,7 +725,11 @@ func (r *RelayNode) SendReverse(upCircID CircID, ipPayload []byte, cellSize int)
 				r.sendMeterFlushProbe(st.upAddr, st.upCircID, g.GrantHash, st.ctrlPadLen)
 			}
 		}
-		res, err = revSender.WaitReserveWithProbe(st.ctx, uint64(len(wire)), probeFn)
+		var release func()
+		res, release, err = st.reserveData(revSender, uint64(len(wire)), "reverse", probeFn)
+		if err == nil {
+			defer release()
+		}
 		if err != nil {
 			if errors.Is(err, onionmeter.ErrGrantExhausted) || errors.Is(err, onionmeter.ErrGrantExpired) {
 				r.Stats.GrantExhaustedDropped.Add(1)
@@ -715,14 +741,20 @@ func (r *RelayNode) SendReverse(upCircID CircID, ipPayload []byte, cellSize int)
 	if r.Observer != nil {
 		r.Observer(r.Label, st.hop, "reverse", wire)
 	}
-	if err := r.writeUDP(wire, st.upAddr); err != nil {
-		if revSender != nil && res != nil {
-			_ = revSender.Release(res)
+	write := func() error { return r.writeUDP(wire, st.upAddr) }
+	if revSender != nil {
+		err = revSender.WriteReserved(res, write)
+		if err != nil {
+			if errors.Is(err, onionmeter.ErrGrantExpired) {
+				r.Stats.GrantExhaustedDropped.Add(1)
+			}
+			r.Stats.MeterDropped.Add(1)
 		}
-		return err
+	} else {
+		err = write()
 	}
-	if revSender != nil && res != nil {
-		_ = revSender.MarkSent(res)
+	if err != nil {
+		return err
 	}
 	r.Stats.RevFrames.Add(1)
 	r.Stats.RevBytes.Add(uint64(len(wire)))
@@ -778,7 +810,12 @@ func (r *RelayNode) handlePacket(raw []byte, remote *net.UDPAddr) {
 	case CmdVoucherFund:
 		go r.handleVoucherFund(raw)
 	case CmdGrantRenew:
-		r.handleGrantRenew(raw)
+		if r.Meter != nil && r.Meter.DoubleBuffer {
+			// The reverse sender may be waiting for its own final ACK.
+			go r.handleGrantRenew(raw)
+		} else {
+			r.handleGrantRenew(raw)
+		}
 	case CmdVoucherAck:
 		r.handleDownstreamVoucherAck(raw)
 	case CmdGrantInstallAck:
@@ -826,6 +863,7 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 	}
 	stCtx, stCancel := context.WithCancel(context.Background())
 	st := &circuitHop{
+		streaming:    r.Meter != nil && r.Meter.StreamPolicy != "",
 		upCircID:     upCircID,
 		upAddr:       copyUDPAddr(remote),
 		downAddr:     downAddr,
@@ -1501,6 +1539,8 @@ func copyUDPAddr(a *net.UDPAddr) *net.UDPAddr {
 
 // ClientCircuit represents an established 3-hop PFS onion circuit on the client.
 type ClientCircuit struct {
+	stream                *streamController
+	reverseInstall        installHook
 	Conn                  FrameConn
 	CircID                CircID
 	Keys                  [NumHops]*HopKeys
@@ -1519,31 +1559,32 @@ type ClientCircuit struct {
 	GrantExhaustedDropped atomic.Uint64
 
 	// Stage P4 optional Link-0 bilateral metering (ephemeral per-circuit Ed25519 key).
-	ctx              context.Context
-	cancel           context.CancelFunc
-	bundle           *privroute.ClientRouteBundle
-	meterCfg         *MeterConfig
-	receiptPriv      ed25519.PrivateKey
-	receiptPub       ed25519.PublicKey
-	fwdSend          *onionmeter.SenderMeter
-	revRecv          *onionmeter.ReceiverMeter
-	BackpressureRecv atomic.Uint64
-	receiptsMu       sync.Mutex
-	receipts         map[string]*onionmeter.LinkReceipt
-	grantsMu         sync.Mutex
-	grants           map[string]*onionmeter.LinkGrant
-	fundedMu         sync.Mutex
-	fundedGrants     []*ClientFundedGrant
-	fundMu           sync.Mutex
-	spareMu          sync.Mutex
-	spareVouchers    []*blindvoucher.WalletEntry
-	revRenewing      atomic.Bool
-	lastRevRenewHash string
-	journal          *blindvoucher.RedemptionJournal
-	receiptBatcher   *receiptBatcher
-	voucherAckCh     chan []byte
-	installAckCh     chan []byte
-	recvStarted      atomic.Bool
+	ctx               context.Context
+	cancel            context.CancelFunc
+	bundle            *privroute.ClientRouteBundle
+	meterCfg          *MeterConfig
+	receiptPriv       ed25519.PrivateKey
+	receiptPub        ed25519.PublicKey
+	fwdSend           *onionmeter.SenderMeter
+	revRecv           *onionmeter.ReceiverMeter
+	BackpressureRecv  atomic.Uint64
+	receiptsMu        sync.Mutex
+	receipts          map[string]*onionmeter.LinkReceipt
+	grantsMu          sync.Mutex
+	grants            map[string]*onionmeter.LinkGrant
+	fundedMu          sync.Mutex
+	fundedGrants      []*ClientFundedGrant
+	fundMu            sync.Mutex
+	spareMu           sync.Mutex
+	spareVouchers     []*blindvoucher.WalletEntry
+	revRenewing       atomic.Bool
+	lastRevRenewHash  string
+	journal           *blindvoucher.RedemptionJournal
+	receiptBatcher    *receiptBatcher
+	voucherAckCh      chan []byte
+	activationReplies activationInbox
+	installAckCh      chan []byte
+	recvStarted       atomic.Bool
 }
 
 // UpdateTrust dynamically updates the client's Link-0 Layer-2 credit window
@@ -1815,6 +1856,9 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 		}
 	}
 
+	if meter != nil && meter.escrowEnabled() && meter.AutoRenew && meter.StreamPolicy != "" {
+		cc.stream = startStream(cc, meter.StreamPolicy == "adaptive")
+	}
 	return cc, nil
 }
 
@@ -1924,7 +1968,18 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 	var res *onionmeter.Reservation
 	if c.fwdSend != nil {
 		// Proactive Scheme A auto-renewal when active Grant approaches exhaustion.
-		c.maybeAutoRenewForward(uint64(cellSize))
+		if c.stream != nil {
+			if err := c.stream.enterForward(uint64(cellSize)); err != nil {
+				c.MeterDropped.Add(1)
+				if errors.Is(err, onionmeter.ErrGrantExhausted) || errors.Is(err, onionmeter.ErrGrantExpired) {
+					c.GrantExhaustedDropped.Add(1)
+				}
+				return err
+			}
+			defer c.stream.data.Unlock()
+		} else {
+			c.maybeAutoRenewForward(uint64(cellSize))
+		}
 		probeFn := func() {
 			if g := c.fwdSend.Grant(); g != nil {
 				c.sendMeterFlushProbe(g.GrantHash)
@@ -1932,7 +1987,7 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 		}
 		var rerr error
 		res, rerr = c.fwdSend.WaitReserveWithProbe(c.ctx, uint64(cellSize), probeFn)
-		if errors.Is(rerr, onionmeter.ErrGrantExhausted) && c.maybeAutoRenewForward(uint64(cellSize)) {
+		if c.stream == nil && errors.Is(rerr, onionmeter.ErrGrantExhausted) && c.maybeAutoRenewForward(uint64(cellSize)) {
 			res, rerr = c.fwdSend.WaitReserveWithProbe(c.ctx, uint64(cellSize), probeFn)
 		}
 		if rerr != nil {
@@ -1954,20 +2009,31 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 	if c.Observer != nil {
 		c.Observer("client", 0, "forward", wire)
 	}
+	write := func() error {
+		if c.stream != nil && !c.stream.forwardValid() {
+			return onionmeter.ErrGrantExpired
+		}
+		return c.Conn.WriteFrame(wire)
+	}
 	c.writeMu.Lock()
-	err = c.Conn.WriteFrame(wire)
+	if c.fwdSend != nil {
+		err = c.fwdSend.WriteReserved(res, write)
+	} else {
+		err = write()
+	}
 	c.writeMu.Unlock()
 	if err != nil {
-		if c.fwdSend != nil && res != nil {
-			_ = c.fwdSend.Release(res)
+		if errors.Is(err, onionmeter.ErrGrantExpired) {
+			c.GrantExhaustedDropped.Add(1)
+			c.MeterDropped.Add(1)
 		}
 		return err
 	}
-	if c.fwdSend != nil && res != nil {
-		_ = c.fwdSend.MarkSent(res)
-	}
 	c.FwdFrames.Add(1)
 	c.FwdBytes.Add(uint64(len(wire)))
+	if c.stream != nil {
+		c.stream.observe(false, uint64(len(wire)))
+	}
 	return nil
 }
 
@@ -1994,6 +2060,10 @@ func (c *ClientCircuit) RecvPacket() ([]byte, error) {
 		}
 		if raw[0] == CmdVoucherAck {
 			if _, cid, payload, derr := DecodeControlCell(raw); derr == nil && cid == c.CircID {
+				c.reverseInstall.apply(payload)
+				if c.activationReplies.deliver(payload) {
+					continue
+				}
 				select {
 				case c.voucherAckCh <- payload:
 				default:
@@ -2056,7 +2126,11 @@ func (c *ClientCircuit) RecvPacket() ([]byte, error) {
 			if ack != nil {
 				c.sendMeterAck(ack)
 			}
-			c.maybeAutoRenewReverse()
+			if c.stream != nil {
+				c.stream.observe(true, uint64(len(raw)))
+			} else {
+				c.maybeAutoRenewReverse()
+			}
 		}
 		c.RevFrames.Add(1)
 		c.RevBytes.Add(uint64(len(raw)))
@@ -2162,8 +2236,14 @@ func (c *ClientCircuit) FlushReceipts() {
 // Close flushes metering receipts twice (D-4 lost-ACK resilience), sends CmdDestroy,
 // cancels backpressured writers, and closes the underlying connection.
 func (c *ClientCircuit) Close() error {
+	if c.stream != nil {
+		c.stream.drain()
+	}
 	if c.cancel != nil {
 		c.cancel()
+	}
+	if c.stream != nil {
+		<-c.stream.done
 	}
 	if c.meterCfg != nil {
 		c.FlushReceipts()

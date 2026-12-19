@@ -988,3 +988,54 @@ func TestD4BMultiRenewalAckConfirmLifecycleFailClosedAndZeroTraffic(t *testing.T
 		}
 	})
 }
+
+func TestAckDuringWriteRequiresSuccessfulHandoff(t *testing.T) {
+	for _, writeErr := range []error{nil, errors.New("write failed")} {
+		sp, sk := genEd(t)
+		rp, rk := genEd(t)
+		g := makeTestGrant(t, 1, "0102030405060708090a0b0c0d0e0f10", DirectionForward, sp, rp, 4800, 3, time.Minute, sk)
+		sm, err := NewSenderMeterForGrant(g, CreditWindowConfig{}, sk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rm, err := NewReceiverMeterForGrant(g, 1200, rk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := sm.TryReserve(1200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ack, err := rm.RecordReceived(1200)
+		if err != nil || ack == nil {
+			t.Fatal("missing receiver ACK")
+		}
+		done := make(chan error, 1)
+		err = sm.WriteReserved(res, func() error {
+			go func() {
+				_, err := sm.AcceptReceiverAck(ack)
+				done <- err
+			}()
+			select {
+			case <-done:
+				t.Fatal("ACK was processed before the write result")
+			case <-time.After(20 * time.Millisecond):
+			}
+			return writeErr
+		})
+		if !errors.Is(err, writeErr) {
+			t.Fatal("write result not propagated")
+		}
+		select {
+		case err := <-done:
+			if (err == nil) != (writeErr == nil) {
+				t.Fatalf("ack=%v write=%v", err, writeErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ACK blocked")
+		}
+		if err := sm.WriteReserved(res, func() error { t.Fatal("reused reservation"); return nil }); !errors.Is(err, ErrInvalidReservation) {
+			t.Fatal(err)
+		}
+	}
+}

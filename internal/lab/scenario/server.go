@@ -326,7 +326,10 @@ func (s *Server) handleLabRuns(w http.ResponseWriter, r *http.Request, sess *aut
 			Profile     string `json:"profile"`
 			PaddingMode string `json:"padding_mode"`
 		}
-		_ = decodeAPIJSON(r, &req)
+		if err := decodeAPIJSON(r, &req); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+			return
+		}
 		if req.Profile == "" {
 			req.Profile = ProfileSchemeAEVMLocal
 		}
@@ -335,7 +338,7 @@ func (s *Server) handleLabRuns(w http.ResponseWriter, r *http.Request, sess *aut
 		}
 		m, err := s.mgr.CreateRun(req.Profile, req.PaddingMode)
 		if err != nil {
-			writeAPIError(w, http.StatusBadRequest, err.Error())
+			writeStructuredLabErr(w, err)
 			return
 		}
 		writeAPIJSON(w, http.StatusCreated, m)
@@ -385,7 +388,10 @@ func (s *Server) handleLabRunAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var opts StartOptions
-		_ = decodeAPIJSON(r, &opts)
+		if err := decodeAPIJSON(r, &opts); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
 		if err := s.mgr.StartRun(ctx, runID, opts); err != nil {
@@ -400,7 +406,7 @@ func (s *Server) handleLabRunAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.mgr.StopRun(runID); err != nil {
-			writeAPIError(w, http.StatusBadRequest, err.Error())
+			writeStructuredLabErr(w, err)
 			return
 		}
 		writeAPIJSON(w, http.StatusOK, s.mgr.LabStatusView(r.Context()))
@@ -413,8 +419,11 @@ func (s *Server) handleLabRunAction(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Name string `json:"name"`
 		}
-		_ = decodeAPIJSON(r, &req)
-		ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
+		if err := decodeAPIJSON(r, &req); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), s.mgr.AcceptanceTimeout(180*time.Second))
 		defer cancel()
 		rep, err := s.mgr.RunScenario(ctx, runID, req.Name)
 		if err != nil {
@@ -495,7 +504,10 @@ func (s *Server) handleClientConnect(w http.ResponseWriter, r *http.Request, _ *
 		GrantTTLSec  int    `json:"grant_ttl_sec"`
 		RefreshRoute bool   `json:"refresh_route"`
 	}
-	_ = decodeAPIJSON(r, &req)
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	resp, err := s.mgr.ClientConnect(r.Context(), req.RunID, req.GrantTTLSec, req.RefreshRoute)
 	if err != nil {
 		writeStructuredLabErr(w, err)
@@ -512,7 +524,10 @@ func (s *Server) handleClientDisconnect(w http.ResponseWriter, r *http.Request, 
 	var req struct {
 		RunID string `json:"run_id"`
 	}
-	_ = decodeAPIJSON(r, &req)
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	if err := s.mgr.ClientDisconnect(r.Context(), req.RunID); err != nil {
 		writeStructuredLabErr(w, err)
 		return
@@ -529,7 +544,10 @@ func (s *Server) handleClientTraffic(w http.ResponseWriter, r *http.Request, _ *
 		RunID        string `json:"run_id"`
 		PayloadBytes int    `json:"payload_bytes"`
 	}
-	_ = decodeAPIJSON(r, &req)
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	resp, err := s.mgr.ClientSendTraffic(r.Context(), req.RunID, req.PayloadBytes)
 	if err != nil {
 		writeStructuredLabErr(w, err)
@@ -574,7 +592,10 @@ func (s *Server) handleClientRecover(w http.ResponseWriter, r *http.Request, _ *
 	var req struct {
 		RunID string `json:"run_id"`
 	}
-	_ = decodeAPIJSON(r, &req)
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	res, err := s.mgr.ClientRecoverWallet(r.Context(), req.RunID)
 	if err != nil {
 		writeStructuredLabErr(w, err)
@@ -591,7 +612,10 @@ func (s *Server) handleClientRefunds(w http.ResponseWriter, r *http.Request, _ *
 	var req struct {
 		RunID string `json:"run_id"`
 	}
-	_ = decodeAPIJSON(r, &req)
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
 	res, err := s.mgr.ClientClaimRefunds(r.Context(), req.RunID)
 	if err != nil {
 		writeStructuredLabErr(w, err)
@@ -676,7 +700,10 @@ func (s *Server) handleRelayAPI(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			RunID string `json:"run_id"`
 		}
-		_ = decodeAPIJSON(r, &req)
+		if err := decodeAPIJSON(r, &req); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+			return
+		}
 		res, err := s.mgr.RelaySettle(r.Context(), req.RunID, relayID)
 		if err != nil {
 			writeStructuredLabErr(w, err)
@@ -711,9 +738,12 @@ func decodeAPIJSON(r *http.Request, dst any) error {
 		return nil
 	}
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > 1<<20 {
+		return errors.New("request exceeds limit")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil
@@ -757,7 +787,7 @@ func writeStructuredLabErr(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	if errors.Is(err, escrow.ErrIdempotencyConflict) {
+	if errors.Is(err, escrow.ErrIdempotencyConflict) || errors.Is(err, errBusy) || errors.Is(err, errFresh) || errors.Is(err, errOnline) {
 		writeAPIError(w, http.StatusConflict, err.Error())
 		return
 	}

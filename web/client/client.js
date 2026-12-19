@@ -2,6 +2,8 @@
   "use strict";
   const U = window.DVPN;
 
+  let busy = false;
+  let lastRun = "";
   let lastHopsSig = "";
   let lastReceiptsSig = "";
   let lastGrantsSig = "";
@@ -33,7 +35,7 @@
 
     const c = data.client || {};
     const w = data.wallet || {};
-    lastDetailsVersion = Math.max(lastDetailsVersion, Number(c.details_version || 0));
+    lastDetailsVersion = Number(c.details_version || 0);
 
     const errBox = document.getElementById("cli-err-box");
     const errText = c.last_error || w.last_error || "";
@@ -68,7 +70,8 @@
       document.getElementById("c-traffic-ok").innerHTML = U.statePill(tr.ok ? "PASS" : "FAIL") + " HTTP " + U.esc(tr.http_status || 0);
       setTextIfChanged(
         "c-traffic-detail",
-        "Payload=" + (tr.body_bytes || 0) + " B · 延迟 " + (tr.latency_ms || 0) + " ms · " + (tr.body_prefix || tr.error || "")
+        "应用净数据 " + tr.payload_bytes + " B · 正文 " + tr.body_bytes + " B · 响应头 " +
+        (tr.headers_us / 1000).toFixed(3) + " ms · 读完正文 " + (tr.total_us / 1000).toFixed(3) + " ms"
       );
     } else {
       setTextIfChanged("c-traffic-ok", "尚未探测");
@@ -97,22 +100,63 @@
     }
 
     const connected = cState === "ESTABLISHED" && pState === "RUNNING";
+    const ttl = document.getElementById("sel-cli-ttl");
+    const t = data.transfer || {};
+    const streaming = t.mode === "stream" || t.mode === "control";
+    if (lastRun !== data.run_id) {
+      lastRun = data.run_id;
+      const payload = document.getElementById("sel-payload-bytes");
+      const buy = document.getElementById("sel-buy-count");
+      for (const el of [ttl, payload, buy]) {
+        el.querySelectorAll("[data-stream]").forEach(o => o.remove());
+      }
+      function select(el, n, label) {
+        if (!Array.from(el.options).some(o => o.value === String(n))) {
+          const opt = new Option(label, String(n));
+          opt.dataset.stream = "1";
+          el.add(opt);
+        }
+        el.value = String(n);
+      }
+      if (streaming) {
+        select(ttl, t.ttl_sec, t.ttl_sec + " s");
+        select(buy, t.vouchers, t.vouchers + " 张（持续传输）");
+        select(payload, 16384, "16 KiB 净数据");
+        select(payload, t.payload_bytes, t.payload_bytes + " B 净数据");
+      } else {
+        buy.value = "10";
+        payload.value = "6400";
+      }
+      ttl.value = String(data.grant_ttl_sec || 120);
+      if (!ttl.value) ttl.value = "120";
+    }
+    ttl.disabled = streaming || busy || data.wallet_in_use;
+    setTextIfChanged("current-ttl", data.wallet_in_use ? "建连授权 " + data.grant_ttl_sec + " 秒" : "");
     const runRunning = data.run_state === "RUNNING";
     const hasDP = data.profile === "onion-local" || data.profile === "scheme-a-local" || data.profile === "scheme-a-evm-local";
     const hasEscrow = data.profile === "evm-local" || data.profile === "scheme-a-local" || data.profile === "scheme-a-evm-local";
-    document.getElementById("btn-connect").disabled = !runRunning || !hasDP || connected;
-    document.getElementById("btn-reconnect").disabled = !runRunning || !hasDP;
-    document.getElementById("btn-disconnect").disabled = !connected;
-    document.getElementById("btn-send-traffic").disabled = !connected;
-    document.getElementById("btn-buy-vouchers").disabled = !runRunning || !hasEscrow;
-    document.getElementById("btn-recover-wallet").disabled = !runRunning || !hasEscrow;
-    document.getElementById("btn-claim-refund").disabled = !runRunning || !hasEscrow;
+    const inUse = data.wallet_in_use || connected;
+    const scheme = hasDP && hasEscrow;
+    document.getElementById("capacity-note").hidden = !scheme || streaming;
+    document.getElementById("stream-note").hidden = !streaming;
+    if (streaming) setTextIfChanged("stream-note",
+      (t.mode === "stream" ? (t.double_buffer ? "双缓冲（预取即锁定积分，未用也要等到期退款）" : "单缓冲") + (t.reverse_cap === "half" ? " · 反向上限 1/2" : " · 反向上限 1/3") : "固定阈值对照") + " · 后台结算 · 虚拟预算 " + t.budget +
+      " · 票面 " + t.denomination + " · 授权 " + t.grant_bytes + " B · 每链路未确认上限 " + t.window_bytes +
+      " B · 宽限 " + t.grace_sec + " 秒。建连用 5 张，正向续期每轮用 2 张，反向用 3 张。缺券会停传，断开后才能补购。");
+    const canConnect = !busy && runRunning && hasDP && !inUse && (!scheme || w.available_vouchers >= 5);
+    document.getElementById("btn-connect").disabled = !canConnect;
+    document.getElementById("btn-reconnect").disabled = !canConnect;
+    document.getElementById("btn-disconnect").disabled = busy || !runRunning || !inUse;
+    document.getElementById("btn-send-traffic").disabled = busy || !connected || !runRunning;
+    for (const id of ["buy-vouchers", "recover-wallet", "claim-refund"]) {
+      document.getElementById("btn-" + id).disabled = busy || !runRunning || !hasEscrow || inUse;
+    }
 
     // Wallet summary
     setTextIfChanged("w-updated", "来源：" + (w.source || "client-wallet") + " · " + U.fmtTime(w.updated_at));
     setTextIfChanged("w-account", w.account || "-");
     setTextIfChanged("w-ledger-mode", "账本模式：" + (w.ledger_mode || "-"));
-    setTextIfChanged("w-balance", String(w.balance ?? 0));
+    setTextIfChanged("w-balance", w.balance_status === "VERIFIED" ? String(w.balance) : "未核实");
     document.getElementById("w-bal-status").innerHTML = "状态：" + U.statePill(w.balance_status || "UNKNOWN");
     setTextIfChanged("w-vouchers", (w.available_vouchers ?? 0) + " / " + (w.total_vouchers ?? 0));
     setTextIfChanged("w-voucher-sub", "已花 " + (w.spent_vouchers ?? 0) + " · Pending " + (w.pending_vouchers ?? 0));
@@ -141,7 +185,7 @@
           '<td class="mono">' + U.esc(r.cum_bytes) + " B</td>" +
           '<td class="mono">' + U.esc(r.max_bytes) + " B</td>" +
           '<td class="mono">' + U.esc(r.price_per_byte || "-") + "</td>" +
-          '<td class="mono">' + U.esc(r.estimated_amount || 0) + "</td>" +
+          '<td class="mono">' + U.esc(r.price_per_byte ? (r.estimated_amount || 0) : "未核实") + "</td>" +
           "<td>" + U.statePill(r.dual_signed ? "VERIFIED" : "PENDING") + "</td>" +
           "</tr>"
         ).join("");
@@ -153,11 +197,13 @@
     }
 
     // Billing & Refunds
-    setTextIfChanged("b-locked", (w.funded_grants_total || 0) + " 条 / " + (w.locked_budget_estimate || 0));
+    const verified = w.grant_balance_status === "VERIFIED" && runRunning;
+    setTextIfChanged("b-locked", verified ? w.initial_funding + " / " + w.current_locked : "未核实");
+    setTextIfChanged("b-refunded", verified ? "已退 " + w.refunded_grants_count + " 条 / " + w.refunded_amount : "已退金额未核实");
     setTextIfChanged("b-jconf", String(w.confirmed_journal_count || 0));
     setTextIfChanged("b-jpend", String(w.pending_journal_count || 0));
-    setTextIfChanged("b-refundable", String(w.refundable_grants_count || 0));
-    setTextIfChanged("b-refund-bal", String(w.refund_balance || 0));
+    setTextIfChanged("b-refundable", verified ? w.refundable_grants_count + " / " + w.refundable_amount : "未核实");
+    setTextIfChanged("b-refund-bal", w.refund_balance_status === "VERIFIED" && runRunning ? String(w.refund_balance) : "未核实");
     setTextIfChanged("b-refund-dest", "退款目标：" + (w.refund_dest || "-"));
 
     if (data.last_refund) {
@@ -165,8 +211,10 @@
       setTextIfChanged(
         "ref-summary",
         "最近退款：已退 " + rf.grants_refunded + "/" + rf.grants_checked + " 条，金额 " + rf.refunded_amount +
-        "，剩余锁仓 " + rf.remaining_locked
+        "，剩余锁仓 " + (rf.remaining_locked ?? "未核实") + "，跳过 " + (rf.skipped_reasons || []).length + " 条"
       );
+    } else {
+      setTextIfChanged("ref-summary", "本次运行尚未退款");
     }
 
     // Grants table (incremental: skip DOM rebuild when unchanged)
@@ -260,11 +308,16 @@
       if (!ok) return;
       try {
         U.showToast("正在购买并盲签 " + count + " 张盲券…", "");
-        const res = await U.apiPost("/api/client/vouchers/buy", { run_id: rid, count: count });
+        // Keep only an opaque request ID. A lost reply must resume the same batch.
+        const key = "dvpn-buy-" + rid + "-" + count;
+        const requestID = sessionStorage.getItem(key) || U.newRequestID("buy");
+        sessionStorage.setItem(key, requestID);
+        const res = await U.apiPost("/api/client/vouchers/buy", { run_id: rid, count }, requestID);
+        sessionStorage.removeItem(key);
         U.showToast("购买完成：可用盲券=" + res.wallet_available + (res.tx_hash ? " · tx=" + U.shortHex(res.tx_hash, 10) : ""), "ok");
         scheduler.requestNow();
       } catch (e) {
-        U.showToast("购买失败：" + e.message, "err");
+        U.showToast("购买未确认，请在本页选择相同张数重试。" + e.message, "err");
         scheduler.requestNow();
       }
     };
@@ -298,11 +351,10 @@
       const rid = U.getActiveRunID();
       const ok = await U.confirmAction(
         "重新洗牌并重连",
-        "Run=" + rid + "，将断开旧电路并重新执行 2-of-3 AS 级联洗牌获取全新 HopTicket 后重建 3 跳洋葱电路。"
+        "Run=" + rid + "，将重新获取 HopTicket 并建立电路。出口可能与上次相同。"
       );
       if (!ok) return;
       try {
-        await U.apiPost("/api/client/disconnect", { run_id: rid }).catch(() => {});
         U.showToast("正在重新洗牌并建立新电路…", "");
         await U.apiPost("/api/client/connect", { run_id: rid, grant_ttl_sec: ttl, refresh_route: true });
         U.showToast("新三跳电路已建立！", "ok");
@@ -341,12 +393,14 @@
       const rid = U.getActiveRunID();
       const ok = await U.confirmAction(
         "申请过期 Grant 退款",
-        "Run=" + rid + "，将使用客户端本地 redeemPriv 对所有已超过 ExpiresAt + Settlement Grace 的 Grant 申请匿名退款至独立退款地址。"
+        "Run=" + rid + "，将为已过期并超过宽限期的授权申请退款至独立地址。Anvil 空闲时最新块可能滞后，实际结果由合约按交易所在块判断。"
       );
       if (!ok) return;
       try {
         const res = await U.apiPost("/api/client/refunds/claim", { run_id: rid });
-        U.showToast("退款完成：已退 " + res.grants_refunded + " 条，退回 " + res.refunded_amount + "（剩余锁仓 " + res.remaining_locked + "）", "ok");
+        U.showToast("已退 " + res.grants_refunded + " 条，退回 " + res.refunded_amount + "，跳过 " +
+          (res.skipped_reasons || []).length + " 条，剩余锁仓 " + (res.remaining_locked ?? "未核实"),
+          res.skipped_reasons?.length ? "warn" : "ok");
         scheduler.requestNow();
       } catch (e) {
         U.showToast("退款失败：" + e.message, "err");
@@ -356,6 +410,22 @@
 
   function start() {
     bindHandlers();
+    const buttons = document.querySelectorAll("button[id^=btn-]:not(#btn-cli-refresh)");
+    for (const button of buttons) {
+      const action = button.onclick;
+      if (!action) continue;
+      button.disabled = true;
+      button.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        buttons.forEach((el) => { el.disabled = true; });
+        try { await action(); }
+        finally {
+          busy = false;
+          scheduler.requestNow();
+        }
+      };
+    }
     U.initSession("/api/client/session", "client", function () {
       scheduler.requestNow();
       U.connectSSE("/api/client/events", function (evType, parsed) {

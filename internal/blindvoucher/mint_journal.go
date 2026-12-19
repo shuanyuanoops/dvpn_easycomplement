@@ -36,9 +36,9 @@ type MintBatchItemJournal struct {
 // MintBatchJournal is a 0600-permissioned client write-ahead journal for
 // EVM Scheme A batch voucher purchases.
 type MintBatchJournal struct {
-	BatchID    string                  `json:"batch_id"`   // 32B lowercase hex (0x-free)
-	Buyer      string                  `json:"buyer"`      // canonical lowercase 0x EVM address
-	KeyID      string                  `json:"key_id"`     // 16B lowercase hex
+	BatchID    string                  `json:"batch_id"` // 32B lowercase hex (0x-free)
+	Buyer      string                  `json:"buyer"`    // canonical lowercase 0x EVM address
+	KeyID      string                  `json:"key_id"`   // 16B lowercase hex
 	Denom      uint64                  `json:"denomination"`
 	ExpiresAt  int64                   `json:"expires_at"`
 	Count      uint32                  `json:"count"`
@@ -108,26 +108,10 @@ func PrepareVoucherBatch(ks *PublicKeySet, buyerHex string, count uint32) (*Mint
 		return nil, fmt.Errorf("blindvoucher: invalid buyer ethereum address hex %q", buyerHex)
 	}
 
-	items := make([]*MintBatchItemJournal, 0, count)
-	leafHashes := make([][]byte, 0, count)
-	for i := uint32(0); i < count; i++ {
-		blinded, st, err := PrepareAndBlind(ks)
-		if err != nil {
-			return nil, fmt.Errorf("blindvoucher: prepare batch item %d: %w", i, err)
-		}
-		leaf := sha256.Sum256(blinded)
-		leafHashes = append(leafHashes, leaf[:])
-		items = append(items, &MintBatchItemJournal{
-			Index:      i,
-			Salt:       append([]byte(nil), st.Salt[:]...),
-			RedeemPriv: append([]byte(nil), st.RedeemPriv...),
-			RedeemPub:  append([]byte(nil), st.RedeemPub...),
-			RInvHex:    st.rInv.Text(16),
-			BlindedMsg: append([]byte(nil), blinded...),
-			LeafHash:   hex.EncodeToString(leaf[:]),
-		})
+	items, leafHashes, err := prepareMintItems(ks, count)
+	if err != nil {
+		return nil, err
 	}
-
 	commitment, err := ComputeBatchCommitment(leafHashes)
 	if err != nil {
 		return nil, err
@@ -233,4 +217,43 @@ func LoadMintBatchJournal(path string) (*MintBatchJournal, error) {
 		return nil, err
 	}
 	return &j, nil
+}
+
+// PrepareLocalMint reuses the per-item recovery format without creating an EVM batch.
+func PrepareLocalMint(ks *PublicKeySet, account string, count uint32) (*MintBatchJournal, error) {
+	if err := ks.Validate(); err != nil {
+		return nil, err
+	}
+	if account == "" || count == 0 {
+		return nil, errors.New("missing account or count")
+	}
+	items, _, err := prepareMintItems(ks, count)
+	if err != nil {
+		return nil, err
+	}
+	return &MintBatchJournal{Buyer: account, KeyID: ks.KeyID, Denom: ks.Denomination, ExpiresAt: ks.ExpiresAt, Count: count, CreatedAt: time.Now().Unix(), Items: items}, nil
+}
+
+func prepareMintItems(ks *PublicKeySet, count uint32) ([]*MintBatchItemJournal, [][]byte, error) {
+	items := make([]*MintBatchItemJournal, 0, count)
+	leafHashes := make([][]byte, 0, count)
+	for i := uint32(0); i < count; i++ {
+		blinded, st, err := PrepareAndBlind(ks)
+		if err != nil {
+			return nil, nil, fmt.Errorf("blindvoucher: prepare batch item %d: %w", i, err)
+		}
+		leaf := sha256.Sum256(blinded)
+		leafHashes = append(leafHashes, leaf[:])
+		items = append(items, &MintBatchItemJournal{
+			Index:      i,
+			Salt:       append([]byte(nil), st.Salt[:]...),
+			RedeemPriv: append([]byte(nil), st.RedeemPriv...),
+			RedeemPub:  append([]byte(nil), st.RedeemPub...),
+			RInvHex:    st.rInv.Text(16),
+			BlindedMsg: append([]byte(nil), blinded...),
+			LeafHash:   hex.EncodeToString(leaf[:]),
+		})
+	}
+
+	return items, leafHashes, nil
 }

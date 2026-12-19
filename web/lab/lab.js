@@ -33,11 +33,21 @@
     if (el && el.textContent !== txt) el.textContent = txt;
   }
 
-  function setBusy(busy) {
-    ["btn-create-start", "btn-stop", "btn-run-scenario", "btn-issue-credit", "btn-toggle-pause"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.disabled = busy;
-    });
+  let busy = false;
+  function setBusy(value) {
+    busy = value;
+    const st = lastStatus || {};
+    const running = st.state === "RUNNING";
+    const active = running || st.state === "CREATED";
+    const admin = running && st.escrow_reachable === "VERIFIED";
+    const prediction = document.getElementById("sel-transfer").value === "stream";
+    document.getElementById("sel-reverse-cap").disabled = busy || !prediction;
+    document.getElementById("use-buffer").disabled = busy || !prediction;
+    document.getElementById("btn-stop").disabled = busy || !active;
+    document.getElementById("btn-run-scenario").disabled = busy || !st.scenario_ready;
+    document.getElementById("btn-create-start").disabled = busy || active || ["STARTING", "STOPPING"].includes(st.state);
+    document.getElementById("btn-issue-credit").disabled = busy || !admin;
+    document.getElementById("btn-toggle-pause").disabled = busy || !admin;
   }
 
   function formatPerfHint(st) {
@@ -54,6 +64,11 @@
   }
 
   function renderStatus(st) {
+    if (lastStatus && st.run_id !== lastStatus.run_id) {
+      lastLoadedReportKey = "";
+      setTextIfChanged("rep-meta", "本次运行尚无报告");
+      document.getElementById("tbl-report").replaceChildren();
+    }
     lastStatus = st;
     U.setActiveRunID(st.run_id || "");
 
@@ -80,7 +95,19 @@
     setTextIfChanged("kpi-run-dir", st.run_dir || "-");
     document.getElementById("kpi-run-state").innerHTML = U.statePill(st.state || "IDLE");
     setTextIfChanged("kpi-profile", (st.profile || "-") + (st.padding_mode ? " / " + st.padding_mode : ""));
-    setTextIfChanged("kpi-ledger", st.ledger_mode || "none");
+    const t = st.transfer || {};
+    const bg = st.background || {};
+    const policy = t.mode === "stream"
+      ? (t.double_buffer ? " 双缓冲" : " 单缓冲") + (t.reverse_cap === "half" ? " · 反向上限 1/2" : " · 反向上限 1/3")
+      : "";
+    const options = (t.double_buffer ? " --double-buffer" : "") + (t.reverse_cap === "half" ? " --reverse-cap half" : "");
+    const streaming = t.mode === "stream" || t.mode === "control";
+    setTextIfChanged("kpi-ledger", (st.ledger_mode || "none") + " · " + (t.mode || "demo"));
+    setTextIfChanged("transfer-live", streaming
+      ? t.mode + policy + " · 预算 " + t.budget + " · 票面 " + t.denomination + " · 授权 " + t.grant_bytes +
+        " B · 未确认上限 " + t.window_bytes + " B · TTL " + t.ttl_sec + " s · 宽限 " + t.grace_sec +
+        " s · 本连接后台实付 " + (bg.paid || 0) + " · 异常 " + (bg.errors || 0) + " · 过期未付 " + (bg.unpaid_bytes || 0) + " B"
+      : "小额演示使用手动结算");
     document.getElementById("kpi-escrow-reach").innerHTML =
       "Escrow: " + U.statePill(st.escrow_reachable || "N/A");
 
@@ -90,14 +117,11 @@
       setTextIfChanged("kpi-report-state", "未执行");
     }
 
-    const running = st.state === "RUNNING";
-    document.getElementById("btn-stop").disabled = !running;
-    document.getElementById("btn-run-scenario").disabled = !running;
-    document.getElementById("btn-create-start").disabled = st.state === "STARTING";
-
-    const hasEscrow = st.escrow_reachable === "VERIFIED";
-    document.getElementById("btn-issue-credit").disabled = !hasEscrow;
-    document.getElementById("btn-toggle-pause").disabled = !hasEscrow;
+    setBusy(busy);
+    setTextIfChanged("scenario-hint", st.scenario_ready
+      ? "完整验收会使用本次新运行，失败时回收本次进程。"
+      : "完整验收需要全新运行。保留当前演示可另开终端执行 bash scripts/run_lab_e2e.sh --profile " +
+        (st.profile || "scheme-a-evm-local") + (streaming ? " --mode " + t.mode + options : "") + " --run-once");
 
     // Processes table (incremental: skip DOM rebuild when unchanged)
     const procs = st.processes || [];
@@ -155,10 +179,10 @@
       }
     } else {
       const c = escSt.conservation || {};
-      const isStale = st.escrow_reachable === "STALE";
+      const isStale = st.escrow_reachable !== "VERIFIED";
       consBanner.className = "notice " + (isStale ? "warn" : (c.conserved ? "ok" : "err"));
       consBanner.innerHTML =
-        (isStale ? "<strong>缓存快照 (STALE)</strong>（Escrow 暂时不可达，以下为最近一次已核验值） · " : "") +
+        (isStale ? "<strong>缓存快照 (STALE)</strong>（显示最近一次已核验值） · " : "") +
         "资金守恒核验：<strong>CONSERVED = " + U.esc(String(c.conserved)) + "</strong>" +
         "（总发行 " + U.esc(c.total_deposited) + " = 账户 " + U.esc(c.accounts_total) +
         " + 储备 " + U.esc(c.issuer_reserve) + " + Grant锁仓 " + U.esc(c.grant_locked_total) +
@@ -270,15 +294,29 @@
       refreshRuns();
     };
 
+    document.getElementById("sel-transfer").onchange = () => setBusy(busy);
+    setBusy(busy);
     document.getElementById("btn-create-start").onclick = async () => {
       const profile = document.getElementById("sel-profile").value;
       const paddingMode = document.getElementById("sel-padding").value;
-      const grantTTL = parseInt(document.getElementById("sel-grant-ttl").value, 10) || 120;
+      const grantTTL = Number(document.getElementById("sel-grant-ttl").value);
+      const mode = document.getElementById("sel-transfer").value;
+      const transfer = mode === "stream" ? {
+        mode, double_buffer: document.getElementById("use-buffer").checked,
+        reverse_cap: document.getElementById("sel-reverse-cap").value,
+      } : { mode };
+      const prediction = mode === "stream"
+        ? (transfer.double_buffer ? " · 提前兑券并锁定积分" : " · 单缓冲") +
+          (transfer.reverse_cap === "half" ? " · 反向上限 1/2" : " · 反向上限 1/3") : "";
+      if (mode !== "demo" && (!profile.startsWith("scheme-a-") || paddingMode !== "fixed")) {
+        U.showToast("持续与对照需要 Scheme A 和 fixed 填充", "err");
+        return;
+      }
       const ok = await U.confirmAction(
         "新建隔离运行并启动 Profile",
-        "将创建全新独立运行目录，编译测试二进制到运行目录 bin/，并启动 Profile: " + profile + " (padding=" + paddingMode + ")。"
+        "将创建全新独立运行目录，编译测试二进制到运行目录 bin/，并启动 Profile: " + profile + " · " + mode + prediction + " · " + paddingMode + (mode === "demo" ? "。" : " · 虚拟预算 480 万。")
       );
-      if (!ok) return;
+      if (!ok || busy) return;
       setBusy(true);
       try {
         const created = await U.apiPost("/api/lab/runs", { profile: profile, padding_mode: paddingMode });
@@ -287,7 +325,7 @@
           profile: profile,
           padding_mode: paddingMode,
           grant_ttl_sec: grantTTL,
-          seed_alice: 600000,
+          transfer,
         });
         lastLoadedReportKey = "";
         renderStatus(st);
@@ -308,7 +346,7 @@
         "停止本次运行",
         "将按安全顺序停止 Run " + rid + " 所属子进程，不会删除运行目录或报告，也不会影响系统其他进程。"
       );
-      if (!ok) return;
+      if (!ok || busy) return;
       setBusy(true);
       try {
         const st = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/stop", {});
@@ -329,13 +367,14 @@
         "运行完整自动化场景",
         "将在 Run " + rid + " 上执行完整端到端测试（含盲券/3跳流量/双签结算/幂等重放/退款守恒/密钥审计）并写入 report.json。"
       );
-      if (!ok) return;
+      if (!ok || busy) return;
       setBusy(true);
       try {
-        U.showToast("正在执行自动化场景（约 10-20 秒）…", "");
+        U.showToast("正在执行自动化场景，包含结算重放和退款等待…", "");
         const rep = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/scenario", { name: "full" });
         renderReport(rep);
         lastLoadedReportKey = rid + ":" + String(rep.passed);
+        if (lastStatus && lastStatus.run_id === rid) lastStatus.scenario_ready = false;
         statusScheduler.requestNow();
         await refreshRuns();
         U.showToast("场景完成：" + (rep.passed ? "全部通过" : "存在失败项"), rep.passed ? "ok" : "err");
@@ -356,7 +395,8 @@
         "发放本地测试积分",
         "Run=" + rid + "，目标账号=" + (acct || "默认 Alice") + "，金额=" + amt + "，Idempotency-Key=" + reqID + "（重复使用同一 Key 将幂等不重复入账）。"
       );
-      if (!ok) return;
+      if (!ok || busy) return;
+      setBusy(true);
       try {
         const res = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/credits", {
           account: acct,
@@ -367,6 +407,8 @@
         statusScheduler.requestNow();
       } catch (e) {
         U.showToast("发放积分失败：" + e.message, "err");
+      } finally {
+        setBusy(false);
       }
     };
 
@@ -378,13 +420,16 @@
         nextPaused ? "暂停账本合约" : "恢复账本合约",
         "目标 Run=" + rid + "，将设置 paused=" + nextPaused + "。"
       );
-      if (!ok) return;
+      if (!ok || busy) return;
+      setBusy(true);
       try {
         await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/pause", { paused: nextPaused });
         U.showToast("已设置 paused=" + nextPaused, "ok");
         statusScheduler.requestNow();
       } catch (e) {
         U.showToast("切换暂停状态失败：" + e.message, "err");
+      } finally {
+        setBusy(false);
       }
     };
   }

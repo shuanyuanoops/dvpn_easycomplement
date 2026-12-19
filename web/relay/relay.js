@@ -65,12 +65,14 @@
   function render(data) {
     U.setActiveRunID(data.run_id || "");
     setTextIfChanged("r-run-badge", "Run: " + (data.run_id || "未启动"));
-    setTextIfChanged("r-chain-badge", data.chain_badge || "本地模拟 / Test Only");
+    const mode = data.transfer_mode;
+    setTextIfChanged("r-chain-badge", (data.chain_badge || "本地模拟 / Test Only") +
+      (mode === "stream" || mode === "control" ? " · " + mode + " · 后台结算" : " · 手动结算"));
 
     const r = data.relay || {};
     const ident = data.identity || {};
     const ls = data.last_settlement;
-    lastDetailsVersion = Math.max(lastDetailsVersion, Number(r.details_version || 0));
+    lastDetailsVersion = Number(r.details_version || 0);
 
     const errBox = document.getElementById("r-err-box");
     const errMsg = r.last_error || (ls && ls.error) || "";
@@ -130,7 +132,7 @@
           '<td class="mono">' + U.esc(x.seq) + "</td>" +
           '<td class="mono">' + U.esc(x.cum_bytes) + " B</td>" +
           '<td class="mono">' + U.esc(x.price_per_byte || "-") + "</td>" +
-          '<td class="mono">' + U.esc(x.estimated_amount || 0) + "</td>" +
+          '<td class="mono">' + U.esc(x.price_per_byte ? (x.estimated_amount || 0) : "未核实") + "</td>" +
           "<td>" + U.statePill(x.dual_signed ? "VERIFIED" : "PENDING") + "</td>" +
           "</tr>"
         ).join("");
@@ -170,17 +172,22 @@
 
     // Income & settlement
     setTextIfChanged("inc-bytes", (data.confirmed_wire_bytes || 0) + " B");
-    setTextIfChanged("inc-est", String(data.pending_estimate_amount || 0));
-    setTextIfChanged("inc-settled", String(data.settled_balance || 0));
+    setTextIfChanged("inc-est", String(data.confirmed_amount ?? "未核实"));
+    setTextIfChanged("inc-pending", String(data.settleable_amount ?? "未核实"));
+    setTextIfChanged("inc-settled", data.settled_balance_status === "VERIFIED" && runActive ? String(data.settled_balance) : "未核实");
     document.getElementById("inc-status").innerHTML = "状态：" + U.statePill(data.settled_balance_status || "UNKNOWN");
 
-    if (ls) {
+    if (!ls) {
+      setTextIfChanged("inc-delta", "—");
+      setTextIfChanged("inc-idem", "—");
+      setTextIfChanged("s-last-note", "尚未提交结算");
+    } else {
       setTextIfChanged("inc-delta", "+" + (ls.delta_amount || 0) + " (新增 " + (ls.receipts_new || 0) + ")");
       setTextIfChanged("inc-idem", "幂等重放跳过：" + (ls.receipts_idempotent || 0) + " 条 · " + U.fmtTime(ls.timestamp));
       setTextIfChanged(
         "s-last-note",
         "最近结算：提交 " + ls.receipts_submitted + " 条，新增 " + ls.receipts_new +
-        " 条，幂等 " + ls.receipts_idempotent + " 条，增量 +" + ls.delta_amount
+        " 条，幂等 " + ls.receipts_idempotent + " 条，已过期或已退款跳过 " + (ls.receipts_closed || 0) + " 条，增量 +" + ls.delta_amount
       );
     }
   }
@@ -247,8 +254,8 @@
         U.showToast("正在冲刷并提交 " + relayID + " 的双签 Receipt…", "");
         const res = await U.apiPost(apiBase + "/settle", { run_id: rid });
         const msg = res.receipts_new > 0
-          ? ("结算成功：新增 +" + res.delta_amount + "（" + res.delta_bytes + " B），当前总收入=" + res.settled_balance)
-          : ("幂等重放验证通过：新增 0（跳过 " + res.receipts_idempotent + " 条），总收入保持 " + res.settled_balance);
+          ? ("结算成功：新增 +" + res.delta_amount + "（" + res.delta_bytes + " B），当前总收入=" + (res.balance_status === "VERIFIED" ? res.settled_balance : "未核实"))
+          : ("本次新增 0（跳过 " + res.receipts_idempotent + " 条），当前总收入 " + (res.balance_status === "VERIFIED" ? res.settled_balance : "未核实"));
         U.showToast(msg, "ok");
         scheduler.requestNow();
       } catch (e) {

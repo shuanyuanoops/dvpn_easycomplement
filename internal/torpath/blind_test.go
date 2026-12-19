@@ -1,7 +1,9 @@
 package torpath
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -31,12 +33,27 @@ func TestBlindBuildHasOnlyPublicKeys(t *testing.T) {
 	if _, ok := n.RowForClient(cpub); !ok {
 		t.Fatal("client row not found by temp pub")
 	}
-	b, _ := json.Marshal(n.Rows)
-	s := string(b)
-	for _, bad := range []string{"entry-", "middle-", "exit-", "10.0.0", "AS"} {
-		if strings.Contains(s, bad) {
-			t.Fatalf("blind matrix leaks %q: %s", bad, s)
-		}
+	// A public key's random base64 can contain "AS". Check the wire fields
+	// and exact source keys instead of searching inside opaque key values.
+	b, err := json.Marshal(n.Rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		ID                                      int
+		ClientPub, EntryPub, MiddlePub, ExitPub []byte
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rows); err != nil {
+		t.Fatal(err)
+	}
+	contains := func(keys [][]byte, key []byte) bool {
+		return slices.ContainsFunc(keys, func(k []byte) bool { return bytes.Equal(k, key) })
+	}
+	if len(rows) != 1 || !bytes.Equal(rows[0].ClientPub, cpub) || !contains(e, rows[0].EntryPub) ||
+		!contains(m, rows[0].MiddlePub) || !contains(x, rows[0].ExitPub) {
+		t.Fatal("blind row did not contain only the expected public keys")
 	}
 }
 

@@ -128,7 +128,7 @@
                 <th>Seq</th>
                 <th>已确认 WireBytes</th>
                 <th>锁定单价</th>
-                <th>待结算估算</th>
+                <th>累计确认金额</th>
                 <th>双签</th>
               </tr>
             </thead>
@@ -164,7 +164,7 @@
     <section id="sec-income" class="panel">
       <div class="panel-head">
         <h2 class="panel-title">4. 收益核验与一键结算（支持二次点击演示幂等）</h2>
-        <span class="panel-meta">严格区分“已确认服务量”、“待结算估算”与“链上/账本已结算收入”</span>
+        <span class="panel-meta">严格区分“已确认服务量”、“累计确认金额”与“链上/账本已结算收入”</span>
       </div>
       <div class="panel-body">
         <div class="controls">
@@ -179,13 +179,13 @@
             <div class="kpi-sub">onion_cell_wire_bytes</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">待结算估算（按 Grant 锁定单价）</div>
+            <div class="kpi-label">累计确认金额（按 Grant 锁定单价）</div>
             <div id="inc-est" class="kpi-val">0</div>
-            <div class="kpi-sub">仅凭据估算，不等同于已到账</div>
+            <div class="kpi-sub">当前可结算增量 <strong id="inc-pending">未核实</strong></div>
           </div>
           <div class="kpi">
             <div class="kpi-label">链上/账本已结算收入 (relayBalances)</div>
-            <div id="inc-settled" class="kpi-val">0</div>
+            <div id="inc-settled" class="kpi-val">未核实</div>
             <div id="inc-status" class="kpi-sub">-</div>
           </div>
           <div class="kpi">

@@ -55,16 +55,32 @@
               <option value="probabilistic">probabilistic (可变帧)</option>
             </select>
           </label>
+          <label class="inline">传输方案
+            <select id="sel-transfer">
+              <option value="demo">小额演示 · 手动结算</option>
+              <option value="stream">持续传输 · 预测续期与后台结算</option>
+              <option value="control">等额对照 · 固定阈值与后台结算</option>
+            </select>
+          </label>
+          <label class="inline">stream 反向提前上限
+            <select id="sel-reverse-cap"><option value="third">1/3</option><option value="half">1/2</option></select>
+          </label>
+          <label class="inline"><input type="checkbox" id="use-buffer">stream 双缓冲（提前锁定积分）</label>
           <label class="inline">Grant TTL
             <select id="sel-grant-ttl">
+              <option value="0">按模式选择</option>
+              <option value="300">300s (Anvil 持续传输)</option>
               <option value="120">120s (交互演示推荐)</option>
               <option value="30">30s (快速退款演示)</option>
             </select>
           </label>
-          <button id="btn-create-start" type="button" class="primary">新建隔离运行并启动</button>
+          <button disabled id="btn-create-start" type="button" class="primary">新建隔离运行并启动</button>
           <button id="btn-stop" type="button" class="danger" disabled>停止本次运行</button>
           <button id="btn-run-scenario" type="button" disabled>运行完整自动化场景</button>
           <button id="btn-refresh" type="button">刷新状态</button>
+          <p class="muted" id="transfer-note">持续与对照适用于 Scheme A 固定填充。默认虚拟预算 480 万，40 张券，每张 12 万。每份授权 33600 B，未确认上限 7200 B，结算宽限 4 秒。Go 自动验收会等到最后一份授权过期。</p>
+          <p class="muted" id="transfer-live"></p>
+          <p class="muted" id="scenario-hint">完整验收需要全新运行。</p>
         </div>
 
         <div class="kpi-strip">
@@ -115,7 +131,7 @@
     <section id="sec-treasury" class="panel">
       <div class="panel-head">
         <h2 class="panel-title">账本守恒、合约身份与 Admin 操作（Operator 视角）</h2>
-        <span class="panel-meta">隐私边界：Operator 可见全网总额与守恒，不可见流量内容，也无法关联买券者与匿名 Grant</span>
+        <span class="panel-meta">隐私边界：本页只展示汇总账目。此单机实验没有验证对抗流量关联的匿名性。</span>
       </div>
       <div class="panel-body">
         <div id="evm-info-box" class="notice" style="display:none;"></div>

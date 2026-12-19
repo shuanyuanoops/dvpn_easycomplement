@@ -149,6 +149,7 @@ type GrantFundedEventData struct {
 
 // EVMBackendConfig configures EVMTreasuryBackend.
 type EVMBackendConfig struct {
+	LabAnvilGasCap          bool
 	RPCURL                  string
 	ContractAddr            string
 	ExpectedChainID         uint64             // Required on non-local chains (e.g. 84532 for Base Sepolia); 0 allowed only for local Anvil 31337
@@ -273,6 +274,12 @@ func NewEVMTreasuryBackend(cfg EVMBackendConfig) (*EVMTreasuryBackend, error) {
 		txTimeout = defaultEVMTxTimeout
 	}
 	client := NewEVMClient(cfg.RPCURL, cfg.Confirmations)
+	if cfg.LabAnvilGasCap {
+		if !isLocalRPCURL(cfg.RPCURL) || cfg.ExpectedChainID != LocalAnvilChainID {
+			return nil, errors.New("escrow/evm: Lab gas cap requires loopback Anvil 31337")
+		}
+		client.labAnvilGasCap = true
+	}
 	client.SetExpectedChainID(cfg.ExpectedChainID)
 	if cfg.InitialPollDelay > 0 || cfg.MaxPollDelay > 0 {
 		client.SetPollBackoff(cfg.InitialPollDelay, cfg.MaxPollDelay)
@@ -2624,7 +2631,11 @@ func (b *EVMTreasuryBackend) verifiedPublicKeySet(ctx context.Context, keyID str
 }
 
 func (b *EVMTreasuryBackend) isPausedOnChain(ctx context.Context) (bool, error) {
-	raw, err := b.client.Call(ctx, nil, b.contractAddr, abiEncodeCall("paused()"))
+	return b.client.TreasuryPaused(ctx, b.contractAddr)
+}
+
+func (c *EVMClient) TreasuryPaused(ctx context.Context, contract EVMAddress) (bool, error) {
+	raw, err := c.Call(ctx, nil, contract, abiEncodeCall("paused()"))
 	if err != nil {
 		return false, err
 	}
@@ -2819,11 +2830,16 @@ func decodeGrantRecordWords(raw []byte, startWord int) (*OnChainGrant, error) {
 }
 
 func (b *EVMTreasuryBackend) GetGrantOnChain(ctx context.Context, grantHash string) (*OnChainGrant, error) {
+	return b.client.ReadGrant(ctx, b.contractAddr, grantHash)
+}
+
+// ReadGrant is the same read-only Treasury lookup without a writer key or journal.
+func (c *EVMClient) ReadGrant(ctx context.Context, contract EVMAddress, grantHash string) (*OnChainGrant, error) {
 	gh32, err := parseHexBytes32(grantHash)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := b.client.Call(ctx, nil, b.contractAddr, abiEncodeCall("getGrant(bytes32)", abiWordBytes32(gh32)))
+	raw, err := c.Call(ctx, nil, contract, abiEncodeCall("getGrant(bytes32)", abiWordBytes32(gh32)))
 	if err != nil {
 		return nil, err
 	}

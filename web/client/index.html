@@ -43,20 +43,23 @@
               <option value="30">30s（快速过期退款演示）</option>
             </select>
           </label>
+          <span id="current-ttl" class="muted"></span>
           <button id="btn-connect" type="button" class="primary">建立三跳连接</button>
-          <button id="btn-reconnect" type="button">重新洗牌并重连</button>
+          <button id="btn-reconnect" type="button">断开后重新洗牌连接</button>
           <button id="btn-disconnect" type="button" class="danger">断开连接</button>
           <label class="inline">测试流量大小
             <select id="sel-payload-bytes">
-              <option value="6400">6.4 KB HTTP 响应（触发 AutoRenew）</option>
-              <option value="1024">1 KB HTTP 响应</option>
-              <option value="16384">16 KB HTTP 响应</option>
+              <option value="6400">6400 B 净数据（演示续期）</option>
+              <option value="1024">1024 B 净数据</option>
+              <option value="256">256 B 净数据（短探测）</option>
             </select>
           </label>
           <button id="btn-send-traffic" type="button" class="primary">发起真实 HTTP 测试流量</button>
           <button id="btn-cli-refresh" type="button">刷新</button>
         </div>
 
+        <p class="muted" id="stream-note" hidden></p>
+        <p class="muted" id="capacity-note" hidden>Scheme A 默认每份授权 9600 B。固定填充每帧 1200 B，每份可发 8 帧。10 张券建连用 5 张，反向三跳续期一次用 3 张，正向两跳用 2 张。反向最多 16 帧，按 MTU 800 算，即使没有协议开销也装不下 16 KiB。请用新连接演示 6400 B，重连需先断开并留足 5 张券，出口可能相同。</p>
         <div class="kpi-strip">
           <div class="kpi">
             <div class="kpi-label">电路状态（真实回传）</div>
@@ -98,7 +101,7 @@
           <label class="inline">购买盲券张数
             <select id="sel-buy-count">
               <option value="5">5 张（满足 3 跳初始建链）</option>
-              <option value="10" selected>10 张（支持多轮 AutoRenew）</option>
+              <option value="10" selected>10 张（建连 5 张，续期剩 5 张）</option>
               <option value="2">2 张</option>
             </select>
           </label>
@@ -177,7 +180,7 @@
                 <th>已确认 WireBytes</th>
                 <th>上限 MaxBytes</th>
                 <th>单价</th>
-                <th>待结算估算</th>
+                <th>流控参考金额（不付费）</th>
                 <th>双签</th>
               </tr>
             </thead>
@@ -203,18 +206,19 @@
 
         <div class="kpi-strip">
           <div class="kpi">
-            <div class="kpi-label">累计出资 Grant 数 / 锁仓总额</div>
-            <div id="b-locked" class="kpi-val">0 / 0</div>
+            <div class="kpi-label">累计出资 / 当前锁仓</div>
+            <div id="b-locked" class="kpi-val">未核实</div>
             <div class="kpi-sub">已确认 Journal：<span id="b-jconf">0</span>，Pending：<span id="b-jpend">0</span></div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">已满足退款条件的 Grant 数</div>
-            <div id="b-refundable" class="kpi-val">0</div>
-            <div class="kpi-sub">超过 ExpiresAt + Grace</div>
+            <div class="kpi-label">可退条数 / 金额</div>
+            <div id="b-refundable" class="kpi-val">未核实</div>
+            <div class="kpi-sub">严格超过到期及宽限期。Anvil 取最新块，空闲时可能滞后。</div>
           </div>
           <div class="kpi">
             <div class="kpi-label">独立退款地址余额</div>
-            <div id="b-refund-bal" class="kpi-val">0</div>
+            <div id="b-refund-bal" class="kpi-val">未核实</div>
+            <div class="kpi-sub" id="b-refunded">已退金额未核实</div>
             <div id="b-refund-dest" class="kpi-sub mono">-</div>
           </div>
         </div>

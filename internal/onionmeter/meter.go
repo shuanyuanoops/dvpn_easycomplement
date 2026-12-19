@@ -155,6 +155,8 @@ func TrustFactorForStatus(status string) float64 {
 //
 //	W_target = clamp((TargetRateBps / 8) * RTT * TrustFactor, MinWindowBytes, MaxWindowBytes)
 type CreditWindowConfig struct {
+	OnRenewalWait       func(time.Duration)                         // optional timing of quota waits on a data worker
+	WaitForRenewal      bool                                        // keep a data worker parked on exhausted quota until renewal or the same bounded timeout
 	TargetRateBps       uint64                                      // configured target throughput in bits/sec (not live bottleneck probing)
 	InitialRTT          time.Duration                               // initial RTT estimate before transport RTT samples arrive
 	TrustFactor         float64                                     // relay credit multiplier (e.g. 0.5 WATCH, 1.0 NORMAL, 1.5 HIGH)
@@ -282,7 +284,8 @@ func (s *grantSlot) isSafelySettled() bool {
 //     and retains unconfirmed/unarchived retired Grants without silent eviction
 //     (D-4B fail-closed safety cap + compression of archived Grants to dedup records).
 type SenderMeter struct {
-	mu sync.Mutex
+	handoff sync.Mutex // serialize transport writes with the committed transport bound
+	mu      sync.Mutex
 
 	active            *grantSlot
 	retiring          map[string]*grantSlot             // GrantHash -> retired slot still needing confirmation/archiving
@@ -584,7 +587,7 @@ func (m *SenderMeter) slotForGrantLocked(grantHash string) *grantSlot {
 
 func (m *SenderMeter) checkGrantAndReserveLocked(pktBytes uint64, now time.Time) (*Reservation, error) {
 	s := m.active
-	if now.Unix() > s.grant.ExpiresAt {
+	if now.Unix() > s.grant.ExpiresAt || (m.winCfg.WaitForRenewal && now.After(time.Unix(s.grant.ExpiresAt, 0))) {
 		return nil, fmt.Errorf("%w: expired at %d", ErrGrantExpired, s.grant.ExpiresAt)
 	}
 	if pktBytes > math.MaxUint64-s.sentToTransportBytes-s.reservedPendingBytes {
@@ -646,7 +649,11 @@ func (m *SenderMeter) WaitReserveWithProbe(ctx context.Context, pktBytes uint64,
 	var probeTimer *time.Timer
 	var probeCh <-chan time.Time
 	probed := false
+	var quotaSince time.Time
 	defer func() {
+		if !quotaSince.IsZero() && m.winCfg.OnRenewalWait != nil {
+			m.winCfg.OnRenewalWait(time.Since(quotaSince))
+		}
 		if timer != nil {
 			timer.Stop()
 		}
@@ -662,9 +669,13 @@ func (m *SenderMeter) WaitReserveWithProbe(ctx context.Context, pktBytes uint64,
 			m.mu.Unlock()
 			return res, nil
 		}
-		if errors.Is(err, ErrGrantExhausted) || errors.Is(err, ErrGrantExpired) {
+		quota := errors.Is(err, ErrGrantExhausted) || errors.Is(err, ErrGrantExpired)
+		if quota && !m.winCfg.WaitForRenewal {
 			m.mu.Unlock()
 			return nil, err
+		}
+		if quota && quotaSince.IsZero() {
+			quotaSince = time.Now()
 		}
 		waitCh := m.notify
 		inFlight := m.totalInFlightUnconfirmedLocked()
@@ -696,10 +707,42 @@ func (m *SenderMeter) WaitReserveWithProbe(ctx context.Context, pktBytes uint64,
 		case <-ctx.Done():
 			return nil, fmt.Errorf("%w: %v", ErrCreditWindowExhausted, ctx.Err())
 		case <-timerCh:
+			if quota {
+				return nil, fmt.Errorf("renewal timeout: %w", err)
+			}
 			return nil, fmt.Errorf("%w: backpressure timeout %v (unconfirmed=%d add=%d window=%d)",
 				ErrCreditWindowExhausted, bpTimeout, inFlight, pktBytes, curWin)
 		}
 	}
+}
+
+// WriteReserved keeps a fast ACK from racing the Write -> MarkSent handoff.
+// The transport callback must only perform the write. Never hold the meter's
+// state lock across network I/O, nor count a reservation before write success.
+func (m *SenderMeter) WriteReserved(res *Reservation, write func() error) error {
+	m.handoff.Lock()
+	defer m.handoff.Unlock()
+	m.mu.Lock()
+	valid, expired := false, false
+	if res != nil && res.State == ResReserved {
+		s := m.slotForGrantLocked(res.GrantHash)
+		valid = s != nil && s.pendingRes[res.ID] == res
+		// A stream reservation may have waited behind another write.
+		// Recheck before handing any bytes to the transport. Old ACKs
+		// still belong to the retiring slot, unsent bytes do not.
+		expired = valid && m.winCfg.WaitForRenewal && (s != m.active || m.nowFn().After(time.Unix(s.grant.ExpiresAt, 0)))
+	}
+	m.mu.Unlock()
+	if !valid {
+		return ErrInvalidReservation
+	}
+	if expired {
+		return errors.Join(ErrGrantExpired, m.Release(res))
+	}
+	if err := write(); err != nil {
+		return errors.Join(err, m.Release(res))
+	}
+	return m.MarkSent(res)
 }
 
 // MarkSent transitions a ResReserved reservation to ResSent right after the
@@ -837,7 +880,17 @@ func (m *SenderMeter) AcceptReceiverAck(ack *LinkReceipt) (*LinkReceipt, error) 
 		return nil, err
 	}
 
+	// Wait only for a write which could be ahead of our transport counters.
+	// Release mu before synchronizing and look up the slot again afterwards:
+	// a renewal may have retired it. All original checks below still apply.
 	m.mu.Lock()
+	if s := m.slotForGrantLocked(ack.GrantHash); s != nil && len(s.pendingRes) != 0 &&
+		(ack.CumBytes > s.sentToTransportBytes || ack.CumPackets > s.sentToTransportPkts) {
+		m.mu.Unlock()
+		m.handoff.Lock()
+		m.handoff.Unlock()
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 
 	s := m.slotForGrantLocked(ack.GrantHash)
@@ -949,6 +1002,33 @@ func (m *SenderMeter) AcceptReceiverAck(ack *LinkReceipt) (*LinkReceipt, error) 
 
 	m.broadcastLocked()
 	return cp.Clone(), nil
+}
+
+// WaitDelivered is a cutover barrier for untagged data cells. The caller
+// serializes the transport writer but leaves ACK processing independent.
+// An unsent reservation can be released after the switch. Anything already
+// written must be covered by the authenticated cumulative receiver ACK.
+func (m *SenderMeter) WaitDelivered(ctx context.Context, probe func(string)) error {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		m.mu.Lock()
+		slot, changed := m.active, m.notify
+		drained := slot.sentToTransportBytes == slot.committedBytes
+		hash := slot.grant.GrantHash
+		m.mu.Unlock()
+		if ctx.Err() != nil || drained {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		case <-timer.C:
+			probe(hash)
+			timer.Reset(20 * time.Millisecond)
+		}
+	}
 }
 
 // QuotaSnapshot returns an atomic view of the active Grant quota and reservation state.

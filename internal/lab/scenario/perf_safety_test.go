@@ -298,7 +298,7 @@ func TestMetricsOnlyTelemetryPreservesCachedDetailsAndUntruncatedTotals(t *testi
 	if len(rs.Grants) != 1 || len(rs.Receipts) != runtimeview.DefaultMaxSummaryItems {
 		t.Fatalf("MetricsOnly tick erased cached details: grants=%d receipts=%d", len(rs.Grants), len(rs.Receipts))
 	}
-	if view["confirmed_wire_bytes"].(uint64) != 270000 || view["pending_estimate_amount"].(uint64) != 540000 {
+	if view["confirmed_wire_bytes"].(uint64) != 270000 || view["confirmed_amount"].(uint64) != 540000 {
 		t.Fatalf("expected full untruncated totals 270000/540000 (not 50-item sum 180000/360000), got %+v", view)
 	}
 

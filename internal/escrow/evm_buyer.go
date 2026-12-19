@@ -168,6 +168,12 @@ func BuyVoucherBatchEVM(ctx context.Context, cfg BuyerBatchConfig) (*BuyerBatchR
 	}
 	defer func() { _ = lock.Release() }()
 
+	walletLock, err := blindvoucher.LockWallet(cfg.WalletPath)
+	if err != nil {
+		return nil, err
+	}
+	defer walletLock.Close()
+
 	confs := cfg.Confirmations
 	if confs == 0 {
 		confs = manifest.Confirmations

@@ -35,6 +35,7 @@ type escrowdConfig struct {
 	AdminToken            string
 	UserToken             string
 	AccountTokensCSV      string
+	LabAnvilGasCap        bool
 	EVMRPC                string
 	EVMManifest           string
 	EVMTreasury           string
@@ -199,6 +200,7 @@ func startEscrowd(cfg escrowdConfig) (*runningEscrowd, error) {
 		var err error
 		evmBe, err = escrow.NewEVMTreasuryBackend(escrow.EVMBackendConfig{
 			RPCURL:                  cfg.EVMRPC,
+			LabAnvilGasCap:          cfg.LabAnvilGasCap,
 			ContractAddr:            cfg.EVMTreasury,
 			ExpectedChainID:         cfg.EVMChainID,
 			ExpectedCodeHash:        cfg.EVMCodeHash,
@@ -367,6 +369,7 @@ func main() {
 	flag.StringVar(&cfg.AdminToken, "admin-token", "", "Bearer token for /v1/admin/* and full balance /status (or DVPN_VVA_ADMIN_TOKEN)")
 	flag.StringVar(&cfg.UserToken, "user-token", "", "Bearer token for user deposit/mint/balance endpoints (or DVPN_VVA_USER_TOKEN)")
 	flag.StringVar(&cfg.AccountTokensCSV, "account-tokens", "", "optional comma-separated per-account tokens: acct1=tok1,acct2=tok2")
+	flag.BoolVar(&cfg.LabAnvilGasCap, "lab-anvil-gas-cap", false, "bound Lab gas bids to 3 gwei (loopback Anvil 31337 only)")
 	flag.StringVar(&cfg.EVMRPC, "evm-rpc", "", "optional EVM JSON-RPC URL to run escrowd against DVPNVoucherTreasury.sol instead of local JSON ledger")
 	flag.StringVar(&cfg.EVMManifest, "evm-manifest", "", "optional EVM deployment manifest JSON path (pins contract, chain_id, code_hash, admin, deploy_block)")
 	flag.StringVar(&cfg.EVMTreasury, "evm-treasury", "", "DVPNVoucherTreasury contract address (required when -evm-rpc is set unless -evm-manifest provided)")

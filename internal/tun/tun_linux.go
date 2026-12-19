@@ -24,24 +24,35 @@ type Device interface {
 
 // Native is a Linux TUN device. It carries raw IPv4/IPv6 packets.
 type Native struct {
-	f    *os.File
-	name string
+	f        *os.File
+	name     string
+	pollable bool
 }
 
 // Open creates/attaches a TUN device (requires CAP_NET_ADMIN or a user
 // namespace with /dev/net/tun access). The IP/MTU/routes are configured by
 // the caller (e.g. `ip addr add ... dev dvpn0`).
 func Open(name string) (*Native, error) {
-	f, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	return openNative(name, false)
+}
+
+// OpenInterruptible lets a long-lived relay release a single-queue interface
+// while its reverse loop is blocked in Read. Use the Go poller for this mode.
+func OpenInterruptible(name string) (*Native, error) {
+	return openNative(name, true)
+}
+
+func openNative(name string, pollable bool) (*Native, error) {
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
 	var ifr [40]byte
 	copy(ifr[:ifNameSz], name)
 	*(*uint16)(unsafe.Pointer(&ifr[ifNameSz])) = iffTun | iffNoPI
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), tunSetIff, uintptr(unsafe.Pointer(&ifr[0])))
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), tunSetIff, uintptr(unsafe.Pointer(&ifr[0])))
 	if errno != 0 {
-		f.Close()
+		syscall.Close(fd)
 		return nil, errno
 	}
 	actual := ""
@@ -54,15 +65,26 @@ func Open(name string) (*Native, error) {
 	if actual == "" {
 		actual = name
 	}
-	_ = syscall.SetNonblock(int(f.Fd()), false)
-	return &Native{f: f, name: actual}, nil
+	if pollable {
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			syscall.Close(fd)
+			return nil, err
+		}
+	}
+	return &Native{f: os.NewFile(uintptr(fd), "/dev/net/tun"), name: actual, pollable: pollable}, nil
 }
 
 func (d *Native) Read(p []byte) (int, error) {
+	if d.pollable {
+		return d.f.Read(p)
+	}
 	return syscall.Read(int(d.f.Fd()), p)
 }
 
 func (d *Native) Write(p []byte) (int, error) {
+	if d.pollable {
+		return d.f.Write(p)
+	}
 	return syscall.Write(int(d.f.Fd()), p)
 }
 func (d *Native) Close() error { return d.f.Close() }

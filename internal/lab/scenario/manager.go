@@ -87,6 +87,7 @@ type SettlementOpResult struct {
 	RelayID            string    `json:"relay_id"`
 	LedgerMode         string    `json:"ledger_mode"`
 	ReceiptsSubmitted  int       `json:"receipts_submitted"`
+	ReceiptsClosed     int       `json:"receipts_closed,omitempty"`
 	ReceiptsNew        int       `json:"receipts_new"`
 	ReceiptsIdempotent int       `json:"receipts_idempotent"`
 	DeltaBytes         uint64    `json:"delta_bytes"`
@@ -104,7 +105,7 @@ type RefundOpResult struct {
 	GrantsRefunded  int       `json:"grants_refunded"`
 	RefundedAmount  uint64    `json:"refunded_amount"`
 	Destination     string    `json:"destination"`
-	RemainingLocked uint64    `json:"remaining_locked"`
+	RemainingLocked *uint64   `json:"remaining_locked"`
 	Conserved       *bool     `json:"conserved,omitempty"`
 	Timestamp       time.Time `json:"timestamp"`
 	SkippedReasons  []string  `json:"skipped_reasons,omitempty"`
@@ -160,70 +161,80 @@ type walletRPCState struct {
 
 type cachedRelayTotals struct {
 	confirmedWireBytes uint64
-	pendingEstAmount   uint64
+	confirmedAmount    uint64
 }
 
 // Manager coordinates isolated runs, Anvil/escrowd, the unshare -Urnm dp-agent,
 // live telemetry snapshots, and role-isolated Client/Relay/Lab APIs.
 type Manager struct {
+	transfer    TransferConfig
+	settler     *backgroundSettlement
+	settleMu    sync.Mutex
 	cfg         ManagerConfig
 	bus         *events.Bus
 	auth        *auth.Manager
 	perf        *apiPerfTracker
 	preflightFn func(string) error
 
-	mu                   sync.RWMutex
-	runDir               *supervisor.RunDir
-	sup                  *supervisor.Supervisor
-	telemetrySrv         *runtimeview.TelemetryServer
-	profile              string
-	paddingMode          string
-	runState             string // IDLE | STARTING | RUNNING | STOPPING | STOPPED | FAILED
-	startedAt            time.Time
-	lastError            string
-	manifest             *supervisor.RunManifest
-	ports                map[string]int
-	evmInfo              *EVMRuntimeInfo
-	evmManifest          *escrow.EVMDeploymentManifest
-	evmManifestPath      string
-	escrowURL            string
-	escrowPubHex         string
-	escrowGrace          time.Duration
-	escrowAdminToken     string
-	escrowUserToken      string
-	dpControlSock        string
-	dpControlToken       string
-	dpClient             *http.Client
-	dpReady              bool
-	relayIdentities      map[string]DPRelayIdentity
-	clientSnap           *runtimeview.ClientSnapshot
-	relaySnaps           map[string]*runtimeview.RelaySnapshot
-	walletLastStatus     string
-	walletLastBatchID    string
-	walletLastTxHash     string
-	walletLastError      string
-	lastTraffic          *DPTrafficResp
-	lastRefund           *RefundOpResult
-	lastSettleByRelay    map[string]*SettlementOpResult
-	onionSettledBal      map[string]uint64
-	lastReport           *RunReport
-	grantTTLDefault      int
-	hasConnectedOnce     bool
-	clientGrantTTL       int
-	idemCache            map[string]any
-	cachedEscrowStatus   *escrow.StatusResponse
-	cachedEscrowReach    string
-	cachedEscrowAt       time.Time
-	cachedWallet         *runtimeview.WalletSummary
-	cachedWalletDisk     *runtimeview.WalletSummary
-	cachedWalletFileSig  string
-	cachedFundedExpiries []int64
-	cachedWalletRPC      walletRPCState
-	cachedRelayBals      map[string]cachedRelayBal
-	cachedRelayTotals    map[string]cachedRelayTotals
-	samplerCancel        context.CancelFunc
-	samplerDone          chan struct{}
-	samplerWake          chan struct{}
+	// op serializes mutations across all roles. Never held by snapshot readers.
+	op                sync.Mutex
+	sampleMu          sync.Mutex
+	used              bool
+	clientReserved    bool // set before dial, cleared only after a confirmed disconnect
+	reportSecrets     []string
+	mu                sync.RWMutex
+	runDir            *supervisor.RunDir
+	sup               *supervisor.Supervisor
+	telemetrySrv      *runtimeview.TelemetryServer
+	profile           string
+	paddingMode       string
+	runState          string // IDLE | STARTING | RUNNING | STOPPING | STOPPED | FAILED
+	startedAt         time.Time
+	lastError         string
+	manifest          *supervisor.RunManifest
+	ports             map[string]int
+	evmInfo           *EVMRuntimeInfo
+	evmManifest       *escrow.EVMDeploymentManifest
+	evmManifestPath   string
+	escrowURL         string
+	escrowPubHex      string
+	escrowGrace       time.Duration
+	escrowAdminToken  string
+	escrowUserToken   string
+	dpControlSock     string
+	dpControlToken    string
+	dpClient          *http.Client
+	dpReady           bool
+	relayIdentities   map[string]DPRelayIdentity
+	clientSnap        *runtimeview.ClientSnapshot
+	relaySnaps        map[string]*runtimeview.RelaySnapshot
+	walletLastStatus  string
+	walletLastBatchID string
+	walletLastTxHash  string
+	walletLastError   string
+	lastTraffic       *DPTrafficResp
+	lastRefund        *RefundOpResult
+	lastSettleByRelay map[string]*SettlementOpResult
+	onionSettledBal   map[string]uint64
+	lastReport        *RunReport
+	grantTTLDefault   int
+	hasConnectedOnce  bool
+	clientGrantTTL    int
+
+	cachedEscrowStatus  *escrow.StatusResponse
+	cachedEscrowReach   string
+	cachedEscrowAt      time.Time
+	cachedWallet        *runtimeview.WalletSummary
+	cachedWalletDisk    *runtimeview.WalletSummary
+	cachedWalletFileSig string
+	cachedGrants        []*onionmeter.LinkGrant
+	cachedPending       map[string]pendingSample
+	cachedWalletRPC     walletRPCState
+	cachedRelayBals     map[string]cachedRelayBal
+	cachedRelayTotals   map[string]cachedRelayTotals
+	samplerCancel       context.CancelFunc
+	samplerDone         chan struct{}
+	samplerWake         chan struct{}
 }
 
 // NewManager initializes the Lab Manager (without starting any run yet).
@@ -263,7 +274,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		lastSettleByRelay: make(map[string]*SettlementOpResult),
 		onionSettledBal:   make(map[string]uint64),
 		grantTTLDefault:   120,
-		idemCache:         make(map[string]any),
+
 		cachedEscrowReach: "N/A",
 		cachedRelayBals:   make(map[string]cachedRelayBal),
 		cachedRelayTotals: make(map[string]cachedRelayTotals),
@@ -271,9 +282,13 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}, nil
 }
 
-func (m *Manager) Bus() *events.Bus      { return m.bus }
-func (m *Manager) Auth() *auth.Manager   { return m.auth }
-func (m *Manager) Config() ManagerConfig { return m.cfg }
+func (m *Manager) Bus() *events.Bus    { return m.bus }
+func (m *Manager) Auth() *auth.Manager { return m.auth }
+func (m *Manager) Config() ManagerConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg
+}
 
 // SetUIAddr records the resolved loopback HTTP address into the active manifest.
 func (m *Manager) SetUIAddr(addr string) {
@@ -298,6 +313,10 @@ func (m *Manager) ActiveRunID() string {
 
 // CreateRun allocates a brand-new isolated run directory with marker and manifest.
 func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifest, error) {
+	if !m.op.TryLock() {
+		return nil, errBusy
+	}
+	defer m.op.Unlock()
 	profile = normalizeProfile(profile)
 	if profile == "" {
 		return nil, fmt.Errorf("unsupported profile; choose one of: %s, %s, %s, %s, %s",
@@ -314,9 +333,12 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 		return nil, fmt.Errorf("preflight failed for profile %s: %w", profile, err)
 	}
 
-	// Stop any previously active run cleanly before switching to a fresh run dir.
-	if prev := m.ActiveRunID(); prev != "" {
-		_ = m.StopRun(prev)
+	m.mu.RLock()
+	state := m.runState
+	addr := m.cfg.UIAddr
+	m.mu.RUnlock()
+	if state != "IDLE" && state != runtimeview.ProcessStopped && state != runtimeview.ProcessFailed {
+		return nil, errors.New("已有运行，请先明确停止，或另开终端用 --run-once 独立验收")
 	}
 
 	rd, err := supervisor.CreateRunDir(m.cfg.RunRoot, profile, paddingMode)
@@ -324,7 +346,9 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 		return nil, err
 	}
 	// Write 0600 role access tokens strictly under keys/ (never served via HTTP).
-	_ = m.auth.WriteAccessFile0600(filepath.Join(rd.KeysDir, "ui-access.json"))
+	if err := m.auth.WriteAccessFile0600(filepath.Join(rd.KeysDir, "ui-access.json")); err != nil {
+		return nil, err
+	}
 
 	manifest := &supervisor.RunManifest{
 		Schema:      "dvpn-lab-manifest/v1",
@@ -333,12 +357,14 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 		PaddingMode: paddingMode,
 		RunDir:      rd.Path,
 		CreatedAt:   time.Now().UTC(),
-		UIAddr:      m.cfg.UIAddr,
+		UIAddr:      addr,
 		Ports:       make(map[string]int),
 		PIDs:        make(map[string]int),
 		Status:      "CREATED",
 	}
-	_ = rd.SaveManifest(manifest)
+	if err := rd.SaveManifest(manifest); err != nil {
+		return nil, err
+	}
 
 	m.mu.Lock()
 	m.runDir = rd
@@ -355,6 +381,8 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 	m.evmManifestPath = ""
 	m.escrowURL = ""
 	m.escrowPubHex = ""
+	m.transfer = TransferConfig{}
+	m.settler = nil
 	m.escrowGrace = m.cfg.DefaultGrace
 	m.escrowAdminToken = ""
 	m.escrowUserToken = ""
@@ -375,14 +403,17 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 	m.onionSettledBal = make(map[string]uint64)
 	m.lastReport = nil
 	m.hasConnectedOnce = false
-	m.idemCache = make(map[string]any)
+	m.used, m.clientReserved = false, false
+	m.grantTTLDefault, m.clientGrantTTL = 120, 0
+	m.reportSecrets = nil
 	m.cachedEscrowStatus = nil
 	m.cachedEscrowReach = "N/A"
 	m.cachedEscrowAt = time.Time{}
 	m.cachedWallet = nil
 	m.cachedWalletDisk = nil
 	m.cachedWalletFileSig = ""
-	m.cachedFundedExpiries = nil
+	m.cachedGrants = nil
+	m.cachedPending = nil
 	m.cachedWalletRPC = walletRPCState{}
 	m.cachedRelayBals = make(map[string]cachedRelayBal)
 	m.cachedRelayTotals = make(map[string]cachedRelayTotals)
@@ -394,41 +425,58 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 		"profile": profile,
 		"run_id":  rd.RunID,
 	})
-	return manifest, nil
+	cp := *manifest
+	return &cp, nil
 }
 
 // StartOptions customize a StartRun call.
 type StartOptions struct {
-	Profile     string `json:"profile,omitempty"`
-	PaddingMode string `json:"padding_mode,omitempty"`
-	SeedAlice   uint64 `json:"seed_alice,omitempty"`
-	GrantTTLSec int    `json:"grant_ttl_sec,omitempty"`
-	GraceSec    uint64 `json:"grace_sec,omitempty"`
-	AutoBuy     int    `json:"auto_buy,omitempty"`
-	AutoConnect bool   `json:"auto_connect,omitempty"`
+	Transfer    TransferConfig `json:"transfer,omitempty"`
+	Profile     string         `json:"profile,omitempty"`
+	PaddingMode string         `json:"padding_mode,omitempty"`
+	SeedAlice   uint64         `json:"seed_alice,omitempty"`
+	GrantTTLSec int            `json:"grant_ttl_sec,omitempty"`
+	GraceSec    uint64         `json:"grace_sec,omitempty"`
+	AutoBuy     int            `json:"auto_buy,omitempty"`
+	AutoConnect bool           `json:"auto_connect,omitempty"`
 }
 
 // StartRun launches all infrastructure & services required by the selected profile.
 func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions) error {
+	if !m.op.TryLock() {
+		return errBusy
+	}
+	defer m.op.Unlock()
 	m.mu.Lock()
 	if m.runDir == nil || m.runDir.RunID != runID {
 		m.mu.Unlock()
 		return fmt.Errorf("run %q is not the active run", runID)
 	}
-	if opts.Profile != "" {
-		if p := normalizeProfile(opts.Profile); p != "" {
-			m.profile = p
-		}
+	if m.runState != "CREATED" {
+		m.mu.Unlock()
+		return errors.New("只能启动新建的运行，不能重复启动或复用已停止的目录")
 	}
-	if opts.PaddingMode != "" {
-		m.paddingMode = opts.PaddingMode
+	if (opts.Profile != "" && normalizeProfile(opts.Profile) != m.profile) || (opts.PaddingMode != "" && opts.PaddingMode != m.paddingMode) {
+		m.mu.Unlock()
+		return errors.New("启动配置与创建时不符")
 	}
+	if opts.AutoBuy < 0 || opts.AutoBuy > 50 || (opts.AutoConnect && (m.profile == ProfileSchemeALocal || m.profile == ProfileSchemeAEVMLocal) && opts.AutoBuy < 5) {
+		m.mu.Unlock()
+		return errors.New("自动购券限 0 到 50 张，Scheme A 自动连接至少需要 5 张")
+	}
+	if err := opts.configureTransfer(m.profile, m.paddingMode); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.transfer = opts.Transfer
+	m.used = opts.AutoBuy > 0 || opts.AutoConnect
 	if opts.GrantTTLSec > 0 {
 		m.grantTTLDefault = opts.GrantTTLSec
 	}
 	if opts.GraceSec > 0 {
 		m.escrowGrace = time.Duration(opts.GraceSec) * time.Second
 	}
+	m.transfer.Grace = uint64(m.escrowGrace / time.Second)
 	profile := m.profile
 	paddingMode := m.paddingMode
 	rd := m.runDir
@@ -438,6 +486,7 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 	m.mu.Unlock()
 
 	fail := func(err error) error {
+		_ = m.stopRun(runID)
 		m.mu.Lock()
 		m.runState = runtimeview.ProcessFailed
 		m.lastError = runtimeview.SanitizeString(err.Error())
@@ -529,12 +578,12 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 
 	// Optional initial voucher purchase + circuit dial for 1-click live demos.
 	if opts.AutoBuy > 0 && (profileUsesEVM(profile) || profile == ProfileSchemeALocal) {
-		if _, err := m.ClientBuyVouchers(ctx, runID, fmt.Sprintf("init-buy-%s", runID), uint32(opts.AutoBuy)); err != nil {
+		if _, err := m.clientBuyVouchers(ctx, runID, fmt.Sprintf("init-buy-%s", runID), uint32(opts.AutoBuy)); err != nil {
 			return fail(fmt.Errorf("initial auto-buy vouchers: %w", err))
 		}
 	}
 	if opts.AutoConnect && profileUsesDataPlane(profile) {
-		if _, err := m.ClientConnect(ctx, runID, opts.GrantTTLSec, false); err != nil {
+		if _, err := m.clientConnect(ctx, runID, opts.GrantTTLSec, false, demoGrantBytes); err != nil {
 			return fail(fmt.Errorf("initial auto-connect client: %w", err))
 		}
 	}
@@ -555,12 +604,23 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 // order (client -> relays -> netns infra -> escrowd -> anvil) while preserving
 // all run artifacts and report.json.
 func (m *Manager) StopRun(runID string) error {
-	m.stopBackgroundSampler()
+	if !m.op.TryLock() {
+		return errBusy
+	}
+	defer m.op.Unlock()
+	return m.stopRun(runID)
+}
+
+func (m *Manager) stopRun(runID string) error {
 
 	m.mu.Lock()
 	if m.runDir == nil || m.runDir.RunID != runID {
 		m.mu.Unlock()
 		return fmt.Errorf("run %q is not active", runID)
+	}
+	if m.runState == runtimeview.ProcessStopped || m.runState == runtimeview.ProcessFailed {
+		m.mu.Unlock()
+		return nil
 	}
 	m.runState = runtimeview.ProcessStopping
 	dpCli := m.dpClient
@@ -571,6 +631,8 @@ func (m *Manager) StopRun(runID string) error {
 	m.dpReady = false
 	m.mu.Unlock()
 
+	m.settler.disconnecting()
+	m.stopBackgroundSampler()
 	// 1. Ask dp-agent inside unshare -Urnm to gracefully shut down client -> relays -> infra.
 	if dpCli != nil && dpTok != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -579,6 +641,7 @@ func (m *Manager) StopRun(runID string) error {
 		cancel()
 	}
 
+	settleErr := m.finishSettler(context.Background())
 	// 2. Stop host-side managed subprocesses in reverse order (dp-agent -> escrowd -> anvil).
 	if sup != nil {
 		sup.StopAll()
@@ -592,8 +655,20 @@ func (m *Manager) StopRun(runID string) error {
 	}
 
 	m.mu.Lock()
+	m.cachedEscrowReach = "STOPPED"
+	m.cachedPending = nil
+	if m.cachedWallet != nil {
+		cp := *m.cachedWallet
+		cp.BalanceStatus, cp.RefundBalanceStatus, cp.GrantBalanceStatus = "STALE", "STALE", "STALE"
+		m.cachedWallet = &cp
+	}
+	for id, v := range m.cachedRelayBals {
+		v.status = "STALE"
+		m.cachedRelayBals[id] = v
+	}
 	m.runState = runtimeview.ProcessStopped
 	m.dpClient = nil
+	m.clientReserved = false
 	m.telemetrySrv = nil
 	if m.clientSnap != nil {
 		cp := *m.clientSnap
@@ -620,13 +695,15 @@ func (m *Manager) StopRun(runID string) error {
 		"name":  "run",
 		"state": runtimeview.ProcessStopped,
 	})
-	return nil
+	return settleErr
 }
 
 // Close stops any active run during server shutdown (Ctrl+C).
 func (m *Manager) Close() {
+	m.op.Lock()
+	defer m.op.Unlock()
 	if rid := m.ActiveRunID(); rid != "" {
-		_ = m.StopRun(rid)
+		_ = m.stopRun(rid)
 	}
 }
 
@@ -654,7 +731,7 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 			"--host", "127.0.0.1",
 			"--port", strconv.Itoa(anvilPort),
 			"--chain-id", strconv.FormatUint(escrow.LocalAnvilChainID, 10),
-			"--preserve-historical-states",
+			"--silent", "--preserve-historical-states",
 			"--state", anvilState,
 			"--state-interval", "2",
 		},
@@ -735,10 +812,11 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 		Args: []string{
 			"-listen", fmt.Sprintf("127.0.0.1:%d", escrowPort),
 			"-evm-rpc", rpcURL,
+			"-lab-anvil-gas-cap=" + strconv.FormatBool(m.transfer.streaming()),
 			"-evm-manifest", manifestPath,
 			"-key-dir", keysDir,
 			"-evm-data-dir", dataDir,
-			"-denomination", strconv.FormatUint(defaultVoucherDen, 10),
+			"-denomination", strconv.FormatUint(m.transfer.Denomination, 10),
 			"-key-ttl", "24h",
 			"-grace", fmt.Sprintf("%ds", graceSec),
 			"-pub-out", pubOut,
@@ -794,7 +872,7 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 	if seedAmt == 0 {
 		seedAmt = 600_000
 	}
-	if _, err := m.AdminIssueCredits(ctx, rd.RunID, "init-seed-alice-"+rd.RunID, anvilAliceAddr, seedAmt); err != nil {
+	if _, err := m.adminIssueCredits(ctx, rd.RunID, "init-seed-alice-"+rd.RunID, anvilAliceAddr, seedAmt); err != nil {
 		return fmt.Errorf("seed alice initial credits: %w", err)
 	}
 	return nil
@@ -828,7 +906,7 @@ func (m *Manager) startLocalEscrow(ctx context.Context, rd *supervisor.RunDir, s
 			"-listen", fmt.Sprintf("127.0.0.1:%d", escrowPort),
 			"-state", statePath,
 			"-key-dir", keysDir,
-			"-denomination", strconv.FormatUint(defaultVoucherDen, 10),
+			"-denomination", strconv.FormatUint(m.transfer.Denomination, 10),
 			"-key-ttl", "24h",
 			"-grace", fmt.Sprintf("%ds", graceSec),
 			"-pub-out", pubOut,
@@ -864,7 +942,7 @@ func (m *Manager) startLocalEscrow(ctx context.Context, rd *supervisor.RunDir, s
 	if seedAmt == 0 {
 		seedAmt = 600_000
 	}
-	if _, err := m.AdminIssueCredits(ctx, rd.RunID, "init-seed-alice-"+rd.RunID, "alice", seedAmt); err != nil {
+	if _, err := m.adminIssueCredits(ctx, rd.RunID, "init-seed-alice-"+rd.RunID, "alice", seedAmt); err != nil {
 		return fmt.Errorf("seed local alice credits: %w", err)
 	}
 	return nil
@@ -924,8 +1002,7 @@ func (m *Manager) startDataPlaneAndRelays(
 	dpUp := false
 	for i := 0; i < 60; i++ {
 		if !sup.IsAlive("dp-agent") {
-			raw, _ := os.ReadFile(filepath.Join(rd.LogsDir, "dp-agent.log"))
-			return fmt.Errorf("dp-agent exited early: %s", runtimeview.SanitizeString(strings.TrimSpace(string(raw))))
+			return errors.New("dp-agent exited early, see local dp-agent.log")
 		}
 		var h map[string]any
 		if callErr := doDPCall(ctx, dpCLI, dpTok, "/health", nil, &h); callErr == nil {
@@ -941,6 +1018,7 @@ func (m *Manager) startDataPlaneAndRelays(
 
 	var infraResp DPStartInfraResp
 	if err := doDPCall(ctx, dpCLI, dpTok, "/start-infra", DPStartInfraReq{
+		Transfer:          m.transfer,
 		RunID:             rd.RunID,
 		PaddingMode:       paddingMode,
 		RequireEscrow:     requireEscrow,
@@ -963,6 +1041,9 @@ func (m *Manager) startDataPlaneAndRelays(
 
 	m.mu.Lock()
 	m.dpControlSock = dpSock
+	for _, tok := range teleTokens {
+		m.reportSecrets = append(m.reportSecrets, tok)
+	}
 	m.dpControlToken = dpTok
 	m.dpClient = dpCLI
 	m.dpReady = true
@@ -995,7 +1076,7 @@ func (m *Manager) startDataPlaneAndRelays(
 // counter updates remain O(1) without erasing detail tables.
 func (m *Manager) onTelemetryEnvelope(env runtimeview.TelemetryEnvelope) {
 	m.mu.Lock()
-	if m.runDir == nil || (env.RunID != "" && env.RunID != m.runDir.RunID) {
+	if m.runDir == nil || m.runState == runtimeview.ProcessStopping || m.runState == runtimeview.ProcessStopped || m.runState == runtimeview.ProcessFailed || (env.RunID != "" && env.RunID != m.runDir.RunID) {
 		m.mu.Unlock()
 		return
 	}
@@ -1003,8 +1084,12 @@ func (m *Manager) onTelemetryEnvelope(env runtimeview.TelemetryEnvelope) {
 	switch env.Role {
 	case "client":
 		if env.Client != nil {
+			if m.clientSnap != nil && env.Client.UpdatedAt.Before(m.clientSnap.UpdatedAt) {
+				m.mu.Unlock()
+				return
+			}
 			cp := *env.Client
-			if cp.MetricsOnly && m.clientSnap != nil {
+			if cp.MetricsOnly && m.clientSnap != nil && cp.CircID == m.clientSnap.CircID {
 				cp.Grants = m.clientSnap.Grants
 				cp.Receipts = m.clientSnap.Receipts
 				cp.GrantsTruncated = m.clientSnap.GrantsTruncated
@@ -1019,6 +1104,10 @@ func (m *Manager) onTelemetryEnvelope(env runtimeview.TelemetryEnvelope) {
 		if env.Relay != nil {
 			cp := *env.Relay
 			prev := m.relaySnaps[env.SenderID]
+			if prev != nil && cp.UpdatedAt.Before(prev.UpdatedAt) {
+				m.mu.Unlock()
+				return
+			}
 			if cp.MetricsOnly && prev != nil {
 				cp.Grants = prev.Grants
 				cp.Receipts = prev.Receipts
@@ -1032,19 +1121,19 @@ func (m *Manager) onTelemetryEnvelope(env runtimeview.TelemetryEnvelope) {
 				if cp.TotalConfirmedWireBytes > 0 || cp.TotalPendingEstimateAmount > 0 {
 					m.cachedRelayTotals[env.SenderID] = cachedRelayTotals{
 						confirmedWireBytes: cp.TotalConfirmedWireBytes,
-						pendingEstAmount:   cp.TotalPendingEstimateAmount,
+						confirmedAmount:    cp.TotalPendingEstimateAmount,
 					}
 				} else {
 					prevTotals := m.cachedRelayTotals[env.SenderID]
 					cp.TotalConfirmedWireBytes = prevTotals.confirmedWireBytes
-					cp.TotalPendingEstimateAmount = prevTotals.pendingEstAmount
+					cp.TotalPendingEstimateAmount = prevTotals.confirmedAmount
 				}
 			} else {
 				// Always trust the data-plane full untruncated aggregates rather than
 				// summing truncated UI summary slices (which cap at 50 items).
 				m.cachedRelayTotals[env.SenderID] = cachedRelayTotals{
 					confirmedWireBytes: cp.TotalConfirmedWireBytes,
-					pendingEstAmount:   cp.TotalPendingEstimateAmount,
+					confirmedAmount:    cp.TotalPendingEstimateAmount,
 				}
 			}
 			m.relaySnaps[env.SenderID] = &cp
@@ -1073,7 +1162,7 @@ func (m *Manager) onTelemetryEnvelope(env runtimeview.TelemetryEnvelope) {
 // Operator / Lab Actions (strictly RoleLab)
 // -----------------------------------------------------------------------------
 
-func (m *Manager) AdminIssueCredits(ctx context.Context, runID, reqID, account string, amount uint64) (map[string]any, error) {
+func (m *Manager) adminIssueCredits(ctx context.Context, runID, reqID, account string, amount uint64) (map[string]any, error) {
 	m.mu.RLock()
 	if m.runDir == nil || m.runDir.RunID != runID {
 		m.mu.RUnlock()
@@ -1111,10 +1200,6 @@ func (m *Manager) AdminIssueCredits(ctx context.Context, runID, reqID, account s
 		"balance":    bal,
 	}
 	m.refreshSlowState(ctx)
-	m.bus.Publish(runID, runtimeview.EventClientWalletSummaryChanged, runtimeview.ScopeClient, "escrowd", map[string]any{
-		"account": account,
-		"balance": bal,
-	})
 	m.bus.Publish(runID, runtimeview.EventProcessStateChanged, runtimeview.ScopeLab, "escrowd", map[string]any{
 		"action":     "credits_issued",
 		"request_id": reqID,
@@ -1123,7 +1208,7 @@ func (m *Manager) AdminIssueCredits(ctx context.Context, runID, reqID, account s
 	return res, nil
 }
 
-func (m *Manager) AdminSetPaused(ctx context.Context, runID string, paused bool) (map[string]any, error) {
+func (m *Manager) adminSetPaused(ctx context.Context, runID string, paused bool) (map[string]any, error) {
 	m.mu.RLock()
 	if m.runDir == nil || m.runDir.RunID != runID {
 		m.mu.RUnlock()
@@ -1153,11 +1238,15 @@ func (m *Manager) AdminSetPaused(ctx context.Context, runID string, paused bool)
 // Client Actions (strictly RoleClient; buyer keys stay inside Go!)
 // -----------------------------------------------------------------------------
 
-func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, count uint32) (map[string]any, error) {
+func (m *Manager) clientBuyVouchers(ctx context.Context, runID, reqID string, count uint32) (map[string]any, error) {
 	if count == 0 || count > 50 {
 		return nil, errors.New("voucher count must be between 1 and 50")
 	}
 	m.mu.RLock()
+	if m.clientReserved {
+		m.mu.RUnlock()
+		return nil, errOnline
+	}
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
 		return nil, errors.New("no active run")
@@ -1174,8 +1263,9 @@ func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, co
 		return nil, errors.New("active profile does not use blind-voucher escrow")
 	}
 	walletPath := filepath.Join(rd.ClientDir, "wallet.json")
-	if strings.TrimSpace(reqID) == "" {
-		reqID = "client-buy-" + randomHexOrPanic(8)
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return nil, errors.New("购券必须提供稳定的 request_id，重试时请沿用原编号")
 	}
 
 	if profileUsesEVM(profile) {
@@ -1207,67 +1297,23 @@ func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, co
 		m.walletLastError = ""
 		m.mu.Unlock()
 		m.refreshSlowState(ctx)
-		out, _ := runtimeview.StructToSanitizedMap(res)
+		out, err := runtimeview.StructToSanitizedMap(res)
+		if err != nil {
+			return nil, err
+		}
 		out["ok"] = true
 		out["ledger_mode"] = "evm-anvil-31337"
 		m.bus.Publish(rd.RunID, runtimeview.EventClientWalletSummaryChanged, runtimeview.ScopeClient, "client-agent", out)
 		return out, nil
 	}
 
-	// Local Go JSON Escrow mode: real RFC 9474 client-side blinding + /v1/vouchers/mint-blind.
-	m.mu.Lock()
-	if cached, ok := m.idemCache["buy:"+reqID]; ok {
+	wallet, ks, err := buyLocal(ctx, escrowURL, userTok, walletPath, reqID, count)
+	if err != nil {
+		m.mu.Lock()
+		m.walletLastStatus = "FAILED"
+		m.walletLastError = runtimeview.SanitizeString(err.Error())
 		m.mu.Unlock()
-		return cached.(map[string]any), nil
-	}
-	m.mu.Unlock()
-
-	cli := escrow.NewHTTPClient(escrowURL)
-	cli.AuthToken = userTok
-	off, err := cli.Offerings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var ks *blindvoucher.PublicKeySet
-	for _, c := range off.KeySets {
-		if c.Status == blindvoucher.KeyStatusActive {
-			ks = c
-			break
-		}
-	}
-	if ks == nil {
-		return nil, errors.New("no ACTIVE issuer keyset in escrowd")
-	}
-
-	wallet, err := blindvoucher.LoadWalletJSON(walletPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			wallet = &blindvoucher.Wallet{}
-		} else {
-			return nil, err
-		}
-	}
-	wallet.EscrowPub = append([]byte(nil), off.EscrowPub...)
-	now := time.Now().UTC()
-	for i := uint32(0); i < count; i++ {
-		blinded, bst, berr := blindvoucher.PrepareAndBlind(ks)
-		if berr != nil {
-			return nil, berr
-		}
-		bsig, merr := cli.MintBlindVoucher(ctx, "alice", ks.KeyID, blinded)
-		if merr != nil {
-			return nil, merr
-		}
-		v, ferr := blindvoucher.Finalize(ks, bst, bsig, now)
-		if ferr != nil {
-			return nil, ferr
-		}
-		wallet.Entries = append(wallet.Entries, &blindvoucher.WalletEntry{
-			Voucher:    v,
-			RedeemPriv: append([]byte(nil), bst.RedeemPriv...),
-		})
-	}
-	if err := blindvoucher.SaveWalletJSON(walletPath, wallet); err != nil {
+		m.refreshSlowState(ctx)
 		return nil, err
 	}
 	avail := 0
@@ -1294,15 +1340,19 @@ func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, co
 	m.walletLastBatchID = reqID
 	m.walletLastTxHash = ""
 	m.walletLastError = ""
-	m.idemCache["buy:"+reqID] = res
+
 	m.mu.Unlock()
 	m.refreshSlowState(ctx)
 	m.bus.Publish(rd.RunID, runtimeview.EventClientWalletSummaryChanged, runtimeview.ScopeClient, "client-agent", res)
 	return res, nil
 }
 
-func (m *Manager) ClientConnect(ctx context.Context, runID string, grantTTLSec int, forceRefresh bool) (*DPConnectClientResp, error) {
+func (m *Manager) clientConnect(ctx context.Context, runID string, grantTTLSec int, forceRefresh bool, capBytes uint64) (*DPConnectClientResp, error) {
 	m.mu.RLock()
+	if m.clientReserved {
+		m.mu.RUnlock()
+		return nil, errOnline
+	}
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
 		return nil, errors.New("no active run")
@@ -1323,7 +1373,11 @@ func (m *Manager) ClientConnect(ctx context.Context, runID string, grantTTLSec i
 
 	maxBytes := uint64(1 << 20)
 	if profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal {
-		maxBytes = 9600 // Small Grant cap intentionally exercises live Scheme A AutoRenew.
+		maxBytes = capBytes
+		if m.transfer.streaming() {
+			maxBytes = m.transfer.Grant
+			grantTTLSec = m.transfer.TTL
+		}
 	}
 	req := DPConnectClientReq{
 		RefreshRoute: refresh,
@@ -1348,29 +1402,44 @@ func (m *Manager) ClientConnect(ctx context.Context, runID string, grantTTLSec i
 		}
 		req.VouchersPath = walletPath
 		req.JournalPath = filepath.Join(rd.ClientDir, "journal.json")
-		req.FundedOut = filepath.Join(rd.ClientDir, "funded-grants.json")
+		// The redemption journal spans reconnects. Only the manager materializes funded-grants.json.
 	}
 
+	m.mu.Lock()
+	if m.clientReserved {
+		m.mu.Unlock()
+		return nil, errOnline
+	}
+	m.clientReserved = true
+	m.clientSnap, m.lastTraffic = nil, nil
+	m.hasConnectedOnce = true // even a failed attempt may have used its tickets
+	m.mu.Unlock()
 	var resp DPConnectClientResp
-	if err := doDPCall(ctx, dpCLI, dpTok, "/connect-client", req, &resp); err != nil {
-		return nil, err
+	if err := doDPCall(ctx, dpCLI, dpTok, "/connect-client", req, &resp); err != nil || !resp.Connected || len(resp.Hops) != 3 {
+		if err == nil {
+			err = errors.New("三跳连接未确认")
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+		defer cancel()
+		return nil, errors.Join(err, m.clientDisconnect(cleanup, runID))
 	}
 	m.mu.Lock()
-	m.hasConnectedOnce = true
 	m.clientGrantTTL = grantTTLSec
-	if m.clientSnap != nil {
-		cp := *m.clientSnap
-		cp.Hops = resp.Hops
-		cp.HopCount = len(resp.Hops)
-		m.clientSnap = &cp
+	if m.clientSnap == nil {
+		m.clientSnap = &runtimeview.ClientSnapshot{RunID: runID, ClientID: "client-alice", Source: "lab-supervisor", ProcessState: runtimeview.ProcessRunning, CircuitState: runtimeview.CircuitEstablished, UpdatedAt: time.Now().UTC(), PaddingMode: m.paddingMode}
 	}
+	cp := *m.clientSnap
+	cp.Hops = resp.Hops
+	cp.HopCount = len(resp.Hops)
+	m.clientSnap = &cp
 	m.mu.Unlock()
+	m.startSettler()
 	m.syncDPProcesses(ctx)
 	m.wakeSampler()
 	return &resp, nil
 }
 
-func (m *Manager) ClientDisconnect(ctx context.Context, runID string) error {
+func (m *Manager) clientDisconnect(ctx context.Context, runID string) error {
 	m.mu.RLock()
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
@@ -1384,16 +1453,42 @@ func (m *Manager) ClientDisconnect(ctx context.Context, runID string) error {
 	dpTok := m.dpControlToken
 	m.mu.RUnlock()
 
-	var out map[string]any
+	var out struct {
+		OK        bool  `json:"ok"`
+		Connected *bool `json:"connected"`
+		ExitCode  *int  `json:"client_exit_code"`
+	}
+	m.settler.disconnecting()
 	if err := doDPCall(ctx, dpCLI, dpTok, "/disconnect-client", nil, &out); err != nil {
 		return err
 	}
+	if !out.OK || out.Connected == nil || *out.Connected {
+		return errors.New("断开未确认，请重试")
+	}
+	m.mu.Lock()
+	m.clientReserved = false
+	if m.clientSnap != nil {
+		cp := *m.clientSnap
+		cp.ProcessState, cp.CircuitState = runtimeview.ProcessStopped, runtimeview.CircuitDisconnected
+		cp.UpdatedAt = time.Now().UTC()
+		m.clientSnap = &cp
+	}
+	m.mu.Unlock()
 	m.syncDPProcesses(ctx)
 	m.wakeSampler()
+	return errors.Join(checkClientExit(out.ExitCode), m.finishSettler(ctx))
+}
+
+func checkClientExit(code *int) error {
+	// A failed handshake can end before a process exists. A terminated
+	// process with a nonzero status is never a clean acceptance run.
+	if code != nil && *code != 0 {
+		return fmt.Errorf("onion-client 异常退出，退出码 %d，连接已释放，请核对钱包日志", *code)
+	}
 	return nil
 }
 
-func (m *Manager) ClientSendTraffic(ctx context.Context, runID string, payloadBytes int) (*DPTrafficResp, error) {
+func (m *Manager) clientSendTraffic(ctx context.Context, runID string, payloadBytes int) (*DPTrafficResp, error) {
 	m.mu.RLock()
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
@@ -1409,7 +1504,14 @@ func (m *Manager) ClientSendTraffic(ctx context.Context, runID string, payloadBy
 	m.mu.RUnlock()
 
 	var resp DPTrafficResp
-	if err := doDPCall(ctx, dpCLI, dpTok, "/send-traffic", DPTrafficReq{PayloadBytes: payloadBytes}, &resp); err != nil {
+	err := doDPCall(ctx, dpCLI, dpTok, "/send-traffic", DPTrafficReq{PayloadBytes: payloadBytes}, &resp)
+	if err != nil || !resp.OK || resp.HTTPStatus != http.StatusOK || payloadBytes < 64 || payloadBytes > 256*1024 || resp.PayloadBytes != payloadBytes || resp.BodyBytes != len(probeBody(payloadBytes)) || resp.HeadersUS <= 0 || resp.TotalUS < resp.HeadersUS {
+		m.mu.Lock()
+		m.lastTraffic = nil
+		m.mu.Unlock()
+		if err == nil {
+			err = errors.New("HTTP 返回内容或计时不匹配")
+		}
 		return nil, err
 	}
 	m.mu.Lock()
@@ -1422,8 +1524,12 @@ func (m *Manager) ClientSendTraffic(ctx context.Context, runID string, payloadBy
 	return &resp, nil
 }
 
-func (m *Manager) ClientRecoverWallet(ctx context.Context, runID string) (map[string]any, error) {
+func (m *Manager) clientRecoverWallet(ctx context.Context, runID string) (map[string]any, error) {
 	m.mu.RLock()
+	if m.clientReserved {
+		m.mu.RUnlock()
+		return nil, errOnline
+	}
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
 		return nil, errors.New("no active run")
@@ -1438,13 +1544,18 @@ func (m *Manager) ClientRecoverWallet(ctx context.Context, runID string) (map[st
 	walletPath := filepath.Join(rd.ClientDir, "wallet.json")
 	fundedPath := filepath.Join(rd.ClientDir, "funded-grants.json")
 
+	lock, err := blindvoucher.LockWallet(walletPath)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	journal, err := blindvoucher.OpenRedemptionJournal(journalPath)
 	if err != nil {
 		return nil, err
 	}
-	var wallet *blindvoucher.Wallet
-	if w, werr := blindvoucher.LoadWalletJSON(walletPath); werr == nil {
-		wallet = w
+	wallet, err := blindvoucher.LoadWalletJSON(walletPath)
+	if err != nil {
+		return nil, err
 	}
 	cli := escrow.NewHTTPClient(escrowURL)
 	sum, err := journal.ReconcilePending(ctx, cli, wallet, walletPath)
@@ -1453,7 +1564,9 @@ func (m *Manager) ClientRecoverWallet(ctx context.Context, runID string) (map[st
 	}
 	// Merge confirmed journal entries into funded-grants.json for refund tracking.
 	confirmed := journal.ConfirmedEntries()
-	mergeConfirmedIntoFundedGrants(fundedPath, confirmed)
+	if err := mergeConfirmedIntoFundedGrants(fundedPath, confirmed); err != nil {
+		return nil, err
+	}
 
 	res := map[string]any{
 		"ok":               true,
@@ -1468,15 +1581,18 @@ func (m *Manager) ClientRecoverWallet(ctx context.Context, runID string) (map[st
 	return res, nil
 }
 
-func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*RefundOpResult, error) {
+func (m *Manager) clientClaimRefunds(ctx context.Context, runID string) (*RefundOpResult, error) {
 	m.mu.RLock()
+	if m.clientReserved {
+		m.mu.RUnlock()
+		return nil, errOnline
+	}
 	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
 		m.mu.RUnlock()
 		return nil, errors.New("no active run")
 	}
 	rd := m.runDir
 	escrowURL := m.escrowURL
-	adminTok := m.escrowAdminToken
 	isEVM := profileUsesEVM(m.profile)
 	m.mu.RUnlock()
 
@@ -1484,7 +1600,9 @@ func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*Refund
 		return nil, errors.New("escrow is not enabled in this profile")
 	}
 	// Ensure journal is reconciled into funded-grants.json first.
-	_, _ = m.ClientRecoverWallet(ctx, runID)
+	if _, err := m.clientRecoverWallet(ctx, runID); err != nil {
+		return nil, err
+	}
 
 	fundedPath := filepath.Join(rd.ClientDir, "funded-grants.json")
 	raw, err := os.ReadFile(fundedPath)
@@ -1499,18 +1617,33 @@ func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*Refund
 	if isEVM {
 		dest = anvilRefundAddr
 	}
+	// Match each refund to its own pre-claim lock. Do not compare a user's
+	// claim against the administrator's aggregate for all grants.
+	grants := make([]*onionmeter.LinkGrant, 0, len(funded))
+	for _, fg := range funded {
+		if fg == nil || fg.Grant == nil || len(fg.RedeemPriv) != 64 {
+			return nil, errUnverified
+		}
+		grants = append(grants, fg.Grant)
+	}
+	book, err := m.readBook(ctx, grants)
+	if err != nil {
+		return nil, err
+	}
 	cli := escrow.NewHTTPClient(escrowURL)
-	cli.AdminToken = adminTok
-
 	res := &RefundOpResult{
 		GrantsChecked: len(funded),
 		Destination:   dest,
 		Timestamp:     time.Now().UTC(),
 	}
 	for _, fg := range funded {
-		if fg == nil || fg.Grant == nil || len(fg.RedeemPriv) == 0 {
+		row := book.rows[fg.Grant.GrantHash]
+		if row.refunded || row.blocked || row.disputed || (!isEVM && !book.now.After(row.deadline)) {
+			res.SkippedReasons = append(res.SkippedReasons, fg.Grant.GrantHash[:12]+": already refunded or not eligible")
 			continue
 		}
+		// On idle Anvil the last block may predate expiry. The transaction
+		// itself is evaluated at the next block, by the unmodified contract.
 		authSig, serr := blindvoucher.SignRefundAuthorization(fg.Grant.GrantHash, dest, fg.RedeemPriv)
 		if serr != nil {
 			res.SkippedReasons = append(res.SkippedReasons, fg.Grant.GrantHash[:12]+": "+serr.Error())
@@ -1521,18 +1654,21 @@ func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*Refund
 			res.SkippedReasons = append(res.SkippedReasons, fg.Grant.GrantHash[:12]+": "+rerr.Error())
 			continue
 		}
+		if r == nil || r.TargetHash != fg.Grant.GrantHash || r.Kind != "GRANT_UNUSED" || r.DestAccount != dest || r.Amount != row.locked {
+			return nil, errors.New("refund confirmation mismatch")
+		}
 		res.GrantsRefunded++
 		res.RefundedAmount += r.Amount
 	}
-	if st, serr := cli.Status(ctx); serr == nil && st != nil {
-		c := st.Conservation.Conserved
-		res.Conserved = &c
-		res.RemainingLocked = st.Conservation.GrantLockedTotal
+	m.refreshSlowState(ctx)
+	m.mu.RLock()
+	if m.cachedWallet != nil && m.cachedWallet.GrantBalanceStatus == "VERIFIED" {
+		res.RemainingLocked = &m.cachedWallet.CurrentLocked
 	}
+	m.mu.RUnlock()
 	m.mu.Lock()
 	m.lastRefund = res
 	m.mu.Unlock()
-	m.refreshSlowState(ctx)
 	if payload, err := runtimeview.StructToSanitizedMap(res); err == nil {
 		m.bus.Publish(rd.RunID, runtimeview.EventClientWalletSummaryChanged, runtimeview.ScopeClient, "client-agent", payload)
 	}
@@ -1543,7 +1679,7 @@ func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*Refund
 // Relay Actions (strictly RoleRelay(relayID) — isolated per node!)
 // -----------------------------------------------------------------------------
 
-func (m *Manager) RelayControl(ctx context.Context, runID, relayID, action string) error {
+func (m *Manager) relayControl(ctx context.Context, runID, relayID, action string) error {
 	if !isKnownRelay(relayID) {
 		return fmt.Errorf("unknown relay %q", relayID)
 	}
@@ -1586,7 +1722,9 @@ func (m *Manager) RelayControl(ctx context.Context, runID, relayID, action strin
 
 // RelaySettle flushes receipts and submits ONLY relayID's own dual-signed
 // LinkReceipts to Escrow (or local onion ledger in onion-local mode).
-func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*SettlementOpResult, error) {
+func (m *Manager) relaySettle(ctx context.Context, runID, relayID string) (*SettlementOpResult, error) {
+	m.settleMu.Lock()
+	defer m.settleMu.Unlock()
 	if !isKnownRelay(relayID) {
 		return nil, fmt.Errorf("unknown relay %q", relayID)
 	}
@@ -1607,7 +1745,9 @@ func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*Sett
 	// Flush active receipts down the 3-hop chain so the relay's receipts.json is up to date.
 	if dpReady && dpCLI != nil {
 		var fOut map[string]any
-		_ = doDPCall(ctx, dpCLI, dpTok, "/flush-receipts", nil, &fOut)
+		if err := doDPCall(ctx, dpCLI, dpTok, "/flush-receipts", nil, &fOut); err != nil {
+			return nil, err
+		}
 	}
 
 	relayDir := rd.RelayDir(relayID)
@@ -1620,6 +1760,14 @@ func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*Sett
 		return nil, err
 	}
 
+	if len(rcpts) == 0 {
+		return nil, errors.New("no dual-signed receipts for this relay")
+	}
+	for _, r := range rcpts {
+		if r == nil || hex.EncodeToString(r.SenderPub) != ident.ReceiptPubHex || r.VerifyDualSigned() != nil {
+			return nil, errors.New("invalid receipt or wrong relay sender")
+		}
+	}
 	res := &SettlementOpResult{
 		RelayID:           relayID,
 		LedgerMode:        ledgerModeForProfile(profile),
@@ -1680,11 +1828,30 @@ func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*Sett
 		if escrowURL == "" {
 			return nil, errors.New("escrowd is not running")
 		}
+		j, err := blindvoucher.OpenRedemptionJournal(filepath.Join(rd.ClientDir, "journal.json"))
+		if err != nil {
+			return nil, err
+		}
+		grants, err := journalGrants(j)
+		if err != nil {
+			return nil, err
+		}
+		book, err := m.readBook(ctx, grants)
+		if err != nil {
+			return nil, err
+		}
+		rcpts, err = book.openReceipts(ident.ReceiptPubHex, rcpts)
+		if err != nil {
+			return nil, err
+		}
+		res.ReceiptsClosed = res.ReceiptsSubmitted - len(rcpts)
+		res.ReceiptsSubmitted = len(rcpts)
 		// Anonymous relay settlement: ZERO admin token, ZERO user token!
 		cli := escrow.NewHTTPClient(escrowURL)
 		for _, r := range rcpts {
 			sres, serr := cli.SettleReceipt(ctx, r)
 			if serr != nil {
+				m.refreshSlowState(ctx)
 				return nil, fmt.Errorf("escrow settle %s: %w", r.LinkKey(), serr)
 			}
 			if sres.Idempotent {
@@ -1711,6 +1878,7 @@ func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*Sett
 		now := time.Now().UTC()
 		m.mu.Lock()
 		if res.BalanceStatus == "VERIFIED" {
+			delete(m.cachedPending, relayID)
 			m.cachedRelayBals[relayID] = cachedRelayBal{
 				balance:        res.SettledBalance,
 				status:         "VERIFIED",
@@ -1744,11 +1912,21 @@ func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*Sett
 // -----------------------------------------------------------------------------
 
 func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (*RunReport, error) {
-	m.mu.RLock()
-	if m.runDir == nil || (runID != "" && m.runDir.RunID != runID) {
-		m.mu.RUnlock()
-		return nil, fmt.Errorf("run %q is not active", runID)
+	if !m.op.TryLock() {
+		return nil, errBusy
 	}
+	defer m.op.Unlock()
+	if scenarioName != "" && scenarioName != "full" && scenarioName != "measure" {
+		return nil, errors.New("unknown Lab scenario")
+	}
+	cfg := m.transfer
+	if cfg.streaming() && scenarioName == "measure" {
+		return nil, errors.New("measure 仅支持默认 demo 模式")
+	}
+	if err := m.beginAction(runID, true); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
 	rd := m.runDir
 	profile := m.profile
 	paddingMode := m.paddingMode
@@ -1798,8 +1976,8 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 		cmd := exec.CommandContext(ctx, "go", "test", "-race", "-count=1",
 			"./internal/runtimeview", "./internal/lab/...", "./internal/onionmeter", "./internal/blindvoucher", "./cmd/matrixlab")
 		cmd.Dir = m.cfg.RepoRoot
-		out, err := cmd.CombinedOutput()
-		record("T0", "Go component race tests", "component", err, strings.TrimSpace(string(out)), t0)
+		err := cmd.Run()
+		record("T0", "Go component race tests", "component", err, "component tests passed", t0)
 
 	case ProfileEVMLocal:
 		t1 := time.Now()
@@ -1816,11 +1994,11 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 		// Buyer batch purchase + idempotent retry (T9).
 		tBuy := time.Now()
 		reqID := "scenario-evm-batch-" + rd.RunID
-		r1, err := m.ClientBuyVouchers(ctx, rd.RunID, reqID, 3)
+		r1, err := m.clientBuyVouchers(ctx, rd.RunID, reqID, 3)
 		if record("T5-EVM", "EVM Buyer batch purchase (buyVoucherBatch + RFC 9474 blind sigs)", "evm-local", err,
 			fmt.Sprintf("batch_id=%v tx=%v count=3", r1["batch_id"], r1["tx_hash"]), tBuy) {
 			tRetry := time.Now()
-			r2, err2 := m.ClientBuyVouchers(ctx, rd.RunID, reqID, 3)
+			r2, err2 := m.clientBuyVouchers(ctx, rd.RunID, reqID, 3)
 			if err2 == nil && r2["resumed"] != true {
 				err2 = errors.New("retry did not resume existing batch")
 			}
@@ -1847,183 +2025,193 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 		if profileUsesEVM(profile) {
 			t1 := time.Now()
 			var err error
-			if evmInfo == nil || !evmInfo.Verified {
-				err = errors.New("Anvil 31337 / manifest not verified")
+			if evmInfo == nil || !evmInfo.Verified || evmInfo.ChainID != escrow.LocalAnvilChainID {
+				record("T1", "Local Anvil verification", cat, errors.New("Anvil 31337 / manifest not verified"), "", t1)
+				break
 			}
 			record("T1", "Local Anvil 31337 + DVPNVoucherTreasury verification", cat, err,
 				fmt.Sprintf("chain_id=%d contract=%s block=%d", evmInfo.ChainID, evmInfo.ContractAddress, evmInfo.DeployBlock), t1)
 		}
 
-		// Ensure enough blind vouchers for Escrow profiles (10 vouchers = initial 5 + live AutoRenew).
-		if profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal {
-			tBuy := time.Now()
-			wsum := m.refreshWalletSummary(ctx)
-			need := 10 - wsum.AvailableVouchers
-			if need > 0 {
-				res, err := m.ClientBuyVouchers(ctx, rd.RunID, "scenario-buy-"+rd.RunID, uint32(need))
-				if !record("T2-VOUCHER", "Blind voucher batch purchase (RFC 9474)", cat, err,
-					fmt.Sprintf("bought=%d available=%v tx=%v", need, res["wallet_available"], res["tx_hash"]), tBuy) {
-					break
-				}
-			} else {
-				record("T2-VOUCHER", "Blind voucher wallet ready", cat, nil,
-					fmt.Sprintf("available=%d", wsum.AvailableVouchers), tBuy)
-			}
-		}
-
-		// T3: Establish 3-hop PFS circuit over TLS 1.3 + ECH.
-		// Note: Anvil advances block.timestamp by >=1s per mined tx, so EVM mode
-		// uses a 45s GrantTTL (plenty of headroom across initial 5 + AutoRenew txs)
-		// and advances local Anvil block time in T10 for fast post-expiry refund testing.
-		t3 := time.Now()
-		ttl := 6
+		scheme := profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal
+		ttl, payload, capBytes := 12, 6400, uint64(demoGrantBytes)
 		if profileUsesEVM(profile) {
-			ttl = 45
-		} else if scenarioName == "interactive" {
 			ttl = 60
 		}
-		connResp, err := m.ClientConnect(ctx, rd.RunID, ttl, false)
-		if !record("T3", "3-hop PFS Onion circuit establishment (TLS 1.3 + ECH)", cat, err,
-			fmt.Sprintf("entry=%s hops=%d", safeEntry(connResp), safeHopCount(connResp)), t3) {
-			break
+		mode := "renewal-demo"
+		if scenarioName == "measure" && scheme {
+			payload, capBytes, mode = 3072, measurementGrantBytes, "short-transfer"
 		}
-
-		// T4: Real bidirectional HTTP traffic through Client TUN -> 3 Relays -> Exit TUN -> HTTP target.
-		t4 := time.Now()
-		trResp, err := m.ClientSendTraffic(ctx, rd.RunID, 6400)
-		if err == nil && (trResp == nil || !trResp.OK || trResp.BodyBytes < 6400) {
-			err = fmt.Errorf("unexpected traffic response: %+v", trResp)
+		if cfg.streaming() {
+			ttl, payload, capBytes, mode = cfg.TTL, cfg.Payload, cfg.Grant, cfg.Mode
+			rep.Summary["transfer"] = cfg
 		}
-		if !record("T4", "Bidirectional HTTP transfer over 3-hop TUN tunnel", cat, err,
-			fmt.Sprintf("http=%d body_bytes=%d latency=%dms", safeHTTP(trResp), safeBytes(trResp), safeLat(trResp)), t4) {
-			break
-		}
-
-		// Wait briefly for telemetry snapshots to arrive and verify Client + all 3 Relays saw FWD/REV frames.
-		time.Sleep(500 * time.Millisecond)
-		t5 := time.Now()
-		m.mu.RLock()
-		cs := m.clientSnap
-		rSnaps := make(map[string]*runtimeview.RelaySnapshot, 3)
-		for _, rid := range DefaultRelayIDs {
-			rSnaps[rid] = m.relaySnaps[rid]
-		}
-		m.mu.RUnlock()
-		var meterErr error
-		if cs == nil || cs.ForwardWireBytes == 0 || cs.ReverseWireBytes == 0 {
-			meterErr = errors.New("client telemetry did not report non-zero FWD/REV onion_cell_wire_bytes")
-		}
-		for _, rid := range DefaultRelayIDs {
-			rs := rSnaps[rid]
-			if rs == nil || rs.ForwardFrames == 0 || rs.ReverseFrames == 0 {
-				meterErr = fmt.Errorf("%s telemetry missing FWD/REV frames", rid)
-				break
-			}
-			if rs.DroppedAuth != 0 {
-				meterErr = fmt.Errorf("%s had non-zero dropped_auth=%d", rid, rs.DroppedAuth)
-				break
-			}
-		}
-		record("T5", "Live structured telemetry & dual-signed metering (onion_cell_wire_bytes)", cat, meterErr,
-			fmt.Sprintf("client_fwd=%dB client_rev=%dB relays_verified=3", safeU64(cs, true), safeU64(cs, false)), t5)
-
-		// Disconnect client cleanly to flush final receipts before settlement + refund.
-		_ = m.ClientDisconnect(ctx, rd.RunID)
-
-		// T6 + T8: Settle all 3 relays TWICE -> verify positive payout on pass 1 and strict idempotency on pass 2!
-		t6 := time.Now()
-		var totalPaid uint64
-		var settleErr error
-		for _, rid := range DefaultRelayIDs {
-			s1, serr := m.RelaySettle(ctx, rd.RunID, rid)
-			if serr != nil {
-				settleErr = fmt.Errorf("%s settle #1: %w", rid, serr)
-				break
-			}
-			if s1.SettledBalance == 0 {
-				settleErr = fmt.Errorf("%s settled_balance=0 after settlement", rid)
-				break
-			}
-			totalPaid += s1.SettledBalance
-			s2, serr2 := m.RelaySettle(ctx, rd.RunID, rid)
-			if serr2 != nil {
-				settleErr = fmt.Errorf("%s idempotent replay #2: %w", rid, serr2)
-				break
-			}
-			if s2.ReceiptsNew != 0 || s2.DeltaAmount != 0 {
-				settleErr = fmt.Errorf("%s replay was NOT idempotent: new=%d delta=%d", rid, s2.ReceiptsNew, s2.DeltaAmount)
-				break
-			}
-		}
-		record("T6", "3-Relay Receipt settlement & idempotent replay", cat, settleErr,
-			fmt.Sprintf("relays_paid=3 total_relay_payout=%d idempotent_replay_delta=0", totalPaid), t6)
-
-		// T9 + T10: Journal recovery + post-expiry refund + conservation check (Escrow profiles).
-		if profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal {
-			t9 := time.Now()
-			recOut, recErr := m.ClientRecoverWallet(ctx, rd.RunID)
-			record("T9", "Client redemption journal reconciliation", cat, recErr,
-				fmt.Sprintf("confirmed_total=%v", recOut["confirmed_total"]), t9)
-
-			t10 := time.Now()
-			graceSec := uint64(m.escrowGrace / time.Second)
-			if graceSec == 0 {
-				graceSec = 2
-			}
-			var waitErr error
-			if profileUsesEVM(profile) && evmInfo != nil {
-				// Local Anvil 31337: deterministically warp chain clock past Grant expiry + grace.
-				waitErr = anvilMineAfterWait(ctx, evmInfo.RPCURL, uint64(ttl)+graceSec+15)
-			} else {
-				waitSec := ttl + int(graceSec) + 2
-				select {
-				case <-ctx.Done():
-					waitErr = ctx.Err()
-				case <-time.After(time.Duration(waitSec) * time.Second):
+		var seed uint64
+		if scheme {
+			tBuy := time.Now()
+			st, err := m.fetchAdminEscrowStatus(ctx)
+			if err == nil {
+				c := st.Conservation
+				seed = c.TotalDeposited
+				if !c.Conserved || c.AccountsTotal != seed || c.RelayBalanceTotal != 0 || c.GrantLockedTotal != 0 || c.IssuerReserve != 0 || seed < cfg.cost() {
+					err = errors.New("fresh acceptance requires the full purchase budget and an unused ledger")
 				}
 			}
-			if waitErr != nil {
-				record("T10", "Post-expiry Grant refund & conservation", cat, waitErr, "", t10)
-			} else {
-				refRes, refErr := m.ClientClaimRefunds(ctx, rd.RunID)
-				if refErr == nil {
-					if st, serr := m.fetchAdminEscrowStatus(ctx); serr != nil {
-						refErr = serr
-					} else if !st.Conservation.Conserved {
-						refErr = errors.New("conservation invariant violated after refund")
-					} else if st.Conservation.GrantLockedTotal != 0 {
-						refErr = fmt.Errorf("expected grant_locked_total=0 after refund, got %d", st.Conservation.GrantLockedTotal)
-					} else {
-						rep.Summary["conservation"] = st.Conservation
+			if err == nil {
+				_, err = m.clientBuyVouchers(ctx, rd.RunID, "scenario-buy-"+rd.RunID, uint32(cfg.Vouchers))
+			}
+			if err == nil {
+				m.mu.RLock()
+				w := m.cachedWallet
+				m.mu.RUnlock()
+				if w == nil || w.AvailableVouchers != cfg.Vouchers || w.TotalVouchers != cfg.Vouchers || w.BalanceStatus != "VERIFIED" || w.Balance != seed-cfg.cost() {
+					err = errors.New("wallet or purchase debit mismatch")
+				}
+			}
+			if !record("T2-VOUCHER", "Fresh voucher purchase and debit", cat, err, fmt.Sprintf("%d vouchers, cost=%d", cfg.Vouchers, cfg.cost()), tBuy) {
+				break
+			}
+		}
+
+		t3 := time.Now()
+		conn, err := m.clientConnect(ctx, rd.RunID, ttl, false, capBytes)
+		if !record("T3", "3-hop PFS Onion circuit establishment (TLS 1.3 + ECH)", cat, err, fmt.Sprintf("hops=%d ttl=%ds", safeHopCount(conn), ttl), t3) {
+			break
+		}
+		before, err := m.waitCounters(ctx, nil)
+		t4 := time.Now()
+		var tr *DPTrafficResp
+		if err == nil {
+			tr, err = m.clientSendTraffic(ctx, rd.RunID, payload)
+		}
+		if !record("T4", "Exact HTTP body over TUN", cat, err, fmt.Sprintf("http=%d body=%d B", safeHTTP(tr), safeBytes(tr)), t4) {
+			// Failed transfers must not disappear from the experiment.
+			// Preserve only aggregate observations, never a partial body.
+			if cfg.streaming() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				drainErr := m.clientDisconnect(cleanup, rd.RunID)
+				cancel()
+				rep.Summary["drain_confirmed"] = drainErr == nil
+				rep.Summary["background"] = m.settler.snapshot()
+				if metrics, e := loadStreamStats(rd); e == nil {
+					rep.Summary["renewal"] = metrics
+				}
+				rep.Summary["relay_drops"] = m.relayDrops()
+			}
+			break
+		}
+		stats := probeMetrics{Payload: payload, Body: tr.BodyBytes, HeadersUS: tr.HeadersUS, TotalUS: tr.TotalUS, GrantCap: capBytes}
+		t5 := time.Now()
+		after, err := m.waitCounters(ctx, &before)
+		if err == nil {
+			err = m.clientDisconnect(ctx, rd.RunID)
+		}
+		if !record("T5", "Client and three relays: bidirectional increments and disconnect", cat, err, fmt.Sprintf("client_fwd=%d B client_rev=%d B", after.client.fb-before.client.fb, after.client.rb-before.client.rb), t5) {
+			break
+		}
+		var renewals onioncircuit.StreamStats
+		var payments paymentStats
+		if cfg.streaming() {
+			payments = m.settler.measure(tr)
+			rep.Summary["background"] = payments
+			renewals, err = loadStreamStats(rd)
+			rep.Summary["renewal"] = renewals
+			if cfg.DoubleBuffer && (renewals.Forward.Prepared != renewals.Forward.Grants || renewals.Reverse.Prepared != renewals.Reverse.Grants) {
+				err = errors.New("double buffering requested but funding was not staged")
+			}
+			if payload >= 65536 && cfg.Grant <= 33600 && (payments.DuringHTTP == 0 || renewals.Reverse.Rounds < 2) {
+				err = errors.New("missing in-transfer payment or repeated reverse renewal")
+			}
+			if payments.Unpaid > 0 || payments.Expired > 0 || renewals.Forward.Failures+renewals.Reverse.Failures > 0 {
+				err = errors.New("unpaid expired receipts or incomplete renewal")
+			}
+			if !record("T5-STREAM", "Background payment and renewal outcomes", cat, err, fmt.Sprintf("rounds=%d/%d online_paid=%d during_http=%d", renewals.Forward.Rounds, renewals.Reverse.Rounds, payments.OnlinePaid, payments.DuringHTTP), t5) {
+				break
+			}
+		}
+		var grants []*onionmeter.LinkGrant
+		if scheme {
+			t9 := time.Now()
+			_, err = m.clientRecoverWallet(ctx, rd.RunID)
+			if err == nil {
+				j, jerr := blindvoucher.OpenRedemptionJournal(filepath.Join(rd.ClientDir, "journal.json"))
+				if jerr != nil {
+					err = jerr
+				} else {
+					grants, err = journalGrants(j)
+				}
+			}
+			if err == nil {
+				m.mu.RLock()
+				w := m.cachedWallet
+				m.mu.RUnlock()
+				if w == nil || w.GrantBalanceStatus != "VERIFIED" || w.PendingVouchers != 0 || w.PendingJournalCount != 0 || w.SpentVouchers != len(grants) || w.TotalVouchers != cfg.Vouchers {
+					err = errors.New("wallet and confirmed grants not reconciled")
+				}
+			}
+			if err == nil {
+				var book *grantBook
+				book, err = m.readBook(ctx, grants)
+				if err == nil {
+					err = m.checkEvidence(rd, conn, before, book, &stats)
+					if cfg.streaming() {
+						rep.Summary["network"] = stats
+						if err == nil {
+							err = verifyStreamCoverage(stats, renewals, payments, before.client, after.client)
+						}
 					}
 				}
-				record("T10", "Post-expiry Grant refund & conservation invariant", cat, refErr,
-					fmt.Sprintf("refunded_grants=%d refunded_amount=%d dest=%s conserved=true",
-						safeRefGrants(refRes), safeRefAmt(refRes), safeRefDest(refRes)), t10)
 			}
+			if !record("T9", "Reconciled journal, five paid directions and dual-signed WAL", cat, err, fmt.Sprintf("confirmed=%d renewed_grants=%d pending=0", len(grants), stats.Renewals), t9) {
+				break
+			}
+			rep.Summary["network"] = stats
+			rep.Summary["experiment"] = mode
+		}
+		t6 := time.Now()
+		var totalPaid uint64
+		for _, id := range DefaultRelayIDs {
+			var first, second *SettlementOpResult
+			first, err = m.relaySettle(ctx, rd.RunID, id)
+			if err == nil {
+				second, err = m.relaySettle(ctx, rd.RunID, id)
+			}
+			if err == nil {
+				if cfg.streaming() {
+					err = checkStreamPayments(first, second, stats.Relays[id])
+				} else {
+					err = checkPayments(first, second, stats.Relays[id])
+				}
+			}
+			if err != nil {
+				err = fmt.Errorf("%s settlement: %w", id, err)
+				break
+			}
+			if cfg.streaming() {
+				totalPaid += first.SettledBalance
+			} else {
+				totalPaid += first.DeltaAmount
+			}
+		}
+		if !record("T6", "Three relay payouts and exact idempotent replay", cat, err, fmt.Sprintf("paid=%d replay_delta=0", totalPaid), t6) {
+			break
+		}
+		if scheme {
+			t10 := time.Now()
+			cons, err := m.checkRefund(ctx, rd, grants, stats, seed)
+			if err == nil {
+				rep.Summary["conservation"] = cons
+			}
+			record("T10", "Per-grant refund, recipient, journal and credit conservation", cat, err, fmt.Sprintf("refunded=%d locked=0 conserved=true", uint64(len(grants))*cfg.Denomination-totalPaid), t10)
 		}
 	}
 
-	// T11: Verify zero secret leakage in final report before saving.
-	t11 := time.Now()
-	rep.FinishedAt = time.Now().UTC()
 	rep.Passed = allPassed
-	secretsToCheck := append([]string{anvilAdminKeyHex, anvilVVAKeyHex, anvilAliceKeyHex}, m.auth.AllSecretTokens()...)
-	if m.escrowAdminToken != "" {
-		secretsToCheck = append(secretsToCheck, m.escrowAdminToken, m.escrowUserToken)
+	out, err := m.finishReport(rd.ReportPath, rep)
+	if err != nil || !out.Passed {
+		_ = m.stopRun(rd.RunID)
 	}
-	auditErr := runtimeview.AuditNoSecrets(rep, secretsToCheck...)
-	record("T11-AUDIT", "Report secret-leakage audit", rep.TestCategory, auditErr, "zero private keys, blinding factors, or bearer tokens in report", t11)
-	rep.Passed = allPassed && auditErr == nil
-	rep.FinishedAt = time.Now().UTC()
-
-	raw, _ := json.MarshalIndent(rep, "", "  ")
-	_ = os.WriteFile(rd.ReportPath, append(raw, '\n'), 0o600)
-
-	m.mu.Lock()
-	m.lastReport = rep
-	m.mu.Unlock()
-	return rep, nil
+	return out, err
 }
 
 // -----------------------------------------------------------------------------
@@ -2042,6 +2230,8 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 	profile := m.profile
 	paddingMode := m.paddingMode
 	state := m.runState
+	fresh := m.freshLocked()
+	transfer, settler := m.transfer, m.settler
 	startedAt := m.startedAt
 	lastErr := m.lastError
 	ports := copyIntMap(m.ports)
@@ -2083,6 +2273,9 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 		"escrow_status":     escrowStatus,
 		"escrow_reachable":  escrowReachable,
 		"has_report":        rep != nil,
+		"transfer":          transfer,
+		"background":        settler.snapshot(),
+		"scenario_ready":    fresh && state == runtimeview.ProcessRunning,
 		"report_passed":     rep != nil && rep.Passed,
 		"bus_stats":         m.bus.Stats(),
 		"perf_metrics":      m.perf.Snapshot(),
@@ -2110,6 +2303,8 @@ func (m *Manager) ClientStateView(_ context.Context) map[string]any {
 	lastTraffic := m.lastTraffic
 	lastRefund := m.lastRefund
 	evmInfo := m.evmInfo
+	reserved := m.clientReserved
+	transfer := m.transfer
 	grantTTL := m.clientGrantTTL
 	if grantTTL == 0 {
 		grantTTL = m.grantTTLDefault
@@ -2165,7 +2360,9 @@ func (m *Manager) ClientStateView(_ context.Context) map[string]any {
 		"environment":   "Local Simulation / Test Only",
 		"chain_badge":   chainBadge,
 		"ledger_mode":   ledgerModeForProfile(profile),
+		"transfer":      transfer,
 		"grant_ttl_sec": grantTTL,
+		"wallet_in_use": reserved,
 		"client":        cs,
 		"wallet":        wallet,
 		"last_traffic":  lastTraffic,
@@ -2190,12 +2387,18 @@ func (m *Manager) RelayStateView(_ context.Context, relayID string) (map[string]
 	profile := m.profile
 	paddingMode := m.paddingMode
 	runState := m.runState
+	transferMode := m.transfer.Mode
 	ident := m.relayIdentities[relayID]
 	rs := m.relaySnaps[relayID]
 	lastSettle := m.lastSettleByRelay[relayID]
 	onionBal := m.onionSettledBal[relayID]
 	cachedBal, hasBal := m.cachedRelayBals[relayID]
 	totals := m.cachedRelayTotals[relayID]
+	pending, ok := m.cachedPending[relayID]
+	var incremental *uint64
+	if ok && pending.confirmed == totals.confirmedWireBytes && runState == runtimeview.ProcessRunning && m.cachedEscrowReach == "VERIFIED" {
+		incremental = &pending.amount
+	}
 	evmInfo := m.evmInfo
 	m.mu.RUnlock()
 
@@ -2237,6 +2440,7 @@ func (m *Manager) RelayStateView(_ context.Context, relayID string) (map[string]
 	return map[string]any{
 		"run_id":                  runID,
 		"relay_id":                relayID,
+		"transfer_mode":           transferMode,
 		"profile":                 profile,
 		"run_state":               runState,
 		"environment":             "Local Simulation / Test Only",
@@ -2245,7 +2449,8 @@ func (m *Manager) RelayStateView(_ context.Context, relayID string) (map[string]
 		"identity":                ident,
 		"relay":                   rs,
 		"confirmed_wire_bytes":    totals.confirmedWireBytes,
-		"pending_estimate_amount": totals.pendingEstAmount,
+		"confirmed_amount":        totals.confirmedAmount,
+		"settleable_amount":       incremental,
 		"settled_balance":         settledBal,
 		"settled_balance_status":  balStatus,
 		"settled_balance_updated": balUpdatedAt,
@@ -2258,9 +2463,12 @@ func (m *Manager) RelayStateView(_ context.Context, relayID string) (map[string]
 func (m *Manager) GetReport(runID string) (*RunReport, error) {
 	m.mu.RLock()
 	if m.runDir != nil && m.runDir.RunID == runID && m.lastReport != nil {
-		cp := *m.lastReport
+		raw, err := json.Marshal(m.lastReport)
 		m.mu.RUnlock()
-		return &cp, nil
+		if err != nil || runtimeview.AuditNoSecrets(json.RawMessage(raw), m.reportLiterals()...) != nil {
+			return failedAudit(), nil
+		}
+		return decodeReport(raw)
 	}
 	m.mu.RUnlock()
 
@@ -2272,11 +2480,10 @@ func (m *Manager) GetReport(runID string) (*RunReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rep RunReport
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		return nil, err
+	if runtimeview.AuditNoSecrets(json.RawMessage(raw), m.reportLiterals()...) != nil {
+		return failedAudit(), nil
 	}
-	return &rep, nil
+	return decodeReport(raw)
 }
 
 // -----------------------------------------------------------------------------
@@ -2351,6 +2558,8 @@ func (m *Manager) wakeSampler() {
 // per-relay balances strictly off the HTTP GET critical path. On transient RPC
 // failure, last known good values are preserved and marked STALE/UNVERIFIED.
 func (m *Manager) refreshSlowState(ctx context.Context) {
+	m.sampleMu.Lock()
+	defer m.sampleMu.Unlock()
 	m.mu.RLock()
 	escrowURL := m.escrowURL
 	adminTok := m.escrowAdminToken
@@ -2444,7 +2653,8 @@ func (m *Manager) refreshWalletSummary(ctx context.Context) runtimeview.WalletSu
 	lastErr := m.walletLastError
 	prevSig := m.cachedWalletFileSig
 	prevDisk := m.cachedWalletDisk
-	prevExpiries := m.cachedFundedExpiries
+	grants := m.cachedGrants
+	ids := m.relayIdentities
 	rpcState := m.cachedWalletRPC
 	m.mu.RUnlock()
 
@@ -2480,46 +2690,41 @@ func (m *Manager) refreshWalletSummary(ctx context.Context) runtimeview.WalletSu
 		sum.Denomination = prevDisk.Denomination
 		sum.ActiveKeyID = prevDisk.ActiveKeyID
 		sum.FundedGrantsTotal = prevDisk.FundedGrantsTotal
-		sum.LockedBudgetEstimate = prevDisk.LockedBudgetEstimate
+		sum.InitialFunding = prevDisk.InitialFunding
 		sum.PendingJournalCount = prevDisk.PendingJournalCount
 		sum.ConfirmedJournalCount = prevDisk.ConfirmedJournalCount
-		nowUnix := time.Now().UTC().Unix()
-		graceSec := int64(grace / time.Second)
-		refundable := 0
-		for _, exp := range prevExpiries {
-			if exp > 0 && nowUnix >= exp+graceSec {
-				refundable++
-			}
-		}
-		sum.RefundableGrantsCount = refundable
+		sum.GrantBalanceStatus = prevDisk.GrantBalanceStatus
 	} else {
-		var w *blindvoucher.Wallet
-		if loaded, err := blindvoucher.LoadWalletJSON(filepath.Join(rd.ClientDir, "wallet.json")); err == nil {
-			w = loaded
+		w, werr := blindvoucher.LoadWalletJSON(filepath.Join(rd.ClientDir, "wallet.json"))
+		j, jerr := blindvoucher.OpenRedemptionJournal(filepath.Join(rd.ClientDir, "journal.json"))
+		var err error
+		grants, err = journalGrants(j)
+		runtimeview.PopulateWalletCounts(&sum, w, j, nil, grace, time.Now().UTC())
+		for _, g := range grants {
+			sum.InitialFunding += g.FundedAmount
 		}
-		var j *blindvoucher.RedemptionJournal
-		if loaded, err := blindvoucher.OpenRedemptionJournal(filepath.Join(rd.ClientDir, "journal.json")); err == nil {
-			j = loaded
-		}
-		var funded []*onioncircuit.ClientFundedGrant
-		if raw, err := os.ReadFile(filepath.Join(rd.ClientDir, "funded-grants.json")); err == nil {
-			_ = json.Unmarshal(raw, &funded)
-		}
-		runtimeview.PopulateWalletCounts(&sum, w, j, funded, grace, time.Now().UTC())
-		expiries := make([]int64, 0, len(funded))
-		for _, fg := range funded {
-			if fg != nil && fg.Grant != nil && fg.Grant.ExpiresAt > 0 {
-				expiries = append(expiries, fg.Grant.ExpiresAt)
-			}
+		sum.FundedGrantsTotal = len(grants)
+		if err != nil || jerr != nil || (werr != nil && (!errors.Is(werr, os.ErrNotExist) || len(grants) > 0)) || sum.PendingJournalCount > 0 || sum.SpentVouchers != len(grants) {
+			sum.GrantBalanceStatus = "INCOMPLETE"
 		}
 		diskCopy := sum
 		m.mu.Lock()
 		m.cachedWalletFileSig = curSig
 		m.cachedWalletDisk = &diskCopy
-		m.cachedFundedExpiries = expiries
+		m.cachedGrants = grants
 		m.mu.Unlock()
 	}
-
+	var pending map[string]pendingSample
+	if sum.GrantBalanceStatus != "INCOMPLETE" && (profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal) {
+		bctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		sum.GrantBalanceStatus = "UNVERIFIED"
+		if b, err := m.readBook(bctx, grants); err == nil {
+			b.wallet(&sum)
+			pending = b.pending(rd, ids)
+		}
+		cancel()
+	}
+	sum.RefundBalanceStatus = "UNVERIFIED"
 	if escrowURL != "" {
 		cli := escrow.NewHTTPClient(escrowURL)
 		cli.AuthToken = userTok
@@ -2540,10 +2745,12 @@ func (m *Manager) refreshWalletSummary(ctx context.Context) runtimeview.WalletSu
 			sum.BalanceStatus = "UNVERIFIED"
 		}
 		if rbal, err := cli.AccountBalance(qctx, refundDest); err == nil {
+			sum.RefundBalanceStatus = "VERIFIED"
 			rpcState.hasRefundBal = true
 			rpcState.refundBalance = rbal
 			sum.RefundBalance = rbal
 		} else if rpcState.hasRefundBal {
+			sum.RefundBalanceStatus = "STALE"
 			sum.RefundBalance = rpcState.refundBalance
 		}
 		if off, err := cli.Offerings(qctx); err == nil && off != nil {
@@ -2568,9 +2775,27 @@ func (m *Manager) refreshWalletSummary(ctx context.Context) runtimeview.WalletSu
 
 	cachedCopy := sum
 	m.mu.Lock()
+	prev, prevPending := m.cachedWallet, m.cachedPending
+	m.cachedPending = pending
 	m.cachedWalletRPC = rpcState
 	m.cachedWallet = &cachedCopy
 	m.mu.Unlock()
+	// Invalidate only the affected view. Even a clock-only eligibility change
+	// matters, but a periodic timestamp change does not warrant a fresh GET.
+	if prev != nil {
+		compare := sum
+		compare.UpdatedAt = prev.UpdatedAt
+		if compare != *prev {
+			m.bus.Publish(rd.RunID, runtimeview.EventClientWalletSummaryChanged, runtimeview.ScopeClient, "wallet", nil)
+		}
+	}
+	for id := range ids {
+		now, ok := pending[id]
+		old, had := prevPending[id]
+		if ok != had || now != old {
+			m.bus.Publish(rd.RunID, runtimeview.EventGrantStateChanged, runtimeview.RelayScope(id), "settlement", nil)
+		}
+	}
 	return sum
 }
 
@@ -2605,18 +2830,38 @@ func (m *Manager) syncDPProcesses(ctx context.Context) {
 	if err := doDPCall(qctx, dpCLI, dpTok, "/status", nil, &resp); err == nil {
 		for _, p := range resp.Processes {
 			sup.MarkExternal(p)
+			if p.Name == "onion-client" && (p.State == runtimeview.ProcessFailed || p.State == runtimeview.ProcessStopped) {
+				m.mu.Lock()
+				// A process crash may leave an old ESTABLISHED snapshot. Keep
+				// wallet reservation until explicit disconnect also releases TUN.
+				if c := m.clientSnap; m.clientReserved && c != nil && p.StoppedAt.After(c.UpdatedAt) {
+					cp := *c
+					cp.ProcessState, cp.CircuitState = p.State, runtimeview.CircuitDisconnected
+					cp.UpdatedAt = p.StoppedAt
+					cp.LastError = "客户端已退出，请先断开连接并恢复日志"
+					m.clientSnap = &cp
+				}
+				m.mu.Unlock()
+			}
 		}
 	}
 }
 
 func (m *Manager) loadTreasuryBytecode(ctx context.Context) (string, error) {
-	artifact := filepath.Join(m.cfg.RepoRoot, "contracts", "out", "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
+	outDir := os.Getenv("FOUNDRY_OUT")
+	if !filepath.IsAbs(outDir) {
+		if outDir == "" {
+			outDir = "out"
+		}
+		outDir = filepath.Join(m.cfg.RepoRoot, "contracts", outDir)
+	}
+	artifact := filepath.Join(outDir, "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
 	if _, err := os.Stat(artifact); errors.Is(err, os.ErrNotExist) {
 		forgeBin, ferr := findFoundryBin("forge")
 		if ferr != nil {
 			return "", ferr
 		}
-		cmd := exec.CommandContext(ctx, forgeBin, "build")
+		cmd := exec.CommandContext(ctx, forgeBin, "build", "--out", outDir)
 		cmd.Dir = filepath.Join(m.cfg.RepoRoot, "contracts")
 		out, berr := cmd.CombinedOutput()
 		if berr != nil {
@@ -2694,8 +2939,7 @@ func waitEscrowReady(ctx context.Context, sup *supervisor.Supervisor, baseURL, p
 	cli := escrow.NewHTTPClient(baseURL)
 	for i := 0; i < 80; i++ {
 		if !sup.IsAlive("escrowd") {
-			raw, _ := os.ReadFile(logPath)
-			return fmt.Errorf("escrowd exited early: %s", runtimeview.SanitizeString(strings.TrimSpace(string(raw))))
+			return fmt.Errorf("escrowd exited early, see local %s", filepath.Base(logPath))
 		}
 		qctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		off, err := cli.Offerings(qctx)
@@ -2707,8 +2951,7 @@ func waitEscrowReady(ctx context.Context, sup *supervisor.Supervisor, baseURL, p
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	raw, _ := os.ReadFile(logPath)
-	return fmt.Errorf("escrowd did not become ready at %s: %s", baseURL, runtimeview.SanitizeString(strings.TrimSpace(string(raw))))
+	return fmt.Errorf("escrowd did not become ready at %s", baseURL)
 }
 
 func newUDSHTTPClient(sockPath string, timeout time.Duration) *http.Client {
@@ -2753,20 +2996,22 @@ func doDPCall(ctx context.Context, cli *http.Client, token, path string, reqBody
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
 			return errors.New(e.Error)
 		}
-		return fmt.Errorf("dp-agent %s status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("dp-agent %s status %d", path, resp.StatusCode)
 	}
-	if respBody != nil && len(raw) > 0 {
+	if respBody != nil {
 		return json.Unmarshal(raw, respBody)
 	}
 	return nil
 }
 
-func mergeConfirmedIntoFundedGrants(fundedPath string, confirmed []*blindvoucher.JournalEntry) {
+func mergeConfirmedIntoFundedGrants(fundedPath string, confirmed []*blindvoucher.JournalEntry) error {
 	seen := make(map[string]bool)
 	var out []*onioncircuit.ClientFundedGrant
 	if existingRaw, err := os.ReadFile(fundedPath); err == nil {
 		var existing []*onioncircuit.ClientFundedGrant
-		if json.Unmarshal(existingRaw, &existing) == nil {
+		if err := json.Unmarshal(existingRaw, &existing); err != nil {
+			return err
+		} else {
 			for _, fg := range existing {
 				if fg != nil && fg.Grant != nil && !seen[fg.Grant.GrantHash] {
 					seen[fg.Grant.GrantHash] = true
@@ -2774,14 +3019,16 @@ func mergeConfirmedIntoFundedGrants(fundedPath string, confirmed []*blindvoucher
 				}
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	for _, e := range confirmed {
 		if e == nil || len(e.GrantJSON) == 0 || seen[e.GrantHash] {
 			continue
 		}
 		var g onionmeter.LinkGrant
-		if json.Unmarshal(e.GrantJSON, &g) != nil {
-			continue
+		if json.Unmarshal(e.GrantJSON, &g) != nil || g.GrantHash != e.GrantHash {
+			return errors.New("invalid confirmed grant in redemption journal")
 		}
 		seen[g.GrantHash] = true
 		out = append(out, &onioncircuit.ClientFundedGrant{
@@ -2791,25 +3038,41 @@ func mergeConfirmedIntoFundedGrants(fundedPath string, confirmed []*blindvoucher
 		})
 	}
 	if len(out) > 0 {
-		raw, _ := json.MarshalIndent(out, "", "  ")
-		_ = os.WriteFile(fundedPath, append(raw, '\n'), 0o600)
+		return saveJSON(fundedPath, out)
 	}
+	return nil
 }
 
 func anvilMineAfterWait(ctx context.Context, rpcURL string, seconds uint64) error {
 	postRPC := func(method string, params ...any) error {
-		payload, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-		})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, bytes.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = nil
-		resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
+		if params == nil {
+			params = []any{}
+		}
+		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 		if err != nil {
 			return err
 		}
-		_ = resp.Body.Close()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		defer tr.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var result struct {
+			ID     int             `json:"id"`
+			Error  json.RawMessage `json:"error"`
+			Result json.RawMessage `json:"result"`
+		}
+		if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&result) != nil || result.ID != 1 || len(result.Error) != 0 || len(result.Result) == 0 || string(result.Result) == "null" {
+			return fmt.Errorf("%s: Anvil rejected clock operation", method)
+		}
 		return nil
 	}
 	if err := postRPC("evm_increaseTime", seconds); err != nil {
@@ -2898,12 +3161,6 @@ func randomHexOrPanic(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func safeEntry(r *DPConnectClientResp) string {
-	if r == nil {
-		return ""
-	}
-	return r.EntryAddr
-}
 func safeHopCount(r *DPConnectClientResp) int {
 	if r == nil {
 		return 0
@@ -2921,39 +3178,6 @@ func safeBytes(r *DPTrafficResp) int {
 		return 0
 	}
 	return r.BodyBytes
-}
-func safeLat(r *DPTrafficResp) int64 {
-	if r == nil {
-		return 0
-	}
-	return r.LatencyMS
-}
-func safeU64(cs *runtimeview.ClientSnapshot, fwd bool) uint64 {
-	if cs == nil {
-		return 0
-	}
-	if fwd {
-		return cs.ForwardWireBytes
-	}
-	return cs.ReverseWireBytes
-}
-func safeRefGrants(r *RefundOpResult) int {
-	if r == nil {
-		return 0
-	}
-	return r.GrantsRefunded
-}
-func safeRefAmt(r *RefundOpResult) uint64 {
-	if r == nil {
-		return 0
-	}
-	return r.RefundedAmount
-}
-func safeRefDest(r *RefundOpResult) string {
-	if r == nil {
-		return ""
-	}
-	return r.Destination
 }
 
 // SortedRelayIDs returns the canonical relay list.

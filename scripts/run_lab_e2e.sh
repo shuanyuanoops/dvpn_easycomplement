@@ -26,11 +26,11 @@ LAUNCHER_MAGIC="dvpn-sim:lab-launcher:v1"
 LISTEN="127.0.0.1:17800"
 PROFILE="scheme-a-evm-local"
 PADDING_MODE="${PADDING_MODE:-fixed}"
-GRANT_TTL=120
-SEED_ALICE=600000
+EXTRA=()
 AUTO_BUY=0
 AUTO_CONNECT=0
 RUN_ONCE=0
+MEASURE=0
 STRICT_AUTH=0
 NO_AUTOSTART=0
 CLEAN_RUN=""
@@ -49,11 +49,22 @@ Options:
   --no-autostart           Start the Web UI without launching a profile yet (pick Profile in Lab Console)
   --padding-mode <mode>    fixed | probabilistic (default: fixed)
   --listen <addr>          Loopback HTTP address (default: 127.0.0.1:17800; auto-picks free port if busy)
-  --grant-ttl <sec>        Default Client LinkGrant TTL in seconds for interactive UI (default: 120)
-  --seed-alice <amount>    Initial local test credits for Alice on Escrow profiles (default: 600000)
+  --mode <mode>            demo (default), stream (adaptive), control (static). Last two require fixed Scheme A
+  --double-buffer          stream only: fund next Grants before activation
+  --reverse-cap <limit>    stream reverse prediction ceiling: third (default) | half
+  --grant-ttl <sec>        Grant TTL (stream/control defaults Go 12 s, EVM 300 s)
+  --grace <sec>            Settlement grace (stream/control default 4 s)
+  --stream-vouchers <n>    One-shot purchase count (default 40, max 50)
+  --stream-denom <n>       Virtual credits per voucher (120000), default budget = count * denomination
+  --stream-grant <bytes>   Per directed Grant (33600, multiple of 1200)
+  --stream-window <bytes>  Independent per-link unconfirmed ceiling (7200)
+  --stream-bytes <bytes>   One-shot net payload (65536)
+  --stream-pace-ms <ms>    Pause after each 4096 B HTTP chunk (0 = unpaced)
+  --seed-alice <amount>    Initial virtual budget (demo 600000, stream/control defaults to purchase cost)
   --auto-buy <count>       Automatically buy <count> blind vouchers on startup (interactive demo shortcut)
   --auto-connect           Automatically establish 3-hop onion circuit on startup (requires --auto-buy >= 5 on Escrow profiles)
   --run-once               Run full automated scenario for --profile, print report.json, stop cleanly, and exit
+  --measure                Scheme A --run-once: 3072 B transfer with 20000 B Grants
   --strict-auth            Require explicit role token login instead of loopback demo cookie auto-issue
   --run-root <dir>         Parent directory for isolated dvpn-lab-<run-id> runs (default: $XDG_RUNTIME_DIR or /tmp)
   --clean-run <run-id>     Safely delete a marker-verified run directory without building anything
@@ -68,11 +79,13 @@ while [[ $# -gt 0 ]]; do
     --no-autostart) NO_AUTOSTART=1; shift ;;
     --padding-mode) PADDING_MODE="${2:?missing value for --padding-mode}"; shift 2 ;;
     --listen)       LISTEN="${2:?missing value for --listen}"; shift 2 ;;
-    --grant-ttl)    GRANT_TTL="${2:?missing value for --grant-ttl}"; shift 2 ;;
-    --seed-alice)   SEED_ALICE="${2:?missing value for --seed-alice}"; shift 2 ;;
+    --double-buffer) EXTRA+=("$1"); shift ;;
+    --reverse-cap|--grant-ttl|--seed-alice|--grace|--mode|--stream-vouchers|--stream-denom|--stream-grant|--stream-window|--stream-bytes|--stream-pace-ms)
+      EXTRA+=("$1" "${2:?missing option value}"); shift 2 ;;
     --auto-buy)     AUTO_BUY="${2:?missing value for --auto-buy}"; shift 2 ;;
     --auto-connect) AUTO_CONNECT=1; shift ;;
     --run-once)     RUN_ONCE=1; shift ;;
+    --measure)      MEASURE=1; shift ;;
     --strict-auth)  STRICT_AUTH=1; shift ;;
     --run-root)     RUN_ROOT="${2:?missing value for --run-root}"; shift 2 ;;
     --clean-run)    CLEAN_RUN="${2:?missing value for --clean-run}"; shift 2 ;;
@@ -130,6 +143,19 @@ if [[ -n "$CLEAN_RUN" ]]; then
 fi
 
 command -v go >/dev/null 2>&1 || { echo "FAIL: missing required tool: go" >&2; exit 1; }
+
+if [[ ! "$AUTO_BUY" =~ ^([0-9]|[1-4][0-9]|50)$ ]]; then
+  echo "FAIL: --auto-buy must be a decimal count from 0 to 50." >&2
+  exit 2
+fi
+if (( MEASURE )) && { (( ! RUN_ONCE )) || [[ "$PROFILE" != scheme-a-local && "$PROFILE" != scheme-a-evm-local ]]; }; then
+  echo "FAIL: --measure requires a Scheme A --run-once." >&2
+  exit 2
+fi
+if (( RUN_ONCE && (AUTO_BUY || AUTO_CONNECT || NO_AUTOSTART) )); then
+  echo "FAIL: --run-once requires a fresh run. Omit --auto-buy, --auto-connect and --no-autostart." >&2
+  exit 2
+fi
 
 # Fast shell-level preflight BEFORE compiling any launcher binary when auto-starting a profile.
 if (( NO_AUTOSTART == 0 )); then
@@ -197,7 +223,7 @@ echo "== Building dvpn-lab into per-invocation isolated $LAUNCHER_BIN (repo bin/
 (cd "$ROOT" && umask 0022 && go build -o "$LAUNCHER_BIN" ./cmd/dvpn-lab)
 chmod 0700 "$LAUNCHER_BIN"
 
-ARGS=(-repo-root "$ROOT" -run-root "$RUN_ROOT_REAL" -listen "$LISTEN" -padding-mode "$PADDING_MODE" -grant-ttl "$GRANT_TTL" -seed-alice "$SEED_ALICE")
+ARGS=(-repo-root "$ROOT" -run-root "$RUN_ROOT_REAL" -listen "$LISTEN" -padding-mode "$PADDING_MODE" "${EXTRA[@]}")
 
 if (( NO_AUTOSTART == 0 )); then
   ARGS+=(-profile "$PROFILE")
@@ -210,6 +236,9 @@ if (( AUTO_CONNECT == 1 )); then
 fi
 if (( RUN_ONCE == 1 )); then
   ARGS+=(-run-once)
+fi
+if (( MEASURE == 1 )); then
+  ARGS+=(-measure)
 fi
 if (( STRICT_AUTH == 1 )); then
   ARGS+=(-strict-auth)

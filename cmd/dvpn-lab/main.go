@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,10 +66,22 @@ func runSupervisorCLI(args []string) {
 	runRoot := fs.String("run-root", supervisor.DefaultRunRoot(), "parent directory for isolated dvpn-lab-<run-id> directories")
 	profile := fs.String("profile", "", "optional profile to create & start immediately: component|evm-local|onion-local|scheme-a-local|scheme-a-evm-local")
 	paddingMode := fs.String("padding-mode", "fixed", "onion cell padding mode: fixed|probabilistic")
-	grantTTL := fs.Int("grant-ttl", 120, "default LinkGrant TTL in seconds for interactive Client UI")
-	seedAlice := fs.Uint64("seed-alice", 600_000, "initial local test credits issued to Alice on Escrow profiles")
+	var transfer scenario.TransferConfig
+	fs.StringVar(&transfer.Mode, "mode", "demo", "demo | stream | control")
+	fs.BoolVar(&transfer.DoubleBuffer, "double-buffer", false, "prepare paid Grants before activation (stream only)")
+	fs.StringVar(&transfer.ReverseCap, "reverse-cap", "", "stream reverse prediction limit: third (default) or half")
+	fs.IntVar(&transfer.Vouchers, "stream-vouchers", 0, "stream one-shot vouchers (default 40)")
+	fs.Uint64Var(&transfer.Denomination, "stream-denom", 0, "stream virtual credits per voucher (default 120000)")
+	fs.Uint64Var(&transfer.Grant, "stream-grant", 0, "stream Grant bytes (default 33600)")
+	fs.Uint64Var(&transfer.Window, "stream-window", 0, "stream unconfirmed limit (default 7200)")
+	fs.IntVar(&transfer.Payload, "stream-bytes", 0, "stream net input bytes (default 65536)")
+	fs.IntVar(&transfer.PaceMS, "stream-pace-ms", 0, "stream delay after 4096 B chunks in ms")
+	grace := fs.Uint64("grace", 0, "settlement grace seconds")
+	grantTTL := fs.Int("grant-ttl", 0, "default LinkGrant TTL in seconds for interactive Client UI")
+	seedAlice := fs.Uint64("seed-alice", 0, "initial local test credits issued to Alice on Escrow profiles")
 	autoBuy := fs.Int("auto-buy", 0, "optional number of blind vouchers to purchase automatically on startup")
 	autoConnect := fs.Bool("auto-connect", false, "automatically establish 3-hop onion circuit on startup")
+	measure := fs.Bool("measure", false, "short transfer with 20000 B grants (Scheme A run-once only)")
 	runOnce := fs.Bool("run-once", false, "run selected -profile automated scenario once, write report.json, stop all processes, and exit")
 	strictAuth := fs.Bool("strict-auth", false, "require explicit role token login on UI pages (no loopback demo cookie auto-issue)")
 	cleanRun := fs.String("clean-run", "", "safely delete a marker-verified run directory by run ID and exit")
@@ -118,8 +131,16 @@ func runSupervisorCLI(args []string) {
 		log.Fatalf("init lab manager: %v", err)
 	}
 	defer mgr.Close()
+	lifetime, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
+	if *measure && (transfer.Mode != "demo" || !*runOnce || (*profile != "" && *profile != scenario.ProfileSchemeAEVMLocal && *profile != scenario.ProfileSchemeALocal)) {
+		log.Fatal("measure requires Scheme A --run-once")
+	}
 	if *runOnce {
+		if *autoBuy != 0 || *autoConnect {
+			log.Fatal("请将 --run-once 与交互演示参数分开运行")
+		}
 		prof := strings.TrimSpace(*profile)
 		if prof == "" {
 			prof = scenario.ProfileSchemeALocal
@@ -131,7 +152,7 @@ func runSupervisorCLI(args []string) {
 		if err != nil {
 			log.Fatalf("create run: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		ctx, cancel := context.WithTimeout(lifetime, 4*time.Minute)
 		defer cancel()
 		fmt.Printf("== dvpn-lab --run-once: run_id=%s profile=%s padding=%s dir=%s ==\n",
 			manifest.RunID, prof, *paddingMode, manifest.RunDir)
@@ -139,19 +160,31 @@ func runSupervisorCLI(args []string) {
 			Profile:     prof,
 			PaddingMode: *paddingMode,
 			SeedAlice:   *seedAlice,
-			GrantTTLSec: 6,
-			GraceSec:    2,
+			GrantTTLSec: *grantTTL,
+			GraceSec:    *grace,
+			Transfer:    transfer,
 		}); err != nil {
 			log.Fatalf("start profile %s failed: %v", prof, err)
 		}
-		rep, err := mgr.RunScenario(ctx, manifest.RunID, "full")
+		name := "full"
+		if *measure {
+			name = "measure"
+		}
+		scenarioCtx, stopScenario := context.WithTimeout(lifetime, mgr.AcceptanceTimeout(4*time.Minute))
+		defer stopScenario()
+		rep, err := mgr.RunScenario(scenarioCtx, manifest.RunID, name)
 		_ = mgr.StopRun(manifest.RunID)
 		if err != nil {
 			log.Fatalf("scenario failed: %v", err)
 		}
-		raw, _ := json.MarshalIndent(rep, "", "  ")
+		raw, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			log.Fatal("cannot encode audited report")
+		}
 		fmt.Println(string(raw))
-		fmt.Printf("Report preserved at: %s\n", filepath.Join(manifest.RunDir, "report.json"))
+		if rep.RunID != "" {
+			fmt.Printf("Report preserved at: %s\n", filepath.Join(manifest.RunDir, "report.json"))
+		}
 		if !rep.Passed {
 			os.Exit(1)
 		}
@@ -182,6 +215,7 @@ func runSupervisorCLI(args []string) {
 	mgr.SetUIAddr(actualAddr)
 
 	srv := &http.Server{
+		BaseContext:       func(net.Listener) context.Context { return lifetime },
 		Handler:           scenario.NewServer(mgr),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -198,13 +232,14 @@ func runSupervisorCLI(args []string) {
 			log.Fatalf("create run (%s): %v", autoProf, err)
 		}
 		fmt.Printf("== Starting profile=%s padding=%s run_id=%s ==\n", autoProf, *paddingMode, manifest.RunID)
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(lifetime, 3*time.Minute)
 		if err := mgr.StartRun(ctx, manifest.RunID, scenario.StartOptions{
 			Profile:     autoProf,
 			PaddingMode: *paddingMode,
 			SeedAlice:   *seedAlice,
 			GrantTTLSec: *grantTTL,
-			GraceSec:    2,
+			GraceSec:    *grace,
+			Transfer:    transfer,
 			AutoBuy:     *autoBuy,
 			AutoConnect: *autoConnect,
 		}); err != nil {
@@ -226,6 +261,14 @@ func runSupervisorCLI(args []string) {
 	fmt.Printf("  Relay-3 UI       : %s/relay/relay-3\n", baseURL)
 	if rid := mgr.ActiveRunID(); rid != "" {
 		fmt.Printf("  Active Run ID    : %s\n", rid)
+		t := mgr.TransferSettings()
+		if t.Mode == "stream" {
+			fmt.Printf("  double_buffer=%t reverse_cap=%s\n", t.DoubleBuffer, t.ReverseCap)
+		}
+		if t.Mode == "stream" || t.Mode == "control" {
+			fmt.Printf("  %s · budget=%d denomination=%d grant=%d B credit_limit=%d B TTL=%d s grace=%d s · automatic settlement\n",
+				t.Mode, t.Budget, t.Denomination, t.Grant, t.Window, t.TTL, t.Grace)
+		}
 	}
 	if *strictAuth {
 		fmt.Println("  Auth Mode        : STRICT (tokens saved ONLY in <run-dir>/keys/ui-access.json mode 0600)")
@@ -235,9 +278,7 @@ func runSupervisorCLI(args []string) {
 	fmt.Println("  Press Ctrl+C to cleanly stop ONLY this run's child processes (reports preserved).")
 	fmt.Println("========================================================================")
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
+	<-lifetime.Done()
 	fmt.Println("\nShutting down dvpn-lab cleanly...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = srv.Shutdown(ctx)

@@ -96,6 +96,7 @@ type ConservationReport struct {
 	TotalDeposited    uint64 `json:"total_deposited"`
 	AccountsTotal     uint64 `json:"accounts_total"`
 	IssuerReserve     uint64 `json:"issuer_reserve"`
+	PeakGrantLocked   uint64 `json:"peak_grant_locked,omitempty"`
 	GrantLockedTotal  uint64 `json:"grant_locked_total"`
 	RelayBalanceTotal uint64 `json:"relay_balance_total"`
 	SumCheck          uint64 `json:"sum_check"`
@@ -144,6 +145,9 @@ type RefundResult struct {
 }
 
 type persistedState struct {
+	// Local purchase retries reuse exactly the same blinded message. Persist
+	// only a fingerprint with the debit, never a voucher or redemption ID.
+	Minted             map[string]bool                  `json:"minted_fingerprints,omitempty"`
 	Version            int                              `json:"version"`
 	Paused             bool                             `json:"paused"`
 	EscrowPriv         []byte                           `json:"escrow_priv,omitempty"`
@@ -168,12 +172,13 @@ type ServiceOptions struct {
 // Anonymous Voucher-to-Grant Redemption + Grant-Backed Delta Settlement +
 // Dispute Hold/Resolution + Post-Expiry Refunds with atomic disk persistence.
 type Service struct {
-	mu         sync.Mutex
-	statePath  string
-	keyStore   KeyStore
-	escrowPriv ed25519.PrivateKey // held in memory; omitted from state JSON when keyStore != nil
-	st         persistedState
-	rsaCache   map[string]*rsa.PrivateKey // KeyID -> precomputed RSA private key
+	peakGrantLocked uint64 // process-local observation, never an input to balances
+	mu              sync.Mutex
+	statePath       string
+	keyStore        KeyStore
+	escrowPriv      ed25519.PrivateKey // held in memory; omitted from state JSON when keyStore != nil
+	st              persistedState
+	rsaCache        map[string]*rsa.PrivateKey // KeyID -> precomputed RSA private key
 }
 
 // OpenService loads an existing persisted Escrow state from statePath (dev
@@ -533,6 +538,11 @@ func (s *Service) MintBlindVoucher(account, keyID string, blindedMsg []byte, now
 	if now.Unix() < pub.NotBefore || now.Unix() > pub.ExpiresAt {
 		return nil, blindvoucher.ErrVoucherExpired
 	}
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(acct+"\x00"+kid+"\x00"+string(blindedMsg))))
+	if s.st.Minted[fingerprint] {
+		// The issuer operation is deterministic. Keep all key validity checks above.
+		return blindvoucher.BlindSign(s.rsaCache[kid], blindedMsg)
+	}
 	denom := pub.Denomination
 	if s.st.Accounts[acct] < denom {
 		return nil, fmt.Errorf("%w: balance=%d need=%d", ErrInsufficientBalance, s.st.Accounts[acct], denom)
@@ -555,8 +565,13 @@ func (s *Service) MintBlindVoucher(account, keyID string, blindedMsg []byte, now
 	s.st.Accounts[acct] = prevAcct - denom
 	ksRec.ReserveBalance = newRes
 	ksRec.IssuedCount++
+	if s.st.Minted == nil {
+		s.st.Minted = make(map[string]bool)
+	}
+	s.st.Minted[fingerprint] = true
 
 	if err := s.persistLocked(); err != nil {
+		delete(s.st.Minted, fingerprint)
 		s.st.Accounts[acct] = prevAcct
 		ksRec.ReserveBalance = prevRes
 		ksRec.IssuedCount = prevIssued
@@ -694,6 +709,9 @@ func (s *Service) RedeemVoucherForGrant(
 		delete(s.st.Grants, gh)
 		return nil, err
 	}
+	// Under mu, only successful funding can raise aggregate locked credit.
+	// The Lab uses a fresh service per independent sample.
+	s.peakGrantLocked = max(s.peakGrantLocked, s.auditConservationLocked().GrantLockedTotal)
 	return grant.Clone(), nil
 }
 
@@ -1316,13 +1334,15 @@ func (s *Service) Status() StatusResponse {
 			paidAmt = na
 		}
 	}
+	cons := s.auditConservationLocked()
+	cons.PeakGrantLocked = s.peakGrantLocked
 	return StatusResponse{
 		Scope:           CustodyScope,
 		Paused:          s.st.Paused,
 		EscrowPub:       append([]byte(nil), s.st.EscrowPub...),
 		SettlementGrace: s.st.SettlementGraceSec,
 		KeySets:         s.publicKeySetsLocked(),
-		Conservation:    s.auditConservationLocked(),
+		Conservation:    cons,
 		RelayBalances:   relays,
 		AccountBalances: accts,
 		TotalPaidBytes:  paidBytes,

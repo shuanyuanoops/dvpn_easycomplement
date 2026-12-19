@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -36,6 +37,7 @@ const (
 // DPStartInfraReq initializes VCA, veth/client netns, DHT, DKG, AS, private
 // route directory, matrixgate, and the local HTTP test target inside unshare -Urnm.
 type DPStartInfraReq struct {
+	Transfer          TransferConfig    `json:"transfer"`
 	RunID             string            `json:"run_id"`
 	PaddingMode       string            `json:"padding_mode"`
 	RequireEscrow     bool              `json:"require_escrow"`
@@ -93,13 +95,17 @@ type DPTrafficReq struct {
 
 // DPTrafficResp captures real observed HTTP tunnel metrics.
 type DPTrafficResp struct {
-	OK         bool   `json:"ok"`
-	HTTPStatus int    `json:"http_status"`
-	BodyBytes  int    `json:"body_bytes"`
-	BodyPrefix string `json:"body_prefix"`
-	LatencyMS  int64  `json:"latency_ms"`
-	TargetURL  string `json:"target_url"`
-	Error      string `json:"error,omitempty"`
+	StartedUS    int64  `json:"started_us"`
+	OK           bool   `json:"ok"`
+	HTTPStatus   int    `json:"http_status"`
+	BodyBytes    int    `json:"body_bytes"`
+	BodyPrefix   string `json:"body_prefix"`
+	PayloadBytes int    `json:"payload_bytes"`
+	HeadersUS    int64  `json:"headers_us"`
+	TotalUS      int64  `json:"total_us"`
+	LatencyMS    int64  `json:"latency_ms"`
+	TargetURL    string `json:"target_url"`
+	Error        string `json:"error,omitempty"`
 }
 
 // DPRelayActionReq starts, stops, or restarts one specific relay process.
@@ -123,6 +129,8 @@ type dpAgent struct {
 	controlSock  string
 	controlToken string
 
+	operation    sync.Mutex
+	closing      bool
 	mu           sync.Mutex
 	procs        map[string]*dpManagedProc
 	procOrder    []string
@@ -209,7 +217,9 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 	go func() {
 		select {
 		case <-sigCh:
+			ag.operation.Lock()
 			ag.shutdownAll()
+			ag.operation.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(ctx)
@@ -231,44 +241,63 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 // RunHTTPProbe performs a direct (no-proxy) HTTP GET and prints a JSON DPTrafficResp.
 // Invoked inside client netns via nsenter so traffic traverses real TUN -> 3-hop onion!
 func RunHTTPProbe(targetURL string, timeout time.Duration) error {
+	out, err := probeHTTP(targetURL, timeout)
+	if err != nil {
+		out.Error = err.Error()
+	}
+	if encErr := json.NewEncoder(os.Stdout).Encode(out); encErr != nil {
+		return encErr
+	}
+	return err
+}
+
+func probeBody(n int) []byte {
+	const pattern = "0123456789abcdef"
+	return []byte("SCHEME-A-BLIND-VOUCHER-ESCROW-OK:" + strings.Repeat(pattern, (n+15)/16)[:n] + "\n")
+}
+
+func probeHTTP(targetURL string, timeout time.Duration) (DPTrafficResp, error) {
+	out := DPTrafficResp{TargetURL: targetURL}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return out, err
+	}
+	n, err := strconv.Atoi(u.Query().Get("bytes"))
+	if err != nil || n < 64 || n > 256*1024 {
+		return out, errors.New("probe requires bytes=64..262144")
+	}
+	out.PayloadBytes = n
+	expected := probeBody(n)
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
-	cli := &http.Client{Transport: tr, Timeout: timeout}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	start := time.Now()
+	out.StartedUS = start.UnixMicro()
 	resp, err := cli.Get(targetURL)
-	elapsed := time.Since(start).Milliseconds()
-	out := DPTrafficResp{
-		TargetURL: targetURL,
-		LatencyMS: elapsed,
-	}
 	if err != nil {
-		out.Error = err.Error()
-		_ = json.NewEncoder(os.Stdout).Encode(out)
-		return err
+		out.TotalUS = time.Since(start).Microseconds()
+		return out, err
 	}
+	out.HeadersUS = time.Since(start).Microseconds()
 	defer resp.Body.Close()
-	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(expected)+1)))
+	out.TotalUS = time.Since(start).Microseconds()
+	out.LatencyMS = out.TotalUS / 1000
 	out.HTTPStatus = resp.StatusCode
 	out.BodyBytes = len(body)
-	if len(body) > 48 {
-		out.BodyPrefix = string(body[:48])
-	} else {
-		out.BodyPrefix = string(body)
+	if err != nil {
+		return out, err
 	}
-	if rerr != nil {
-		out.Error = rerr.Error()
-		_ = json.NewEncoder(os.Stdout).Encode(out)
-		return rerr
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(expected, body) {
+		return out, fmt.Errorf("unexpected HTTP %d or incorrect test body (%d B)", resp.StatusCode, len(body))
 	}
-	out.OK = resp.StatusCode == http.StatusOK && len(body) > 0
-	_ = json.NewEncoder(os.Stdout).Encode(out)
-	if !out.OK {
-		return fmt.Errorf("http status %d", resp.StatusCode)
-	}
-	return nil
+	out.BodyPrefix = string(body[:min(48, len(body))])
+	out.OK = true
+	return out, nil
 }
 
 func (a *dpAgent) authWrap(next http.HandlerFunc) http.HandlerFunc {
@@ -277,6 +306,14 @@ func (a *dpAgent) authWrap(next http.HandlerFunc) http.HandlerFunc {
 		if len(tok) == 0 || subtle.ConstantTimeCompare([]byte(tok), []byte(a.controlToken)) != 1 {
 			http.Error(w, "unauthorized dp-agent control request", http.StatusUnauthorized)
 			return
+		}
+		if r.URL.Path != "/health" && r.URL.Path != "/status" {
+			a.operation.Lock()
+			defer a.operation.Unlock()
+			if a.closing || r.Context().Err() != nil {
+				http.Error(w, "operation canceled", http.StatusConflict)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -293,9 +330,12 @@ func (a *dpAgent) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *dpAgent) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	ready := a.infraReady
+	a.mu.Unlock()
 	writeDPJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"ready":     a.infraReady,
+		"ready":     ready,
 		"processes": a.snapshotProcs(),
 	})
 }
@@ -428,8 +468,7 @@ func (a *dpAgent) signalProc(name string, sig syscall.Signal) bool {
 	default:
 	}
 	// Signal direct process (or nsenter's child via process group -pid).
-	_ = syscall.Kill(-mp.cmd.Process.Pid, sig)
-	return true
+	return syscall.Kill(-mp.cmd.Process.Pid, sig) == nil
 }
 
 func (a *dpAgent) isProcAlive(name string) bool {
@@ -460,12 +499,15 @@ func (a *dpAgent) snapshotProcs() []supervisor.ProcessInfo {
 }
 
 func (a *dpAgent) runCmd(bin string, args ...string) (string, error) {
-	cmd := exec.Command(bin, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	cmd.Dir = a.runDir
 	cmd.Env = cleanProxyEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return string(out), fmt.Errorf("%s %v: %w: %s", filepath.Base(bin), args, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("%s failed: %w", filepath.Base(bin), err)
 	}
 	return string(out), nil
 }
@@ -569,9 +611,15 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	time.Sleep(150 * time.Millisecond)
-	_ = a.startProc("dht-2", "infra", filepath.Join(a.binDir, "dhtnode"), []string{"-addr", "127.0.0.1:19602", "-join", "127.0.0.1:19601"}, nil, "127.0.0.1:19602", filepath.Join(logsDir, "dht-2.log"))
+	if err := a.startProc("dht-2", "infra", filepath.Join(a.binDir, "dhtnode"), []string{"-addr", "127.0.0.1:19602", "-join", "127.0.0.1:19601"}, nil, "127.0.0.1:19602", filepath.Join(logsDir, "dht-2.log")); err != nil {
+		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	time.Sleep(120 * time.Millisecond)
-	_ = a.startProc("dht-3", "infra", filepath.Join(a.binDir, "dhtnode"), []string{"-addr", "127.0.0.1:19603", "-join", "127.0.0.1:19601"}, nil, "127.0.0.1:19603", filepath.Join(logsDir, "dht-3.log"))
+	if err := a.startProc("dht-3", "infra", filepath.Join(a.binDir, "dhtnode"), []string{"-addr", "127.0.0.1:19603", "-join", "127.0.0.1:19601"}, nil, "127.0.0.1:19603", filepath.Join(logsDir, "dht-3.log")); err != nil {
+		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	time.Sleep(250 * time.Millisecond)
 
 	dkgData := filepath.Join(workDir, "dkgd")
@@ -655,8 +703,10 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		// Copy each relay's private file into its isolated 0700 relay directory (0600).
 		rPrivSrc := filepath.Join(workDir, "priv-"+rs.label+".json")
 		rPrivDst := filepath.Join(a.runDir, "relays", rs.label, "priv-"+rs.label+".json")
-		if raw, rerr := os.ReadFile(rPrivSrc); rerr == nil {
-			_ = os.WriteFile(rPrivDst, raw, 0o600)
+		raw, rerr := os.ReadFile(rPrivSrc)
+		if rerr != nil || os.WriteFile(rPrivDst, raw, 0600) != nil {
+			writeDPJSON(w, 500, map[string]any{"error": "relay initialization failed"})
+			return
 		}
 		a.relayIDs[rs.label] = DPRelayIdentity{
 			RelayID:       rs.label,
@@ -701,7 +751,9 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.mu.Lock()
 	a.infraReady = true
+	a.mu.Unlock()
 	writeDPJSON(w, http.StatusOK, DPStartInfraResp{
 		EntryAddr:  a.entryAddr,
 		GatePort:   a.gatePort,
@@ -774,7 +826,7 @@ func (a *dpAgent) startMatrixGate() error {
 	for time.Now().Before(deadline) {
 		raw, _ := os.ReadFile(logPath)
 		st, serr := os.Stat(echPath)
-		if bytes.Contains(raw, []byte("matrixgate listening on")) && serr == nil && st.Size() > 0 {
+		if a.isProcAlive("matrixgate") && bytes.Contains(raw, []byte("matrixgate listening on")) && serr == nil && st.Size() > 0 {
 			return nil
 		}
 		time.Sleep(80 * time.Millisecond)
@@ -795,17 +847,24 @@ func (a *dpAgent) startHTTPTarget() error {
 				n = parsed
 			}
 		}
-		prefix := []byte("SCHEME-A-BLIND-VOUCHER-ESCROW-OK:")
-		var buf bytes.Buffer
-		buf.Write(prefix)
-		chunk := []byte("0123456789abcdef")
-		for buf.Len() < len(prefix)+n {
-			buf.Write(chunk)
-		}
-		body := append(buf.Bytes()[:len(prefix)+n], '\n')
+		body := probeBody(n)
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
+		if delay := a.infraReq.Transfer.PaceMS; delay > 0 {
+			for len(body) > 4096 {
+				if _, err := w.Write(body[:4096]); err != nil {
+					return
+				}
+				body = body[4096:]
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(time.Duration(delay) * time.Millisecond):
+				}
+			}
+		}
 		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -836,7 +895,7 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 		"onion-relay",
 		"-priv", filepath.Join(relayDir, "priv-"+relayID+".json"),
 		"-dkg", filepath.Join(workDir, "dkg.json"),
-		"-tun", "-tun-name", "dvpn-sa", "-tun-ip", "10.97.0.1/24", "-mtu", "800",
+		"-tun", "-lab-exit-tun", "-tun-name", "dvpn-sa", "-tun-ip", "10.97.0.1/24", "-mtu", "800",
 		"-padding-mode", a.infraReq.PaddingMode, "-frame", "1200",
 		"-replay-log", filepath.Join(relayDir, "replay.jsonl"),
 		"-meter", "-directory", filepath.Join(workDir, "directory.json"),
@@ -845,6 +904,7 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 		"-receipts-out", filepath.Join(relayDir, "receipts.json"),
 		"-receipt-wal", filepath.Join(relayDir, "receipts.wal.jsonl"),
 	}
+	args = a.infraReq.Transfer.meterArgs(args)
 	if a.infraReq.RequireEscrow {
 		args = append(args,
 			"-require-escrow",
@@ -871,14 +931,15 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		raw, _ := os.ReadFile(logPath)
-		if bytes.Contains(raw, []byte("listening on")) {
+		if a.isProcAlive(relayID) && bytes.Contains(raw, []byte("listening on")) {
 			return nil
 		}
 		if !a.isProcAlive(relayID) {
-			return fmt.Errorf("%s exited early: %s", relayID, strings.TrimSpace(string(raw)))
+			return fmt.Errorf("%s exited early, check its local log", relayID)
 		}
 		time.Sleep(80 * time.Millisecond)
 	}
+	a.stopProc(relayID, 2*time.Second)
 	return fmt.Errorf("%s did not become ready", relayID)
 }
 
@@ -896,6 +957,10 @@ func (a *dpAgent) handleRelayAction(w http.ResponseWriter, r *http.Request) {
 	var req DPRelayActionReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeDPJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !isKnownRelay(req.RelayID) {
+		writeDPJSON(w, 400, map[string]any{"error": "unknown relay"})
 		return
 	}
 	switch req.Action {
@@ -926,11 +991,12 @@ func (a *dpAgent) handleConnectClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.isProcAlive("onion-client") {
-		writeDPJSON(w, http.StatusOK, DPConnectClientResp{
-			Connected: true,
-			EntryAddr: a.entryAddr,
-			Hops:      a.hops,
-		})
+		writeDPJSON(w, http.StatusConflict, map[string]any{"error": "client already running, disconnect first"})
+		return
+	}
+	// Release even when the previous client died without /disconnect-client.
+	if err := a.releaseExit(); err != nil {
+		writeDPJSON(w, 409, map[string]any{"error": err.Error()})
 		return
 	}
 	if req.RefreshRoute {
@@ -979,8 +1045,12 @@ func (a *dpAgent) handleConnectClient(w http.ResponseWriter, r *http.Request) {
 		"-receipts-out", filepath.Join(clientDir, "receipts-client.json"),
 		"-receipt-wal", filepath.Join(clientDir, "receipts-client.wal.jsonl"),
 	}
+	args = a.infraReq.Transfer.meterArgs(args)
 	if a.infraReq.RequireEscrow {
 		args = append(args, "-require-escrow", "-auto-renew")
+		if a.infraReq.Transfer.streaming() {
+			args = append(args, "-stream-stats", filepath.Join(clientDir, "stream-stats.json"))
+		}
 		if req.VouchersPath != "" {
 			args = append(args, "-vouchers", req.VouchersPath)
 		}
@@ -1009,43 +1079,100 @@ func (a *dpAgent) handleConnectClient(w http.ResponseWriter, r *http.Request) {
 		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	ready := false
+	defer func() {
+		if !ready {
+			a.stopProc("onion-client", 3*time.Second)
+		}
+	}()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && r.Context().Err() == nil {
 		raw, _ := os.ReadFile(logPath)
-		if bytes.Contains(raw, []byte("TUN dvpn0 ready")) && bytes.Contains(raw, []byte("3-hop PFS circuit established")) {
+		if a.isProcAlive("onion-client") && bytes.Contains(raw, []byte("TUN dvpn0 ready")) && bytes.Contains(raw, []byte("3-hop PFS circuit established")) {
+			ready = true
 			writeDPJSON(w, http.StatusOK, DPConnectClientResp{
 				Connected: true,
 				EntryAddr: a.entryAddr,
 				Hops:      a.hops,
-				LogTail:   runtimeview.SanitizeString(string(raw)),
 			})
 			return
 		}
 		if !a.isProcAlive("onion-client") {
 			writeDPJSON(w, http.StatusBadGateway, map[string]any{
 				"ok":    false,
-				"error": "onion-client exited during handshake: " + runtimeview.SanitizeString(strings.TrimSpace(string(raw))),
+				"error": "onion-client exited during handshake, check local client log",
 			})
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	raw, _ := os.ReadFile(logPath)
 	writeDPJSON(w, http.StatusGatewayTimeout, map[string]any{
 		"ok":    false,
-		"error": "timeout waiting for 3-hop circuit establishment: " + runtimeview.SanitizeString(strings.TrimSpace(string(raw))),
+		"error": "timeout waiting for 3-hop circuit establishment",
 	})
+}
+
+func exitTUNPresent() (bool, error) {
+	devices, err := net.Interfaces()
+	if err != nil {
+		return false, err
+	}
+	for _, dev := range devices {
+		if dev.Name == "dvpn-sa" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// One single-queue TUN, opened lazily by whichever relay was the last exit.
+// The next route is not known yet. Do not restart relays or discard their WAL.
+func (a *dpAgent) releaseExit() error {
+	if present, err := exitTUNPresent(); err != nil || !present {
+		return err
+	}
+	if len(a.hops) != 3 {
+		return errors.New("unknown previous exit")
+	}
+	for id, relay := range a.relayIDs {
+		if relay.ListenAddr == a.hops[2].Addr {
+			a.signalProc(id, syscall.SIGUSR2)
+			break
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if present, err := exitTUNPresent(); err != nil || !present {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return errors.New("previous exit still owns dvpn-sa, retry disconnect")
 }
 
 func (a *dpAgent) handleDisconnectClient(w http.ResponseWriter, _ *http.Request) {
 	a.stopProc("onion-client", 5*time.Second)
+	if a.isProcAlive("onion-client") {
+		writeDPJSON(w, 409, map[string]any{"error": "client has not exited"})
+		return
+	}
+	if err := a.releaseExit(); err != nil {
+		writeDPJSON(w, 409, map[string]any{"error": err.Error()})
+		return
+	}
 	// Also flush relays so their saved receipts reflect the closed circuit.
 	time.Sleep(250 * time.Millisecond)
 	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(150 * time.Millisecond)
-	writeDPJSON(w, http.StatusOK, map[string]any{"ok": true, "connected": false})
+	a.mu.Lock()
+	var exitCode *int
+	if p := a.procs["onion-client"]; p != nil {
+		exitCode = p.info.ExitCode
+	}
+	a.mu.Unlock()
+	writeDPJSON(w, http.StatusOK, map[string]any{"ok": true, "connected": false, "client_exit_code": exitCode})
 }
 
 func (a *dpAgent) handleFlushReceipts(w http.ResponseWriter, _ *http.Request) {
@@ -1060,33 +1187,26 @@ func (a *dpAgent) handleFlushReceipts(w http.ResponseWriter, _ *http.Request) {
 
 func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 	var req DPTrafficReq
-	_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || req.PayloadBytes < 64 || req.PayloadBytes > 256*1024 {
+		writeDPJSON(w, 400, DPTrafficResp{Error: "invalid payload size"})
+		return
+	}
 	if !a.isProcAlive("onion-client") {
 		writeDPJSON(w, http.StatusConflict, DPTrafficResp{OK: false, Error: "client is not connected"})
 		return
 	}
-	if req.PayloadBytes <= 0 {
-		req.PayloadBytes = 6400
-	}
+
 	// Wake lazy Exit TUN with 1 ICMP echo (best effort, same as run_scheme_a_e2e.sh).
 	_, _ = a.runCmd("nsenter", "-t", strconv.Itoa(a.clientNSPID), "-n", "ping", "-c", "1", "-W", "1", "10.97.0.1")
 	time.Sleep(150 * time.Millisecond)
 
 	targetURL := fmt.Sprintf("http://10.97.0.1:%d/?bytes=%d", a.httpPort, req.PayloadBytes)
-	cmd := exec.Command("nsenter", "-t", strconv.Itoa(a.clientNSPID), "-n", a.selfBin, "http-probe", "-url", targetURL)
+	cmd := exec.CommandContext(r.Context(), "nsenter", "-t", strconv.Itoa(a.clientNSPID), "-n", a.selfBin, "http-probe", "-url", targetURL)
 	cmd.Env = cleanProxyEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	var resp DPTrafficResp
 	if jerr := json.Unmarshal(bytes.TrimSpace(out), &resp); jerr != nil {
-		msg := strings.TrimSpace(string(out))
-		if err != nil && msg == "" {
-			msg = err.Error()
-		}
-		writeDPJSON(w, http.StatusBadGateway, DPTrafficResp{
-			OK:        false,
-			TargetURL: targetURL,
-			Error:     runtimeview.SanitizeString(msg),
-		})
+		writeDPJSON(w, http.StatusBadGateway, DPTrafficResp{Error: "HTTP 探测进程未返回有效结果"})
 		return
 	}
 	// Flush receipts down the 3-hop chain so UI immediately sees updated dual-signed receipts!
@@ -1096,7 +1216,7 @@ func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(160 * time.Millisecond)
-	if !resp.OK {
+	if err != nil || !resp.OK || resp.PayloadBytes != req.PayloadBytes || resp.BodyBytes != len(probeBody(req.PayloadBytes)) {
 		writeDPJSON(w, http.StatusBadGateway, resp)
 		return
 	}
@@ -1104,6 +1224,10 @@ func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *dpAgent) shutdownAll() {
+	if a.closing {
+		return
+	}
+	a.closing = true
 	// Strict reverse-tier shutdown: client -> relays -> gate/http -> infra -> bridge.
 	a.stopProc("onion-client", 5*time.Second)
 	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {

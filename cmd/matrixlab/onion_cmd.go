@@ -43,6 +43,7 @@ func onionRelayCmd(args []string) {
 	dkgFile := fs.String("dkg", "", "public DKG file (required)")
 	listen := fs.String("listen", "", "UDP listen address (default: IP from priv file)")
 	useTUN := fs.Bool("tun", false, "enable exit TUN delivery when serving hop=2 exit circuits")
+	labExit := fs.Bool("lab-exit-tun", false, "allow lab controller to release the idle exit TUN with SIGUSR2")
 	eagerTUN := fs.Bool("eager-tun", false, "open exit TUN immediately at startup (when -tun is set)")
 	tunName := fs.String("tun-name", "", "override exit TUN interface name")
 	tunIP := fs.String("tun-ip", "", "override exit TUN CIDR (default from priv file)")
@@ -57,6 +58,9 @@ func onionRelayCmd(args []string) {
 	meterMax := fs.Uint64("meter-max-bytes", onionmeter.DefaultMaxBytes, "Layer-1 authoritative LinkGrant MaxBytes economic cap")
 	meterPrice := fs.Uint64("meter-price", onionmeter.DefaultPricePerByte, "Layer-1 locked LinkGrant price per confirmed onion_cell_wire_byte")
 	meterGrantTTL := fs.Duration("meter-grant-ttl", onionmeter.DefaultGrantTTL, "Layer-1 LinkGrant validity duration")
+	doubleBuffer := fs.Bool("double-buffer", false, "enable staged Scheme A voucher control")
+	reverseHalf := fs.Bool("reverse-half", false, "use a half-Grant reverse prediction limit")
+	streamPolicy := fs.String("stream-policy", "", "Scheme A adaptive or static renewal with bounded quota wait")
 	meterWindow := fs.Uint64("meter-window", 0, "optional static Layer-2 credit window override in bytes (0 = dynamic BDP window)")
 	meterTargetBps := fs.Uint64("meter-target-bps", onionmeter.DefaultTargetRateBps, "Layer-2 BDP target throughput in bits/sec")
 	meterMinWin := fs.Uint64("meter-min-window", onionmeter.DefaultMinWindowBytes, "Layer-2 dynamic credit window floor in bytes")
@@ -75,6 +79,10 @@ func onionRelayCmd(args []string) {
 	telemetryID := fs.String("telemetry-id", "", "optional telemetry sender ID (defaults to priv label)")
 	telemetryInterval := fs.Duration("telemetry-interval", time.Second, "telemetry snapshot publish interval")
 	fs.Parse(args)
+	if (*doubleBuffer || *reverseHalf) && (*streamPolicy != "adaptive" || !*meterOn || !*requireEscrow ||
+		*padMode != "fixed" || *frameSize != 1200) {
+		log.Fatal("onion-relay: staged funding and reverse prediction options require metered adaptive Scheme A with fixed 1200 B cells")
+	}
 
 	if *privPath == "" || *dkgFile == "" {
 		log.Fatal("onion-relay: -priv and -dkg are required")
@@ -142,7 +150,11 @@ func onionRelayCmd(args []string) {
 		if tIP == "" {
 			return nil, fmt.Errorf("onion-relay %s: -tun enabled but no -tun-ip configured", p.Label)
 		}
-		dev, err := tun.Open(tName)
+		openTUN := tun.Open
+		if *labExit {
+			openTUN = tun.OpenInterruptible
+		}
+		dev, err := openTUN(tName)
 		if err != nil {
 			return nil, err
 		}
@@ -208,8 +220,8 @@ func onionRelayCmd(args []string) {
 			log.Printf("onion-relay %s: open exit TUN: %v", p.Label, err)
 			return
 		}
-		if _, err := dev.Write(payload); err != nil {
-			log.Printf("onion-relay %s: write exit TUN: %v", p.Label, err)
+		if n, err := dev.Write(payload); err != nil || n != len(payload) {
+			log.Printf("onion-relay %s: write exit TUN: %d/%d: %v", p.Label, n, len(payload), err)
 		}
 	}
 
@@ -268,11 +280,15 @@ func onionRelayCmd(args []string) {
 		node.Meter = &onioncircuit.MeterConfig{
 			ReceiptPriv:  rcptPriv,
 			Directory:    &relayDir,
+			StreamPolicy: *streamPolicy,
+			DoubleBuffer: *doubleBuffer,
+			ReverseHalf:  *reverseHalf,
 			MaxBytes:     *meterMax,
 			PricePerByte: *meterPrice,
 			GrantTTL:     *meterGrantTTL,
 			WindowBytes:  *meterWindow,
 			CreditWindow: onionmeter.CreditWindowConfig{
+
 				TargetRateBps:       *meterTargetBps,
 				MinWindowBytes:      *meterMinWin,
 				MaxWindowBytes:      *meterMaxWin,
@@ -330,32 +346,34 @@ func onionRelayCmd(args []string) {
 		}
 		tunMu.Unlock()
 		return &runtimeview.RelaySnapshot{
-			RunID:                      *telemetryRunID,
-			RelayID:                    senderID,
-			NodePubHex:                 rcptPubHex,
-			X25519PubHex:               hex.EncodeToString(node.RelayPub),
-			ListenAddr:                 node.Addr(),
-			Source:                     "onion-relay",
-			UpdatedAt:                  now,
-			ProcessState:               procState,
-			PaddingMode:                string(padPolicy.Mode()),
-			ExitTUNActive:              exitActive,
-			ExitTUNName:                exitName,
-			RequireEscrow:              *requireEscrow,
-			ObservedRoles:              node.ObservedRoles(),
-			ByteUnit:                   onionmeter.ByteUnitOnionCellWire,
-			ActiveCircuits:             node.ActiveCircuits(),
-			CircuitsCreated:            node.Stats.CircuitsCreated.Load(),
-			CircuitsReaped:             node.Stats.CircuitsReaped.Load(),
-			ForwardFrames:              node.Stats.FwdFrames.Load(),
-			ForwardWireBytes:           node.Stats.FwdBytes.Load(),
-			ReverseFrames:              node.Stats.RevFrames.Load(),
-			ReverseWireBytes:           node.Stats.RevBytes.Load(),
-			TicketsRejected:            node.Stats.TicketsRejected.Load(),
-			DroppedAuth:                node.Stats.DroppedAuth.Load(),
-			MeterDropped:               node.Stats.MeterDropped.Load(),
-			GrantDropped:               node.Stats.GrantExhaustedDropped.Load(),
-			QueueOverflowDropped:       node.Stats.QueueOverflowDropped.Load(),
+			RunID:                *telemetryRunID,
+			RelayID:              senderID,
+			NodePubHex:           rcptPubHex,
+			X25519PubHex:         hex.EncodeToString(node.RelayPub),
+			ListenAddr:           node.Addr(),
+			Source:               "onion-relay",
+			UpdatedAt:            now,
+			ProcessState:         procState,
+			PaddingMode:          string(padPolicy.Mode()),
+			ExitTUNActive:        exitActive,
+			ExitTUNName:          exitName,
+			RequireEscrow:        *requireEscrow,
+			ObservedRoles:        node.ObservedRoles(),
+			ByteUnit:             onionmeter.ByteUnitOnionCellWire,
+			ActiveCircuits:       node.ActiveCircuits(),
+			CircuitsCreated:      node.Stats.CircuitsCreated.Load(),
+			CircuitsReaped:       node.Stats.CircuitsReaped.Load(),
+			ForwardFrames:        node.Stats.FwdFrames.Load(),
+			ForwardWireBytes:     node.Stats.FwdBytes.Load(),
+			ReverseFrames:        node.Stats.RevFrames.Load(),
+			ReverseWireBytes:     node.Stats.RevBytes.Load(),
+			TicketsRejected:      node.Stats.TicketsRejected.Load(),
+			DroppedAuth:          node.Stats.DroppedAuth.Load(),
+			MeterDropped:         node.Stats.MeterDropped.Load(),
+			GrantDropped:         node.Stats.GrantExhaustedDropped.Load(),
+			QueueOverflowDropped: node.Stats.QueueOverflowDropped.Load(),
+			ForwardQuotaWaits:    node.Stats.ForwardQuotaWaits.Load(), ReverseQuotaWaits: node.Stats.ReverseQuotaWaits.Load(),
+			ForwardWaitUS: node.Stats.ForwardWaitUS.Load(), ReverseWaitUS: node.Stats.ReverseWaitUS.Load(),
 			BackpressureSent:           node.Stats.BackpressureSent.Load(),
 			BackpressureRecv:           node.Stats.BackpressureRecv.Load(),
 			ReceiptsSigned:             node.Stats.ReceiptsSigned.Load(),
@@ -372,7 +390,10 @@ func onionRelayCmd(args []string) {
 			Receipts:                   det.Receipts,
 		}
 	}
+	var saveMu sync.Mutex
 	saveRelayArtifacts := func() {
+		saveMu.Lock()
+		defer saveMu.Unlock()
 		node.FlushReceiptWAL()
 		if *receiptsOut != "" {
 			if err := onionmeter.SaveReceiptsJSON(*receiptsOut, node.Receipts()); err != nil {
@@ -410,11 +431,28 @@ func onionRelayCmd(args []string) {
 
 	usrSig := make(chan os.Signal, 2)
 	signal.Notify(usrSig, syscall.SIGUSR1)
+	releaseExit := make(chan os.Signal, 1)
+	if *labExit {
+		signal.Notify(releaseExit, syscall.SIGUSR2)
+		defer signal.Stop(releaseExit)
+	}
 	go func() {
 		for {
 			select {
 			case <-stopTelemetry:
 				return
+			case <-releaseExit:
+				// The lab shares one device/address across sequential circuits.
+				// Keep relay receipt archives, replay protection and keys alive.
+				tunMu.Lock()
+				if tunDev != nil {
+					_ = tunDev.Close()
+					tunDev = nil
+				}
+				ipToCircMu.Lock()
+				clear(ipToCirc)
+				ipToCircMu.Unlock()
+				tunMu.Unlock()
 			case <-usrSig:
 				saveRelayArtifacts()
 				if pub != nil {
@@ -484,6 +522,9 @@ func onionClientCmd(args []string) {
 	meterMax := fs.Uint64("meter-max-bytes", onionmeter.DefaultMaxBytes, "Layer-1 authoritative LinkGrant MaxBytes economic cap")
 	meterPrice := fs.Uint64("meter-price", onionmeter.DefaultPricePerByte, "Layer-1 locked LinkGrant price per confirmed onion_cell_wire_byte")
 	meterGrantTTL := fs.Duration("meter-grant-ttl", onionmeter.DefaultGrantTTL, "Layer-1 LinkGrant validity duration")
+	doubleBuffer := fs.Bool("double-buffer", false, "enable staged Scheme A voucher control")
+	reverseHalf := fs.Bool("reverse-half", false, "use a half-Grant reverse prediction limit")
+	streamPolicy := fs.String("stream-policy", "", "Scheme A adaptive or static renewal with bounded quota wait")
 	meterWindow := fs.Uint64("meter-window", 0, "optional static Layer-2 credit window override in bytes (0 = dynamic BDP window)")
 	meterTargetBps := fs.Uint64("meter-target-bps", onionmeter.DefaultTargetRateBps, "Layer-2 BDP target throughput in bits/sec")
 	meterMinWin := fs.Uint64("meter-min-window", onionmeter.DefaultMinWindowBytes, "Layer-2 dynamic credit window floor in bytes")
@@ -497,6 +538,7 @@ func onionClientCmd(args []string) {
 	journalPath := fs.String("journal", "", "optional Scheme A write-ahead redemption journal JSON path (0600) for crash recovery")
 	escrowPubHex := fs.String("escrow-pub", "", "optional pinned Scheme A Escrow Ed25519 public key hex (defaults to wallet escrow_pub)")
 	requireEscrow := fs.Bool("require-escrow", false, "require Escrow-backed Grants funded via blind vouchers")
+	streamOut := fs.String("stream-stats", "", "write aggregate stream statistics on shutdown")
 	autoRenew := fs.Bool("auto-renew", true, "seamlessly auto-renew low/exhausted Grants mid-circuit using spare wallet vouchers")
 	fundedGrantsOut := fs.String("funded-grants-out", "", "optional JSON path to save ClientFundedGrants (+ redeemPriv) for post-expiry Escrow refunds")
 	telemetryEndpoint := fs.String("telemetry-endpoint", "", "optional Lab Supervisor telemetry endpoint (unix:///path.sock or http://127.0.0.1:port)")
@@ -504,6 +546,11 @@ func onionClientCmd(args []string) {
 	telemetryID := fs.String("telemetry-id", "client-alice", "optional telemetry sender ID")
 	telemetryInterval := fs.Duration("telemetry-interval", time.Second, "telemetry snapshot publish interval")
 	fs.Parse(args)
+	if (*doubleBuffer || *reverseHalf) && (*streamPolicy != "adaptive" || !*meterOn || !*requireEscrow ||
+		*padMode != "fixed" || *frameSize != 1200 || *meterMax < 1200 || *meterMax%1200 != 0 ||
+		!*autoRenew || strings.TrimSpace(*vouchersPath) == "" || strings.TrimSpace(*journalPath) == "") {
+		log.Fatal("onion-client: staged funding and reverse prediction options require metered adaptive Scheme A with wallet, journal, auto-renew and whole fixed 1200 B cells")
+	}
 
 	if *routePath == "" {
 		log.Fatal("onion-client: -route is required")
@@ -589,6 +636,11 @@ func onionClientCmd(args []string) {
 		}
 		var vouchers []*blindvoucher.WalletEntry
 		if strings.TrimSpace(*vouchersPath) != "" {
+			walletLock, err := blindvoucher.LockWallet(*vouchersPath)
+			if err != nil {
+				log.Fatalf("onion-client: %v", err)
+			}
+			defer walletLock.Close()
 			w, err := blindvoucher.LoadWalletJSON(*vouchersPath)
 			if err != nil {
 				log.Fatalf("onion-client: load vouchers %s: %v", *vouchersPath, err)
@@ -600,6 +652,9 @@ func onionClientCmd(args []string) {
 			}
 		}
 		meterCfg = &onioncircuit.MeterConfig{
+			StreamPolicy: *streamPolicy,
+			DoubleBuffer: *doubleBuffer,
+			ReverseHalf:  *reverseHalf,
 			MaxBytes:     *meterMax,
 			PricePerByte: *meterPrice,
 			GrantTTL:     *meterGrantTTL,
@@ -681,11 +736,12 @@ func onionClientCmd(args []string) {
 	fmt.Printf("onion-client: 3-hop PFS circuit established epoch=%d circ=%x hops=[%s -> %s -> %s] padding=%s\n",
 		bundle.Epoch, circ.CircID[:4], bundle.Hops[0].AS, bundle.Hops[1].AS, bundle.Hops[2].AS, padPolicy.Mode())
 
-	dev, err := tun.Open(*tunName)
+	// A blocking syscall on File.Fd races Close during shutdown. Pollable
+	// reads let Close wake the reader and join both packet pumps.
+	dev, err := tun.OpenInterruptible(*tunName)
 	if err != nil {
 		log.Fatalf("onion-client: open TUN %s: %v", *tunName, err)
 	}
-	defer dev.Close()
 	if err := tun.Configure(dev.Name(), *tunIP, *mtu); err != nil {
 		log.Fatalf("onion-client: configure TUN %s: %v", dev.Name(), err)
 	}
@@ -769,23 +825,21 @@ func onionClientCmd(args []string) {
 				log.Printf("onion-client: save funded grants: %v", err)
 			}
 		}
-		if loadedWallet != nil && strings.TrimSpace(*vouchersPath) != "" {
-			if err := blindvoucher.SaveWalletJSON(*vouchersPath, loadedWallet); err != nil {
-				log.Printf("onion-client: save wallet %s: %v", *vouchersPath, err)
-			}
-		}
+		// fundLinkOrder owns wallet writes under fundMu, including renewals.
+		// SIGUSR1 and shutdown must never serialize the mutable wallet.
 	}
 
 	if pub != nil {
 		_ = pub.SendClient(runtimeview.EventClientCircuitStateChanged, buildClientSnap(runtimeview.ProcessRunning, true))
 	}
+	var workers sync.WaitGroup
 	stopTelemetry := make(chan struct{})
 	if pub != nil {
 		iv := *telemetryInterval
 		if iv < 250*time.Millisecond {
 			iv = time.Second
 		}
-		go func() {
+		workers.Go(func() {
 			ticker := time.NewTicker(iv)
 			defer ticker.Stop()
 			for {
@@ -796,12 +850,12 @@ func onionClientCmd(args []string) {
 					_ = pub.SendClient(runtimeview.EventClientMeterSnapshot, buildClientSnap(runtimeview.ProcessRunning, false))
 				}
 			}
-		}()
+		})
 	}
 
 	usrSig := make(chan os.Signal, 2)
 	signal.Notify(usrSig, syscall.SIGUSR1)
-	go func() {
+	workers.Go(func() {
 		for {
 			select {
 			case <-stopTelemetry:
@@ -815,11 +869,11 @@ func onionClientCmd(args []string) {
 				}
 			}
 		}
-	}()
+	})
 
 	var shuttingDown atomic.Bool
 	// Reverse loop: onion circuit -> Client TUN.
-	go func() {
+	workers.Go(func() {
 		for {
 			pkt, err := circ.RecvPacket()
 			if err != nil {
@@ -836,10 +890,10 @@ func onionClientCmd(args []string) {
 				return
 			}
 		}
-	}()
+	})
 
 	// Forward loop: Client TUN -> 3-layer onion circuit.
-	go func() {
+	workers.Go(func() {
 		buf := make([]byte, 65535)
 		for {
 			n, err := dev.Read(buf)
@@ -850,12 +904,15 @@ func onionClientCmd(args []string) {
 			if len(pkt) < 20 || pkt[0]>>4 != 4 {
 				continue
 			}
+			if shuttingDown.Load() {
+				return
+			}
 			if err := circ.SendPacket(pkt); err != nil {
 				setLastErr(err.Error())
 				log.Printf("onion-client: SendPacket: %v", err)
 			}
 		}
-	}()
+	})
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -867,6 +924,17 @@ func onionClientCmd(args []string) {
 		_ = pub.SendClient(runtimeview.EventProcessStateChanged, buildClientSnap(runtimeview.ProcessStopping, false))
 	}
 	_ = circ.Close()
+	_ = dev.Close()
+	workers.Wait()
+	if *streamOut != "" {
+		b, err := json.Marshal(circ.StreamStats())
+		if err == nil {
+			err = os.WriteFile(*streamOut, b, 0600)
+		}
+		if err != nil {
+			log.Print("onion-client: unable to save stream metrics")
+		}
+	}
 	circuitStateVal.Store(runtimeview.CircuitDisconnected)
 	fmt.Printf("onion-client stats: fwd_frames=%d fwd_bytes=%d rev_frames=%d rev_bytes=%d meter_dropped=%d grant_dropped=%d grants=%d receipts=%d\n",
 		circ.FwdFrames.Load(), circ.FwdBytes.Load(), circ.RevFrames.Load(), circ.RevBytes.Load(),

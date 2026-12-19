@@ -200,7 +200,11 @@ func findAnvilBinary() string {
 
 func loadCompiledTreasuryBytecode(t *testing.T) string {
 	t.Helper()
-	artifactPath := filepath.Join("..", "..", "contracts", "out", "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
+	out := os.Getenv("FOUNDRY_OUT")
+	if out == "" {
+		out = filepath.Join("..", "..", "contracts", "out")
+	}
+	artifactPath := filepath.Join(out, "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
 	raw, err := os.ReadFile(artifactPath)
 	if err != nil {
 		t.Skipf("compiled contract artifact %s not found (run `forge build --root contracts` first): %v", artifactPath, err)

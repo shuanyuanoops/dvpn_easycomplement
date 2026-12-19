@@ -77,6 +77,9 @@ type ClientFundedGrant struct {
 //     -> Confirm, or Release only prior to transport handoff), plus seamless
 //     in-flight Grant renewal.
 type MeterConfig struct {
+	DoubleBuffer         bool
+	ReverseHalf          bool
+	StreamPolicy         string // empty for demo, "adaptive" or "static" for Scheme A
 	ReceiptPriv          ed25519.PrivateKey
 	Directory            *privroute.RelayDirectory           // optional signed directory to pin adjacent relay ReceiptPubs & trust tier
 	MaxBytes             uint64                              // Layer 1: authoritative Grant economic cap (0 => DefaultMaxBytes or voucher denom/price)

@@ -772,6 +772,7 @@ type ManagedTxRequest struct {
 // EVMClient provides raw Ethereum JSON-RPC calls, EIP-155 transaction signing,
 // 4-state Journal-managed write recovery, and reorg-safe receipt confirmation.
 type EVMClient struct {
+	labAnvilGasCap   bool
 	rpcURL           string
 	http             *http.Client
 	confirmations    uint64
@@ -1111,6 +1112,10 @@ func (c *EVMClient) GetCode(ctx context.Context, addr EVMAddress) ([]byte, error
 }
 
 func (c *EVMClient) Call(ctx context.Context, from *EVMAddress, to EVMAddress, data []byte) ([]byte, error) {
+	return c.callAt(ctx, from, to, data, "latest")
+}
+
+func (c *EVMClient) callAt(ctx context.Context, from *EVMAddress, to EVMAddress, data []byte, block string) ([]byte, error) {
 	obj := map[string]any{
 		"to":   to.Hex(),
 		"data": "0x" + hex.EncodeToString(data),
@@ -1118,7 +1123,7 @@ func (c *EVMClient) Call(ctx context.Context, from *EVMAddress, to EVMAddress, d
 	if from != nil && !from.IsZero() {
 		obj["from"] = from.Hex()
 	}
-	raw, err := c.rpcCall(ctx, "eth_call", obj, "latest")
+	raw, err := c.rpcCall(ctx, "eth_call", obj, block)
 	if err != nil {
 		return nil, err
 	}
@@ -1533,6 +1538,22 @@ func (c *EVMClient) reconcileSignerLocked(ctx context.Context, signerAddr EVMAdd
 	return nil
 }
 
+func (c *EVMClient) limitLabBid(chainID uint64, gasPrice *big.Int) (*big.Int, error) {
+	// Anvil may suggest the previous bid as its next price. Repeated
+	// 20% increases can exhaust a dev account in under 100 transactions.
+	// Bound only new, explicitly opted-in local bids. Never rewrite a
+	// journaled transaction or alter the gas limit or treasury credits.
+	if c.labAnvilGasCap {
+		if chainID != LocalAnvilChainID || !isLocalRPCURL(c.rpcURL) {
+			return nil, errors.New("escrow/evm: invalid Lab gas cap target")
+		}
+		if cap := big.NewInt(3_000_000_000); gasPrice.Cmp(cap) > 0 {
+			gasPrice = cap
+		}
+	}
+	return gasPrice, nil
+}
+
 // SendManagedTx executes a write transaction through the 4-state Transaction
 // Journal with per-signer nonce serialization, RequestID + PayloadHash
 // idempotency, pre-broadcast atomic persistence, and exact-RawTx recovery.
@@ -1647,6 +1668,10 @@ func (c *EVMClient) SendManagedTx(ctx context.Context, req ManagedTxRequest) (*E
 		gasPrice.Add(gasPrice, bump)
 	}
 
+	gasPrice, err = c.limitLabBid(chainID.Uint64(), gasPrice)
+	if err != nil {
+		return nil, nil, err
+	}
 	pendingNonce, err := c.PendingNonce(ctx, signerAddr)
 	if err != nil {
 		return nil, nil, err
@@ -2243,4 +2268,35 @@ func (c *EVMClient) GetLogs(ctx context.Context, fromBlock, toBlock uint64, cont
 		return nil, err
 	}
 	return logs, nil
+}
+
+// LabPeakLocked reads the block-end high-water mark after the run, outside
+// the timed transfer. The private automining Anvil mines one tx per block.
+func (c *EVMClient) LabPeakLocked(ctx context.Context, addr EVMAddress, first uint64) (uint64, error) {
+	if !isLocalRPCURL(c.rpcURL) {
+		return 0, errors.New("peak measurement requires local Anvil")
+	}
+	if _, err := c.VerifyChainID(ctx, LocalAnvilChainID); err != nil {
+		return 0, err
+	}
+	last, err := c.BlockNumber(ctx)
+	if err != nil || last < first || last-first > 4096 {
+		return 0, errors.New("unavailable Lab block range")
+	}
+	var peak uint64
+	data := abiEncodeCall("totalGrantLocked()")
+	for n := first; ; n++ {
+		raw, e := c.callAt(ctx, nil, addr, data, fmt.Sprintf("0x%x", n))
+		if e != nil {
+			return 0, e
+		}
+		v, e := decodeWordUint64(raw, 0)
+		if e != nil {
+			return 0, e
+		}
+		peak = max(peak, v)
+		if n == last {
+			return peak, nil
+		}
+	}
 }

@@ -75,7 +75,11 @@ func startAnvilForEscrowd(t *testing.T) string {
 
 func deployTreasuryForEscrowd(t *testing.T, rpcURL string) (escrow.EVMAddress, string, uint64) {
 	t.Helper()
-	artifact := filepath.Join("..", "..", "contracts", "out", "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
+	out := os.Getenv("FOUNDRY_OUT")
+	if out == "" {
+		out = filepath.Join("..", "..", "contracts", "out")
+	}
+	artifact := filepath.Join(out, "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
 	raw, err := os.ReadFile(artifact)
 	if err != nil {
 		t.Fatalf("read compiled contract artifact %s: %v", artifact, err)

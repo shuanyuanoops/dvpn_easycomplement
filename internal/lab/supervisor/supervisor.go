@@ -307,6 +307,16 @@ func (s *Supervisor) StopAll() {
 	for i := len(names) - 1; i >= 0; i-- {
 		_ = s.StopProcess(names[i], 6*time.Second)
 	}
+	// External rows describe children owned by the stopped dp-agent.
+	// They are display-only and must never be signalled by host PID.
+	s.mu.Lock()
+	for _, mp := range s.procs {
+		if mp.cmd == nil && mp.info.State != runtimeview.ProcessFailed {
+			mp.info.State = runtimeview.ProcessStopped
+			mp.info.StoppedAt = time.Now().UTC()
+		}
+	}
+	s.mu.Unlock()
 	for _, br := range bridges {
 		_ = br.Close()
 	}

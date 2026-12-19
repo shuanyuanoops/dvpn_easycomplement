@@ -174,6 +174,10 @@ type RelaySnapshot struct {
 	DroppedAuth                uint64           `json:"dropped_auth"`
 	MeterDropped               uint64           `json:"meter_dropped"`
 	GrantDropped               uint64           `json:"grant_dropped"`
+	ForwardQuotaWaits          uint64           `json:"forward_quota_waits,omitempty"`
+	ReverseQuotaWaits          uint64           `json:"reverse_quota_waits,omitempty"`
+	ForwardWaitUS              uint64           `json:"forward_wait_us,omitempty"`
+	ReverseWaitUS              uint64           `json:"reverse_wait_us,omitempty"`
 	QueueOverflowDropped       uint64           `json:"queue_overflow_dropped"`
 	BackpressureSent           uint64           `json:"backpressure_sent"`
 	BackpressureRecv           uint64           `json:"backpressure_recv"`
@@ -182,7 +186,7 @@ type RelaySnapshot struct {
 	GrantCount                 int              `json:"grant_count"`
 	ReceiptCount               int              `json:"receipt_count"`
 	TotalConfirmedWireBytes    uint64           `json:"total_confirmed_wire_bytes"`
-	TotalPendingEstimateAmount uint64           `json:"total_pending_estimate_amount"`
+	TotalPendingEstimateAmount uint64           `json:"total_confirmed_amount"`
 	MetricsOnly                bool             `json:"metrics_only,omitempty"`
 	DetailsVersion             uint64           `json:"details_version"`
 	GrantsTruncated            bool             `json:"grants_truncated,omitempty"`
@@ -198,7 +202,7 @@ type RelaySnapshot struct {
 type ReceiptTotals struct {
 	UniqueStreams         int    `json:"unique_streams"`
 	ConfirmedWireBytes    uint64 `json:"confirmed_wire_bytes"`
-	PendingEstimateAmount uint64 `json:"pending_estimate_amount"`
+	PendingEstimateAmount uint64 `json:"confirmed_amount"`
 }
 
 // WalletSummary is a strictly secret-free summary of the Client's local blind-voucher wallet.
@@ -218,7 +222,13 @@ type WalletSummary struct {
 	ActiveKeyID           string    `json:"active_key_id,omitempty"`
 	KeySetStatus          string    `json:"key_set_status,omitempty"`
 	FundedGrantsTotal     int       `json:"funded_grants_total"`
-	LockedBudgetEstimate  uint64    `json:"locked_budget_estimate"`
+	InitialFunding        uint64    `json:"initial_funding"`
+	GrantBalanceStatus    string    `json:"grant_balance_status"`
+	CurrentLocked         uint64    `json:"current_locked"`
+	RefundedGrantsCount   int       `json:"refunded_grants_count"`
+	RefundedAmount        uint64    `json:"refunded_amount"`
+	RefundableAmount      uint64    `json:"refundable_amount"`
+	RefundBalanceStatus   string    `json:"refund_balance_status"`
 	RefundableGrantsCount int       `json:"refundable_grants_count"`
 	PendingJournalCount   int       `json:"pending_journal_count"`
 	ConfirmedJournalCount int       `json:"confirmed_journal_count"`
@@ -619,18 +629,15 @@ func PopulateWalletCounts(sum *WalletSummary, w *blindvoucher.Wallet, journal *b
 		}
 	}
 	sum.FundedGrantsTotal = 0
-	sum.LockedBudgetEstimate = 0
+	sum.InitialFunding = 0
 	sum.RefundableGrantsCount = 0
-	nowUnix := now.UTC().Unix()
-	graceSec := int64(grace / time.Second)
+	sum.GrantBalanceStatus = "UNVERIFIED"
 	for _, fg := range funded {
 		if fg == nil || fg.Grant == nil {
 			continue
 		}
 		sum.FundedGrantsTotal++
-		sum.LockedBudgetEstimate += fg.Grant.FundedAmount
-		if fg.Grant.ExpiresAt > 0 && nowUnix >= fg.Grant.ExpiresAt+graceSec {
-			sum.RefundableGrantsCount++
-		}
+		sum.InitialFunding += fg.Grant.FundedAmount
+		// Grant age alone cannot establish whether any balance remains.
 	}
 }
