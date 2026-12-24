@@ -338,3 +338,104 @@ func concurrentViews(t *testing.T, admin MarketBackend, ops [6]MarketBackend, ow
 		}
 	}
 }
+
+func TestLocalClockReadsDuringConcurrentWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.json")
+	b := localTest(t, path)
+	ctx := t.Context()
+	anchor, _, _ := fixture(0, account(1))
+	mustOK(t, b.RegisterRelay(ctx, anchor))
+	b.opts.NowFn = func() time.Time {
+		if _, err := b.GetRelay(ctx, anchor.NodePub); err != nil {
+			t.Error(err)
+		}
+		if _, err := b.ListRelays(ctx, 0, 100); err != nil {
+			t.Error(err)
+		}
+		return testNow()
+	}
+	var wg sync.WaitGroup
+	for i := byte(1); i <= 8; i++ {
+		op := b.AsAccount(account(i + 1))
+		reg, _, _ := fixture(i, op.actor)
+		wg.Go(func() {
+			if err := op.RegisterRelay(ctx, reg); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Go(func() {
+			if _, err := op.ListRelays(ctx, 0, 100); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("clock callback blocked by writer")
+	}
+	for _, store := range []*LocalMarketBackend{b, localTest(t, path)} {
+		records, err := store.ListRelays(ctx, 0, 100)
+		mustOK(t, err)
+		if len(records) != 9 {
+			t.Fatalf("lost updates: %d records", len(records))
+		}
+	}
+}
+
+func TestMarketRevertSelectors(t *testing.T) {
+	for signature, want := range map[string]error{
+		"UnauthorizedOperator()": ErrUnauthorized, "UnauthorizedAdmin()": ErrUnauthorized, "Paused()": ErrPaused,
+		"NodeAlreadyRegistered()": ErrAlreadyRegistered, "RelayInactive()": ErrRelayNotActive,
+		"InvalidQuote()": ErrInvalidQuote, "StaleNonce()": ErrNonceTooLow, "TransportKeyInUse()": ErrTransportKeyInUse,
+		"InvalidCapacity()": ErrInvalidCapacity, "InvalidTier()": ErrInvalidTier, "InvalidIdentity()": ErrInvalidIdentity,
+		"InvalidStatus()": ErrInvalidStatus, "InsufficientStake()": ErrInsufficientStake, "InvalidIndex()": ErrInvalidIndex,
+	} {
+		value := hexData(abiCall(signature))
+		for _, data := range []any{value, map[string]any{"originalError": map[string]any{"data": value}}} {
+			raw, err := json.Marshal(data)
+			mustOK(t, err)
+			if !errors.Is(revertError(raw), want) {
+				t.Fatalf("unmapped %s", signature)
+			}
+		}
+	}
+	for _, bad := range []string{`"0xffffffff"`, `"0xZZZZZZZZ"`, `null`, `{}`} {
+		if revertError([]byte(bad)) != nil {
+			t.Fatal("misclassified unknown error")
+		}
+	}
+}
+
+func TestMarketReceiptRequiresEvent(t *testing.T) {
+	addr, n := account(1), word(7)
+	const event = "RelayOnlineUpdated(bytes32,bool)"
+	topic := escrow.Keccak256([]byte(event))
+	receipt := &escrow.EVMTxReceipt{Status: "0x1", TransactionHash: "0xab"}
+	check := func(ok bool) {
+		t.Helper()
+		err := checkMarketEvent(receipt, addr, event, &n)
+		if (ok && err != nil) || (!ok && !errors.Is(err, ErrMissingEvent)) {
+			t.Fatal("unexpected event validation", err)
+		}
+	}
+	check(false)
+	good := escrow.EVMLog{Address: addr.Hex(), TxHash: "0xab", Topics: []string{hexData(topic[:]), hexData(n[:])}}
+	for _, change := range []func(*escrow.EVMLog){
+		func(l *escrow.EVMLog) { l.Address = account(2).Hex() },
+		func(l *escrow.EVMLog) { l.Removed = true },
+		func(l *escrow.EVMLog) { l.TxHash = "0x00" },
+		func(l *escrow.EVMLog) { l.Topics = nil },
+		func(l *escrow.EVMLog) { l.Topics = []string{good.Topics[0], "0xff"} },
+		func(l *escrow.EVMLog) { l.Topics = []string{"0xff", good.Topics[1]} },
+	} {
+		bad := good
+		change(&bad)
+		receipt.Logs = []escrow.EVMLog{bad}
+		check(false)
+	}
+	receipt.Logs = append(receipt.Logs, good)
+	check(true)
+}

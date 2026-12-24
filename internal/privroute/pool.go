@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,8 @@ import (
 type DisjointPolicy uint8
 
 const (
+	// DisjointStrict requires each backup to be disjoint from its primary.
+	// Backups may share relays with each other, but cannot repeat a set.
 	DisjointStrict DisjointPolicy = iota
 	DisjointBestEffort
 )
@@ -28,6 +31,9 @@ type RoutePoolBundle struct {
 	Envelopes    []*EncryptedRouteEnvelope
 	OverlapCount []int // against primary, indexed by slot including slot zero
 	Shortfall    int
+	// Committee-local epoch totals across all clients and slots, including
+	// InitialUsage. Pass one snapshot to the next serialized refresh.
+	FinalUsage map[string]int `json:"-"`
 }
 
 func LookupTagForSlot(dkgHash string, epoch uint64, clientPub []byte, slot int) (string, error) {
@@ -144,6 +150,10 @@ func AssignPrivateRoutePool(ctx context.Context, suite *edwards25519.SuiteEd2551
 	}
 	statuses := make(map[string]string)
 	for _, d := range dir.Relays {
+		// The signed v1 digest encodes only uint32 capacity.
+		if d.MaxPaths < 0 || uint64(d.MaxPaths) > math.MaxUint32 {
+			return nil, nil, errors.New("privroute: capacity outside directory v1 range")
+		}
 		key := hex.EncodeToString(d.Pub)
 		status := strings.ToUpper(strings.TrimSpace(d.Status))
 		// A newer local restriction can narrow the signed directory, never
@@ -205,7 +215,9 @@ func AssignPrivateRoutePool(ctx context.Context, suite *edwards25519.SuiteEd2551
 		b.Shortfall--
 	}
 	limit := 0
-	if policy == DisjointBestEffort && len(report.Usage) == 5 {
+	// selectBackup tries 0, 1, then 2 only as needed against actual
+	// remaining reservations and all of the original admission constraints.
+	if policy == DisjointBestEffort {
 		limit = 2
 	}
 	for slot := 1; slot < poolSize; slot++ {
@@ -237,6 +249,9 @@ func AssignPrivateRoutePool(ctx context.Context, suite *edwards25519.SuiteEd2551
 		if !added {
 			break
 		}
+	}
+	for i := range results {
+		results[i].FinalUsage = maps.Clone(usage)
 	}
 	return results, report, nil
 }

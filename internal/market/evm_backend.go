@@ -68,19 +68,43 @@ func (b *EVMMarketBackend) WithSigner(k *escrow.EVMKey) *EVMMarketBackend {
 
 func (b *EVMMarketBackend) Close() error { b.rpc.http.CloseIdleConnections(); return nil }
 
-func (b *EVMMarketBackend) send(ctx context.Context, signature string, args ...[32]byte) error {
+// Relay events index nodePub first. Policy events have no indexed fields.
+func checkMarketEvent(receipt *escrow.EVMTxReceipt, contract escrow.EVMAddress, event string, node *[32]byte) error {
+	topic := escrow.Keccak256([]byte(event))
+	for _, log := range receipt.Logs {
+		if log.Removed || !strings.EqualFold(log.Address, contract.Hex()) ||
+			!strings.EqualFold(log.TxHash, receipt.TransactionHash) || len(log.Topics) == 0 ||
+			!strings.EqualFold(log.Topics[0], hexData(topic[:])) {
+			continue
+		}
+		if node != nil && (len(log.Topics) < 2 || !strings.EqualFold(log.Topics[1], hexData(node[:]))) {
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %s in tx %s", ErrMissingEvent, event, receipt.TransactionHash)
+}
+
+func (b *EVMMarketBackend) send(ctx context.Context, signature, event string, args ...[32]byte) error {
 	// Also invalidate on ambiguous broadcast errors. A refresh overlapping a
 	// transaction cannot publish pre-write data after the write returns.
 	defer b.invalidate()
-	_, err := b.rpc.send(ctx, b.signer, &b.contract, abiCall(signature, args...))
-	return err
+	receipt, err := b.rpc.send(ctx, b.signer, &b.contract, abiCall(signature, args...))
+	if err != nil {
+		return err
+	}
+	var node *[32]byte
+	if strings.HasPrefix(event, "Relay") {
+		node = &args[0]
+	}
+	return checkMarketEvent(receipt, b.contract, event, node)
 }
 
 func (b *EVMMarketBackend) RegisterRelay(ctx context.Context, r RelayRegistration) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
-	return b.send(ctx, "registerRelay(bytes32,bytes32,bytes32,uint8,uint64,uint64,uint64)",
+	return b.send(ctx, "registerRelay(bytes32,bytes32,bytes32,uint8,uint64,uint64,uint64)", "RelayRegistered(bytes32,address,bytes32)",
 		r.NodePub, r.X25519Pub, r.ASIDHash, word(uint64(tierIndex(r.Tier))),
 		word(r.VirtualStake), word(r.MaxPaths), word(r.MaxBytes))
 }
@@ -93,13 +117,32 @@ func (b *EVMMarketBackend) UpdateQuote(ctx context.Context, s SignedServiceQuote
 	if err != nil {
 		return err
 	}
-	next, err := s.next(r, b.signer.Address(), clock(b.opts.NowFn)(), b.opts.Bands)
+	if b.signer == nil || b.signer.Address() != r.Operator {
+		return ErrUnauthorized
+	}
+	if r.Status == StatusDeregistered {
+		return ErrRelayNotActive
+	}
+	now := clock(b.opts.NowFn)()
+	if now.Unix() >= s.Quote.ValidUntil {
+		return ErrQuoteExpired
+	}
+	if s.Quote.Nonce <= r.QuoteNonce {
+		return ErrNonceTooLow
+	}
+	next, err := s.next(r, b.signer.Address(), now, b.opts.Bands)
 	if err != nil {
 		return err
 	}
-	return b.send(ctx, "updateQuote(bytes32,uint64,uint64,uint64,uint64,uint64,bytes32)",
+	err = b.send(ctx, "updateQuote(bytes32,uint64,uint64,uint64,uint64,uint64,bytes32)", "RelayQuoteUpdated(bytes32,uint64,bytes32,uint64,uint64)",
 		r.NodePub, word(next.PricePerByte), word(next.MaxPaths), word(next.MaxBytes),
 		word(next.QuoteValidUntil), word(next.QuoteNonce), next.QuoteHash)
+	// The contract also uses InvalidQuote for zero price or hash. Both
+	// were checked above, so here only expiry at block time remains.
+	if errors.Is(err, ErrInvalidQuote) {
+		return fmt.Errorf("%w: %w", ErrQuoteExpired, err)
+	}
+	return err
 }
 
 func boolWord(v bool) [32]byte {
@@ -110,27 +153,27 @@ func boolWord(v bool) [32]byte {
 }
 
 func (b *EVMMarketBackend) SetRelayOnline(ctx context.Context, n [32]byte, v bool) error {
-	return b.send(ctx, "setRelayOnline(bytes32,bool)", n, boolWord(v))
+	return b.send(ctx, "setRelayOnline(bytes32,bool)", "RelayOnlineUpdated(bytes32,bool)", n, boolWord(v))
 }
 
 func (b *EVMMarketBackend) RotateX25519Key(ctx context.Context, n, k [32]byte) error {
-	return b.send(ctx, "rotateX25519Key(bytes32,bytes32)", n, k)
+	return b.send(ctx, "rotateX25519Key(bytes32,bytes32)", "RelayX25519Rotated(bytes32,bytes32,bytes32)", n, k)
 }
 
 func (b *EVMMarketBackend) SetRelayStatus(ctx context.Context, n [32]byte, s RelayStatus, h [32]byte) error {
-	return b.send(ctx, "setRelayStatus(bytes32,uint8,bytes32)", n, word(uint64(s)), h)
+	return b.send(ctx, "setRelayStatus(bytes32,uint8,bytes32)", "RelayStatusUpdated(bytes32,uint8,uint8,bytes32)", n, word(uint64(s)), h)
 }
 
 func (b *EVMMarketBackend) DeregisterRelay(ctx context.Context, n [32]byte) error {
-	return b.send(ctx, "deregisterRelay(bytes32)", n)
+	return b.send(ctx, "deregisterRelay(bytes32)", "RelayDeregistered(bytes32,address)", n)
 }
 
 func (b *EVMMarketBackend) SetPaused(ctx context.Context, v bool) error {
-	return b.send(ctx, "setPaused(bool)", boolWord(v))
+	return b.send(ctx, "setPaused(bool)", "PausedUpdated(bool)", boolWord(v))
 }
 
 func (b *EVMMarketBackend) SetMinStake(ctx context.Context, v uint64) error {
-	return b.send(ctx, "setMinStake(uint64)", word(v))
+	return b.send(ctx, "setMinStake(uint64)", "MinStakeUpdated(uint64,uint64)", word(v))
 }
 
 func (b *EVMMarketBackend) quantity(ctx context.Context, block, signature string) (uint64, error) {

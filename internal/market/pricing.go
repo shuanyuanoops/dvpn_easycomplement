@@ -17,6 +17,10 @@ type PricingPolicy struct {
 	KUp, KDown                    float64
 	Alpha, MaxStepRatio           float64
 	Cooldown, GraceDuration       time.Duration
+	// By default Next permits a one-credit minimum step even when that
+	// exceeds MaxStepRatio at low prices. Strict mode holds the price if
+	// no whole-credit change fits. Manual Activate is independent of Next.
+	StrictStepRatio bool
 }
 
 func DefaultPricingPolicy(tier string, base uint64) PricingPolicy {
@@ -37,14 +41,22 @@ type activeQuote struct {
 	since time.Time
 }
 
+const maxGraceQuotes = 64
+
+type graceQuote struct {
+	activeQuote
+	retiredAt, graceUntil time.Time
+}
+
 // PricingEngine only promotes confirmed anchors. Repeated sampling cannot
 // move a relay's actual price or extend its grace period.
 type PricingEngine struct {
-	mu                sync.RWMutex
-	policy            PricingPolicy
-	nowFn             func() time.Time
-	current, previous activeQuote
-	lastChange        time.Time
+	mu         sync.RWMutex
+	policy     PricingPolicy
+	nowFn      func() time.Time
+	current    activeQuote
+	grace      map[[32]byte]graceQuote
+	lastChange time.Time
 }
 
 func NewPricingEngine(p PricingPolicy, nowFn func() time.Time) (*PricingEngine, error) {
@@ -69,7 +81,7 @@ func NewPricingEngine(p PricingPolicy, nowFn func() time.Time) (*PricingEngine, 
 		p.Cooldown < 0 || p.GraceDuration < 0 {
 		return nil, errors.New("market: invalid pricing policy")
 	}
-	return &PricingEngine{policy: p, nowFn: clock(nowFn)}, nil
+	return &PricingEngine{policy: p, nowFn: clock(nowFn), grace: make(map[[32]byte]graceQuote)}, nil
 }
 
 func (e *PricingEngine) Next(s LoadSample) (uint64, error) {
@@ -104,7 +116,13 @@ func (e *PricingEngine) Next(s LoadSample) (uint64, error) {
 	if math.Abs(delta) < 0.5 {
 		return prev, nil
 	}
-	maxDelta := max(1.0, math.Floor(float64(prev)*p.MaxStepRatio))
+	maxDelta := math.Floor(float64(prev) * p.MaxStepRatio)
+	if !p.StrictStepRatio {
+		maxDelta = max(1, maxDelta)
+	} else if math.FMA(float64(prev), p.MaxStepRatio, -maxDelta) < 0 {
+		// A rounded product just below an integer can round up to it.
+		maxDelta--
+	}
 	step := uint64(min(maxDelta, math.Round(math.Abs(delta))))
 	if delta < 0 {
 		return max(p.MinPrice, prev-step), nil
@@ -131,13 +149,24 @@ func (e *PricingEngine) Activate(o VerifiedOffer) error {
 			r.Operator != old.record.Operator || r.QuoteNonce <= old.record.QuoteNonce {
 			return errors.New("market: stale or unrelated price anchor")
 		}
+		if o.epoch != old.epoch || r.X25519Pub != old.record.X25519Pub {
+			clear(e.grace)
+		} else if p.GraceDuration > 0 {
+			for hash, g := range e.grace {
+				if !now.Before(g.graceUntil) || !g.offer.validAt(now) {
+					delete(e.grace, hash)
+				}
+			}
+			if old.validAt(now) && now.After(e.current.since) {
+				// Backpressure rather than silently revoking an in-flight quote.
+				if len(e.grace) >= maxGraceQuotes {
+					return errors.New("market: in-flight quote table full")
+				}
+				e.grace[old.record.QuoteHash] = graceQuote{e.current, now, now.Add(p.GraceDuration)}
+			}
+		}
 		if r.PricePerByte != old.record.PricePerByte {
 			e.lastChange = now
-		}
-		if o.epoch == old.epoch && r.X25519Pub == old.record.X25519Pub {
-			e.previous = e.current
-		} else {
-			e.previous = activeQuote{}
 		}
 	}
 	e.current = activeQuote{o, now}
@@ -151,12 +180,15 @@ func (e *PricingEngine) AcceptsInFlight(hash [32]byte, startedAt time.Time) bool
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	now := e.nowFn()
-	if startedAt.After(now) || !e.current.offer.validAt(now) {
+	if now.Before(e.current.since) || startedAt.After(now) || !e.current.offer.validAt(now) {
 		return false
 	}
 	matches := func(a activeQuote) bool {
 		return a.offer.record.QuoteHash == hash && !startedAt.Before(a.since) && a.offer.validAt(now)
 	}
-	return matches(e.current) || startedAt.Before(e.current.since) &&
-		now.Sub(e.current.since) < e.policy.GraceDuration && matches(e.previous)
+	if matches(e.current) {
+		return true
+	}
+	g, ok := e.grace[hash]
+	return ok && startedAt.Before(g.retiredAt) && now.Before(g.graceUntil) && matches(g.activeQuote)
 }

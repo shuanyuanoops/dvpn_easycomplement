@@ -21,6 +21,80 @@ import (
 	"dvpn-sim/internal/escrow"
 )
 
+var (
+	ErrUnauthorized      = errors.New("market: unauthorized account")
+	ErrPaused            = errors.New("market: paused")
+	ErrAlreadyRegistered = errors.New("market: node already registered")
+	ErrRelayNotActive    = errors.New("market: inactive relay")
+	ErrNonceTooLow       = errors.New("market: stale quote nonce")
+	ErrInvalidQuote      = errors.New("market: invalid quote")
+	ErrQuoteExpired      = fmt.Errorf("%w: expired", ErrInvalidQuote)
+	ErrInvalidIdentity   = errors.New("market: invalid identity")
+	ErrTransportKeyInUse = errors.New("market: transport key in use")
+	ErrInvalidCapacity   = errors.New("market: invalid capacity")
+	ErrInvalidTier       = errors.New("market: invalid tier")
+	ErrInsufficientStake = errors.New("market: insufficient stake")
+	ErrInvalidStatus     = errors.New("market: invalid status")
+	ErrInvalidIndex      = errors.New("market: invalid index")
+	ErrTxReverted        = errors.New("market: transaction reverted")
+	ErrMissingEvent      = errors.New("market: missing expected contract event")
+)
+
+func selector(signature string) [4]byte {
+	h := escrow.Keccak256([]byte(signature))
+	return [4]byte(h[:4])
+}
+
+var marketErrors = map[[4]byte]error{
+	selector("UnauthorizedAdmin()"):     ErrUnauthorized,
+	selector("UnauthorizedOperator()"):  ErrUnauthorized,
+	selector("Paused()"):                ErrPaused,
+	selector("NodeAlreadyRegistered()"): ErrAlreadyRegistered,
+	selector("RelayInactive()"):         ErrRelayNotActive,
+	selector("StaleNonce()"):            ErrNonceTooLow,
+	selector("InvalidQuote()"):          ErrInvalidQuote,
+	selector("InvalidIdentity()"):       ErrInvalidIdentity,
+	selector("TransportKeyInUse()"):     ErrTransportKeyInUse,
+	selector("InvalidCapacity()"):       ErrInvalidCapacity,
+	selector("InvalidTier()"):           ErrInvalidTier,
+	selector("InsufficientStake()"):     ErrInsufficientStake,
+	selector("InvalidStatus()"):         ErrInvalidStatus,
+	selector("InvalidIndex()"):          ErrInvalidIndex,
+}
+
+// Providers may wrap revert bytes in error.data.originalError.data.
+// Only inspect known fields, never echo arbitrary RPC data in errors.
+func revertError(raw json.RawMessage) error {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	var find func(any, int) error
+	find = func(v any, depth int) error {
+		if depth > 6 {
+			return nil
+		}
+		switch x := v.(type) {
+		case string:
+			if len(x) == 10 && strings.HasPrefix(x, "0x") {
+				if b, err := hex.DecodeString(x[2:]); err == nil {
+					return marketErrors[[4]byte(b)]
+				}
+			}
+		case map[string]any:
+			for _, key := range []string{"data", "originalError", "error", "return", "result", "revertData"} {
+				if child, ok := x[key]; ok {
+					if err := find(child, depth+1); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	return find(value, 0)
+}
+
 // rpcClient is deliberately limited to local Anvil. All views share a FIFO
 // admission channel per sender. Different senders can broadcast independently.
 type rpcClient struct {
@@ -82,11 +156,8 @@ func (c *rpcClient) call(ctx context.Context, dst any, method string, params ...
 		return fmt.Errorf("market: malformed %s response", method)
 	}
 	if reply.Error != nil {
-		var data string
-		if json.Unmarshal(reply.Error.Data, &data) == nil && len(data) >= 10 && strings.HasPrefix(data, "0x") {
-			if selector, err := hex.DecodeString(data[2:10]); err == nil {
-				return fmt.Errorf("market: %s reverted (selector %x)", method, selector)
-			}
+		if err := revertError(reply.Error.Data); err != nil {
+			return fmt.Errorf("%s: %w", method, err)
 		}
 		return fmt.Errorf("market: %s RPC error %d", method, reply.Error.Code)
 	}
@@ -211,8 +282,11 @@ func (c *rpcClient) wait(ctx context.Context, hash string) (*escrow.EVMTxReceipt
 			return nil, err
 		}
 		if receipt != nil {
+			if receipt.TransactionHash == hash && receipt.Status == "0x0" {
+				return nil, ErrTxReverted
+			}
 			if receipt.TransactionHash != hash || receipt.Status != "0x1" || len(receipt.BlockHash) != 66 {
-				return nil, errors.New("reverted or invalid receipt")
+				return nil, errors.New("invalid receipt")
 			}
 			var block struct{ Hash string }
 			if err := c.call(ctx, &block, "eth_getBlockByNumber", receipt.BlockNumber, false); err != nil {

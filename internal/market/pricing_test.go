@@ -182,3 +182,76 @@ func TestGraceEndsOnRotationOrOldExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictStepRatio(t *testing.T) {
+	for _, tc := range []struct{ base, normal, strict uint64 }{{2, 3, 2}, {4, 5, 4}, {5, 6, 6}} {
+		for _, strict := range []bool{false, true} {
+			p := DefaultPricingPolicy(TierStandard, tc.base)
+			p.StrictStepRatio = strict
+			e, err := NewPricingEngine(p, testNow)
+			mustOK(t, err)
+			got, err := e.Next(LoadSample{1, 1, 0, 1})
+			mustOK(t, err)
+			want := tc.normal
+			if strict {
+				want = tc.strict
+			}
+			if got != want {
+				t.Fatalf("base=%d strict=%v got %d want %d", tc.base, strict, got, want)
+			}
+		}
+	}
+}
+
+func TestQuoteGraceAcrossSamePriceRefresh(t *testing.T) {
+	start := testNow()
+	now := start
+	p := DefaultPricingPolicy(TierStandard, 3)
+	e, err := NewPricingEngine(p, func() time.Time { return now })
+	mustOK(t, err)
+	a, b, c := makeOffer(t, 1, TierStandard, 3, 1), makeOffer(t, 1, TierStandard, 4, 2), makeOffer(t, 1, TierStandard, 4, 3)
+	mustOK(t, e.Activate(a))
+	first := start.Add(time.Second)
+	now = first
+	mustOK(t, e.Activate(b))
+	now = first.Add(5 * time.Second)
+	mustOK(t, e.Activate(c))
+	if !e.AcceptsInFlight(a.record.QuoteHash, start) || !e.AcceptsInFlight(b.record.QuoteHash, first) || e.AcceptsInFlight(a.record.QuoteHash, first) {
+		t.Fatal("refresh lost or reopened handshake eligibility")
+	}
+	now = now.Add(-time.Nanosecond)
+	if e.AcceptsInFlight(a.record.QuoteHash, start) || e.AcceptsInFlight(b.record.QuoteHash, first) {
+		t.Fatal("clock regression accepted")
+	}
+	now = first.Add(p.GraceDuration)
+	if e.AcceptsInFlight(a.record.QuoteHash, start) || !e.AcceptsInFlight(b.record.QuoteHash, first) {
+		t.Fatal("incorrect independent grace deadlines")
+	}
+	next := makeOffer(t, 1, TierStandard, 4, 4)
+	next.epoch++
+	mustOK(t, e.Activate(next))
+	if e.AcceptsInFlight(b.record.QuoteHash, first) || len(e.grace) != 0 {
+		t.Fatal("epoch change retained grace")
+	}
+}
+
+func TestQuoteGraceBound(t *testing.T) {
+	now := testNow()
+	p := DefaultPricingPolicy(TierStandard, 3)
+	e, err := NewPricingEngine(p, func() time.Time { return now })
+	mustOK(t, err)
+	for i := 0; i <= maxGraceQuotes; i++ {
+		mustOK(t, e.Activate(makeOffer(t, 1, TierStandard, 3, uint64(i+1))))
+		now = now.Add(time.Millisecond)
+	}
+	next := makeOffer(t, 1, TierStandard, 3, maxGraceQuotes+2)
+	reject(t, e.Activate(next))
+	if len(e.grace) != maxGraceQuotes || e.current.offer.record.QuoteNonce != maxGraceQuotes+1 {
+		t.Fatal("overflow changed anchors")
+	}
+	now = now.Add(p.GraceDuration)
+	mustOK(t, e.Activate(next))
+	if len(e.grace) != 1 {
+		t.Fatal("expired entries retained")
+	}
+}

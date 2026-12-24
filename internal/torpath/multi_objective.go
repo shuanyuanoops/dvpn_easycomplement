@@ -115,6 +115,9 @@ func eligiblePool(relays []RelayInfo, c MultiObjectiveConstraints) ([]candidateR
 	slices.SortFunc(sorted, func(a, b RelayInfo) int { return bytes.Compare(a.Pub, b.Pub) })
 	var pool []candidateRelay
 	for i, r := range sorted {
+		if r.MaxPaths < 0 || uint64(r.MaxPaths) > math.MaxUint32 {
+			return nil, errors.New("torpath: capacity outside directory v1 range")
+		}
 		if len(r.Pub) != 32 {
 			return nil, errors.New("torpath: invalid relay key")
 		}
@@ -132,7 +135,7 @@ func eligiblePool(relays []RelayInfo, c MultiObjectiveConstraints) ([]candidateR
 		if status != StatusNormal && status != StatusWatch {
 			continue
 		}
-		if !r.Eligible(c.MinStake) || strings.TrimSpace(r.AS) == "" || r.MaxPaths < 0 || TierRank(r.Tier) < TierRank(c.RequiredTier) {
+		if !r.Eligible(c.MinStake) || strings.TrimSpace(r.AS) == "" || TierRank(r.Tier) < TierRank(c.RequiredTier) {
 			continue
 		}
 		m, ok := c.Metrics[k]
@@ -329,6 +332,70 @@ func bounds(options []choice) (RouteMetrics, RouteMetrics) {
 	return lo, hi
 }
 
+type rankedPath struct {
+	path  triple
+	score PathScore
+}
+
+// Retain a bounded prefix in score order. Equal scores keep the seeded
+// traversal order, including Random where all scores are zero.
+func bestPaths(options []choice, weights ScoreWeights, k int) []rankedPath {
+	if len(options) == 0 {
+		return nil
+	}
+	lo, hi := bounds(options)
+	best := make([]rankedPath, 0, min(k, len(options)))
+	for _, o := range options {
+		score := ScorePath(o.raw, lo, hi, weights)
+		if len(best) == k && score.Score >= best[k-1].score.Score {
+			continue
+		}
+		if len(best) < k {
+			best = append(best, rankedPath{})
+		}
+		i := len(best) - 1
+		for i > 0 && best[i-1].score.Score > score.Score {
+			best[i] = best[i-1]
+			i--
+		}
+		best[i] = rankedPath{o.indices, score}
+	}
+	return best
+}
+
+// Try the greedy path first. Small pools retain alternatives for bounded
+// depth-first repair. Undo exactly the reservations of each abandoned row
+// before trying another branch. No search state survives a seeded retry.
+func assignPaths(pool []candidateRelay, c MultiObjectiveConstraints, rng *rand.Rand, weights ScoreWeights, count int) []rankedPath {
+	k, repairs := 1, 0
+	if len(pool) <= 40 && count > 1 {
+		k, repairs = 16, 32
+	}
+	chosen := make([]rankedPath, count)
+	alternatives := make([][]rankedPath, count)
+	for row := 0; row < count; {
+		options := candidates(pool, c, rng, count-row-1)
+		alternatives[row] = bestPaths(options, weights, k)
+		for len(alternatives[row]) == 0 {
+			if row == 0 || repairs == 0 {
+				return nil
+			}
+			row--
+			repairs--
+			for _, idx := range chosen[row].path {
+				pool[idx].uses--
+			}
+		}
+		chosen[row] = alternatives[row][0]
+		alternatives[row] = alternatives[row][1:]
+		for _, idx := range chosen[row].path {
+			pool[idx].uses++
+		}
+		row++
+	}
+	return chosen
+}
+
 // BuildMatrixMultiObjective re-scores legal paths after each assignment.
 // Random picks the first feasible triple of a seeded permutation, as in
 // BuildMatrixConstrained. Each retry starts with fresh per-node counters.
@@ -360,35 +427,16 @@ func BuildMatrixMultiObjective(clients [][]byte, relays []RelayInfo, seed [32]by
 	for attempt := 0; attempt < 8; attempt++ {
 		rng := seededRand(seed, attempt)
 		pool := slices.Clone(base)
+		paths := assignPaths(pool, c, rng, weights, len(clients))
+		if paths == nil {
+			continue
+		}
 		report := &MultiObjectiveReport{Strategy: c.Strategy}
 		network := &BlindNetwork{rowsByClient: ids}
-		for i, client := range clients {
-			options := candidates(pool, c, rng, len(clients)-i-1)
-			if len(options) == 0 {
-				break
-			}
-			lo, hi := bounds(options)
-			best := math.Inf(1)
-			var path triple
-			var winner PathScore
-			for _, option := range options {
-				score := ScorePath(option.raw, lo, hi, weights)
-				if score.Score < best {
-					path, winner, best = option.indices, score, score.Score
-					if c.Strategy == Random {
-						break
-					}
-				}
-			}
-			for _, index := range path {
-				pool[index].uses++
-			}
-			pub := func(i int) []byte { return bytes.Clone(pool[path[i]].info.Pub) }
-			network.Rows = append(network.Rows, Row{ID: i, ClientPub: bytes.Clone(client), EntryPub: pub(0), MiddlePub: pub(1), ExitPub: pub(2)})
-			report.Paths = append(report.Paths, winner)
-		}
-		if len(network.Rows) != len(clients) {
-			continue
+		for i, chosen := range paths {
+			pub := func(j int) []byte { return bytes.Clone(pool[chosen.path[j]].info.Pub) }
+			network.Rows = append(network.Rows, Row{ID: i, ClientPub: bytes.Clone(clients[i]), EntryPub: pub(0), MiddlePub: pub(1), ExitPub: pub(2)})
+			report.Paths = append(report.Paths, chosen.score)
 		}
 		for range 3 {
 			rng.Shuffle(len(network.Rows), func(i, j int) { network.Rows[i], network.Rows[j] = network.Rows[j], network.Rows[i] })

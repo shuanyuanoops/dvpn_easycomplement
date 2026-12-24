@@ -35,7 +35,33 @@ func (r Route) valid() bool {
 // the data plane. The controller keeps the handle for independent settlement.
 type Circuit interface {
 	ID() string
+	// BeginDrain must synchronously fence all handles against new writes
+	// and voucher renewals, coordinating already admitted operations.
+	// Network flush and archival belong in CloseAndPreserve.
+	BeginDrain()
 	CloseAndPreserve(context.Context) error
+}
+
+// RetiredCircuitRecord retains one independent archive completion signal.
+type RetiredCircuitRecord struct {
+	Circuit Circuit
+	Done    <-chan struct{}
+	result  *drainResult
+}
+
+type drainResult struct {
+	done chan struct{}
+	err  error
+}
+
+// Err returns ErrBusy until archival completes. Closing done publishes err.
+func (r RetiredCircuitRecord) Err() error {
+	select {
+	case <-r.result.done:
+		return r.result.err
+	default:
+		return ErrBusy
+	}
 }
 
 // Dial uses ctx for setup only. A returned circuit owns its lifetime.
@@ -68,6 +94,7 @@ type FailoverEvent struct {
 // cannot trigger a soft switch. Disconnected is a direct data-plane signal.
 type Observation struct {
 	CircuitID    string
+	RoundID      uint64 // Optional positive, increasing probe round within this circuit.
 	Samples      []LinkQualitySample
 	Scores       map[string]float64
 	Disconnected bool
@@ -92,8 +119,9 @@ type FailoverController struct {
 	pool         []Route
 	spent        map[string]bool
 	fails        map[string]int
+	faultedNodes map[string]bool
 	lastSample   map[string]time.Time
-	retired      []Circuit
+	retired      []RetiredCircuitRecord
 	events       []FailoverEvent
 	disconnected bool
 	fault        string
@@ -121,7 +149,7 @@ func NewFailoverController(cfg FailoverConfig, active Circuit, route Route, back
 		config: cfg, guard: guard, active: active, id: active.ID(),
 		route: route, pool: slices.Clone(backups),
 		spent: map[string]bool{route.ID: true}, fails: map[string]int{},
-		lastSample: map[string]time.Time{},
+		lastSample: map[string]time.Time{}, faultedNodes: map[string]bool{},
 	}, nil
 }
 
@@ -137,7 +165,42 @@ func (c *FailoverController) Active() (Circuit, Route) {
 func (c *FailoverController) RetiredCircuits() []Circuit {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	out := make([]Circuit, len(c.retired))
+	for i, r := range c.retired {
+		out[i] = r.Circuit
+	}
+	return out
+}
+
+func (c *FailoverController) RetiredRecords() []RetiredCircuitRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return slices.Clone(c.retired)
+}
+
+// ClearFaultedNode requires independent confirmation of data-plane recovery.
+// A healthy auxiliary endpoint cannot release this exclusion.
+func (c *FailoverController) ClearFaultedNode(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.faultedNodes, id)
+	delete(c.fails, id)
+}
+
+func (c *FailoverController) exclusions() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := make([]string, 0, len(c.faultedNodes)+len(c.fails))
+	for id := range c.faultedNodes {
+		ids = append(ids, id)
+	}
+	for id := range c.fails {
+		if !c.faultedNodes[id] {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func (c *FailoverController) Events() []FailoverEvent {
@@ -179,7 +242,11 @@ func (c *FailoverController) Step(parent context.Context, o Observation) (*Failo
 	if o.Disconnected && o.FaultNode != "" && !slices.Contains(c.route.Hops[:], o.FaultNode) {
 		return nil, ErrStale
 	}
-	if !c.observe(o) && len(o.Samples) > 0 && !o.Disconnected && !c.disconnected {
+	fresh := c.guard.acceptRound(o.RoundID)
+	if !fresh && !o.Disconnected && !c.disconnected {
+		return nil, nil
+	}
+	if fresh && !c.observe(o) && len(o.Samples) > 0 && !o.Disconnected && !c.disconnected {
 		return nil, nil // replay of a completed probe round
 	}
 	reason := c.trigger(o)
@@ -189,33 +256,44 @@ func (c *FailoverController) Step(parent context.Context, o Observation) (*Failo
 // trigger latches a hard outage until activation succeeds. A later retry
 // must not flush the same circuit twice or admit writes to a failed link.
 func (c *FailoverController) trigger(o Observation) Trigger {
+	c.mu.Lock()
 	hard := c.disconnected || o.Disconnected
 	fault := c.fault
 	if o.Disconnected && o.FaultNode != "" {
 		fault = o.FaultNode
-		c.fails[fault] = c.guard.policy.HardFailThreshold
+		c.faultedNodes[fault] = true
 	}
 	for _, hop := range c.route.Hops {
 		if c.fails[hop] >= c.guard.policy.HardFailThreshold {
 			hard = true
+			c.faultedNodes[hop] = true
 			if fault == "" {
 				fault = hop
 			}
 		}
 	}
-	reason := SoftDegradation
-	if hard {
-		reason = HardFault
-		c.guard.reset()
-		c.fault = fault
-		if !c.disconnected {
-			c.mu.Lock()
-			c.disconnected = true
-			c.mu.Unlock()
-			c.retire(c.active)
-		}
+	c.mu.Unlock()
+	if !hard {
+		return SoftDegradation
 	}
-	return reason
+	c.guard.reset()
+	c.fault = fault
+	c.drainActive()
+	return HardFault
+}
+
+// Once fenced, even a failed soft dial must leave the old circuit retired.
+// A subsequent Step can recover without retiring it again.
+func (c *FailoverController) drainActive() {
+	c.mu.Lock()
+	if c.disconnected {
+		c.mu.Unlock()
+		return
+	}
+	c.disconnected = true
+	old := c.active
+	c.mu.Unlock()
+	c.retire(old)
 }
 
 func (c *FailoverController) replace(ctx context.Context, o Observation, reason Trigger, start time.Time) (*FailoverEvent, error) {
@@ -231,14 +309,7 @@ func (c *FailoverController) replace(ctx context.Context, o Observation, reason 
 		next, hasRoute := c.choose(c.config.NowFn(), o.Scores, hard)
 		if !hasRoute && !refreshed && c.config.Refresher != nil {
 			refreshed = true
-			excluded := make([]string, 0)
-			for id, count := range c.fails {
-				if count > 0 {
-					excluded = append(excluded, id)
-				}
-			}
-			slices.Sort(excluded)
-			routes, err := c.config.Refresher.RefreshPool(ctx, excluded)
+			routes, err := c.config.Refresher.RefreshPool(ctx, c.exclusions())
 			if err != nil {
 				c.guard.reset()
 				return nil, errors.Join(err, dialErr)
@@ -258,6 +329,9 @@ func (c *FailoverController) replace(ctx context.Context, o Observation, reason 
 		}
 		if next.ID == "" {
 			return nil, errors.Join(ErrNoBackup, dialErr)
+		}
+		if !hard {
+			c.drainActive()
 		}
 		c.spent[next.ID] = true
 		candidate, err := c.config.Dialer.Dial(ctx, next)
@@ -295,21 +369,19 @@ func (c *FailoverController) activate(ctx context.Context, reason Trigger, start
 		}
 		return nil, ErrClosed
 	}
-	old := c.active
 	c.active, c.id, c.route, c.disconnected = candidate, nextID, next, false
 	c.fault = ""
 	c.events = append(c.events, event)
 	c.mu.Unlock()
 	c.guard.RecordSwitch(end)
-	if reason == SoftDegradation {
-		c.retire(old)
-	}
 	return &event, nil
 }
 
 // Track consecutive misses per hop rather than per circuit. Discard
 // duplicate samples and count each hop at most once per round.
 func (c *FailoverController) observe(o Observation) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	seen := map[string]bool{}
 	for _, s := range o.Samples {
 		id := s.RelayPubHex
@@ -329,6 +401,8 @@ func (c *FailoverController) observe(o Observation) bool {
 
 // The boolean distinguishes a usable but unscored backup from exhaustion.
 func (c *FailoverController) choose(now time.Time, scores map[string]float64, hard bool) (Route, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var next Route
 	best := math.Inf(1)
 	available := false
@@ -336,7 +410,7 @@ func (c *FailoverController) choose(now time.Time, scores map[string]float64, ha
 		if !r.valid() || c.spent[r.ID] || !now.Before(r.ExpiresAt) {
 			continue
 		}
-		if slices.ContainsFunc(r.Hops[:], func(id string) bool { return c.fails[id] > 0 }) {
+		if slices.ContainsFunc(r.Hops[:], func(id string) bool { return c.faultedNodes[id] || c.fails[id] > 0 }) {
 			continue
 		}
 		if hard {
@@ -353,13 +427,17 @@ func (c *FailoverController) choose(now time.Time, scores map[string]float64, ha
 // Publish the retired handle before beginning any potentially slow I/O.
 // Even a failed flush cannot discard the adapter's local grant ledger.
 func (c *FailoverController) retire(old Circuit) {
+	old.BeginDrain()
+	result := &drainResult{done: make(chan struct{})}
 	c.mu.Lock()
-	c.retired = append(c.retired, old)
+	c.retired = append(c.retired, RetiredCircuitRecord{old, result.done, result})
 	c.mu.Unlock()
 	c.drains.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), c.config.DrainTimeout)
 		defer cancel()
-		if err := old.CloseAndPreserve(ctx); err != nil {
+		result.err = old.CloseAndPreserve(ctx)
+		close(result.done)
+		if err := result.err; err != nil {
 			c.mu.Lock()
 			c.drainErr = errors.Join(c.drainErr, err)
 			c.mu.Unlock()

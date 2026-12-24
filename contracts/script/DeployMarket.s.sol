@@ -28,6 +28,7 @@ contract DeployMarket {
     }
 
     function validateConfig(uint256 chainId, address deployer, address admin, uint256 stake) public pure {
+        require(chainId == 31337 || chainId == 84532, "unsupported chain");
         require(admin != address(0), "admin required");
         require(chainId == 31337 || admin != deployer, "separate admin required");
         require(stake <= type(uint64).max, "minimum stake overflow");

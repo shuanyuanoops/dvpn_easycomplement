@@ -37,6 +37,8 @@ type ProbeResult struct {
 
 // A missed response is Reachable=false. A local configuration error or
 // cancellation returns an error and must never count as a failed probe.
+// Implementations must return on context cancellation. SimProber scripts
+// run synchronously and must be finite and nonblocking.
 type Prober interface {
 	Probe(context.Context, string) (ProbeResult, error)
 }
@@ -202,30 +204,39 @@ func (h *linkHistory) add(sample ProbeResult, now time.Time) LinkQualitySample {
 // Monitor performs one finite round on demand or on each tick. Each
 // round probes links concurrently and joins all workers before returning.
 type Monitor struct {
-	source  Prober
-	now     func() time.Time
-	window  int
-	mu      sync.Mutex
-	history map[string]*linkHistory
-	cancel  context.CancelFunc
-	done    chan struct{}
-	closed  bool
+	source   Prober
+	now      func() time.Time
+	window   int
+	mu       sync.Mutex
+	history  map[string]*linkHistory
+	life     context.Context
+	cancel   context.CancelFunc
+	inFlight sync.WaitGroup
+	done     chan struct{}
+	closed   bool
 }
 
 func NewMonitor(source Prober, window int, nowFn func() time.Time) (*Monitor, error) {
 	if source == nil || window <= 0 || window > 65536 {
 		return nil, errors.New("qosroute: invalid monitor")
 	}
-	return &Monitor{source: source, window: window, now: clock(nowFn), history: map[string]*linkHistory{}}, nil
+	life, cancel := context.WithCancel(context.Background())
+	return &Monitor{life: life, cancel: cancel, source: source, window: window, now: clock(nowFn), history: map[string]*linkHistory{}}, nil
 }
 
 func (m *Monitor) Sample(ctx context.Context, id string) (LinkQualitySample, error) {
 	m.mu.Lock()
-	closed := m.closed
-	m.mu.Unlock()
-	if closed {
+	if m.closed {
+		m.mu.Unlock()
 		return LinkQualitySample{}, ErrClosed
 	}
+	m.inFlight.Add(1)
+	m.mu.Unlock()
+	defer m.inFlight.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(m.life, cancel)
+	defer stop()
 	if id == "" {
 		return LinkQualitySample{}, errors.New("qosroute: empty relay")
 	}
@@ -266,15 +277,16 @@ func (m *Monitor) Start(parent context.Context, ids []string, ticks <-chan time.
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || m.cancel != nil {
+	if m.closed || m.done != nil {
 		return nil, errors.New("qosroute: monitor already started or closed")
 	}
 	ctx, cancel := context.WithCancel(parent)
-	m.cancel = cancel
+	stop := context.AfterFunc(m.life, cancel)
 	m.done = make(chan struct{})
 	out := make(chan ProbeRound)
 	go func() {
 		defer close(m.done)
+		defer stop()
 		defer close(out)
 		defer cancel()
 		for {
@@ -311,10 +323,11 @@ type ProbeRound struct {
 func (m *Monitor) Close() {
 	m.mu.Lock()
 	m.closed = true
-	cancel, done := m.cancel, m.done
+	done := m.done
 	m.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	m.cancel()
+	if done != nil {
 		<-done
 	}
+	m.inFlight.Wait()
 }

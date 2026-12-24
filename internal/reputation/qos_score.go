@@ -36,9 +36,12 @@ type QoSSnapshot struct {
 // QoSScorer tracks one stable receipt key across sessions. Session scores
 // affect ranking only. Only closed audit windows can change admission.
 type QoSScorer struct {
-	cfg   QoSConfig
-	mu    sync.Mutex
-	state QoSSnapshot
+	cfg          QoSConfig
+	mu           sync.Mutex
+	state        QoSSnapshot
+	lastID       uint64
+	lastVerdict  WindowVerdict
+	lastSnapshot QoSSnapshot
 }
 
 func NewQoSScorer(cfg QoSConfig) (*QoSScorer, error) {
@@ -91,6 +94,28 @@ type WindowSample struct {
 }
 
 func (s *QoSScorer) CloseWindow(samples []WindowSample) (WindowVerdict, QoSSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeWindow(samples)
+}
+
+// CloseWindowWithID processes a positive, monotonically increasing window
+// number for this scorer's relay. Retries return the original snapshot even
+// if Observe has since updated the score. Use one numbering scheme per scorer.
+func (s *QoSScorer) CloseWindowWithID(id uint64, samples []WindowSample) (WindowVerdict, QoSSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == 0 || id < s.lastID {
+		return WindowVerdict{}, QoSSnapshot{}, errors.New("reputation: invalid or stale window ID")
+	}
+	if id > s.lastID {
+		s.lastVerdict, s.lastSnapshot = s.closeWindow(samples)
+		s.lastID = id
+	}
+	return s.lastVerdict, s.lastSnapshot, nil
+}
+
+func (s *QoSScorer) closeWindow(samples []WindowSample) (WindowVerdict, QoSSnapshot) {
 	stats := sampling.Stats{Total: len(samples)}
 	for _, v := range samples {
 		if !v.Auditable {
@@ -103,8 +128,6 @@ func (s *QoSScorer) CloseWindow(samples []WindowSample) (WindowVerdict, QoSSnaps
 	}
 	p := s.cfg.Policy
 	verdict := EvaluateWindow(stats, p)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	a := &s.state
 	next := Next(a.Status, a.ConsecutiveAnomalies, verdict, p)
 	a.ConsecutiveAnomalies = next.ConsecutiveAnomalies

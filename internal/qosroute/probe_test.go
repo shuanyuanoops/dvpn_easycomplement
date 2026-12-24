@@ -114,3 +114,45 @@ func TestMonitorCloseAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMonitorCloseCancelsDirectSample(t *testing.T) {
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	m, err := NewMonitor(probeFunc(func(ctx context.Context, _ string) (ProbeResult, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return ProbeResult{}, ctx.Err()
+	}), 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampled := make(chan error, 1)
+	go func() { _, err := m.Sample(context.Background(), "A"); sampled <- err }()
+	<-started
+	closed := make(chan struct{})
+	go func() { m.Close(); close(closed) }()
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("direct sample was not canceled")
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the prober")
+	default:
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not join the sample")
+	}
+	if err := <-sampled; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if len(m.history) != 0 {
+		t.Fatal("cancellation affected history")
+	}
+	m.Close()
+}

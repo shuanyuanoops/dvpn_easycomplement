@@ -158,3 +158,114 @@ func TestIncrementalBalance(t *testing.T) {
 		t.Fatal("bad load metric")
 	}
 }
+
+func TestEligiblePoolMaxPathsBounds(t *testing.T) {
+	clients, relays, c := routingFixture(4, 1)
+	relays[0].MaxBytes = 100
+	for _, v := range []int64{-1, 0, math.MaxUint32, math.MaxUint32 + 1} {
+		if int64(int(v)) != v {
+			continue
+		}
+		relays[0].MaxPaths = int(v)
+		pool, err := eligiblePool(relays, c)
+		if v < 0 || v > math.MaxUint32 {
+			if err == nil {
+				t.Fatalf("accepted %d", v)
+			}
+			if _, _, err := BuildMatrixMultiObjective(clients, relays, [32]byte{}, c); err == nil {
+				t.Fatal("invalid input silently filtered")
+			}
+		} else if err != nil || len(pool) != 4 {
+			t.Fatalf("rejected %d: %v", v, err)
+		}
+	}
+}
+
+func TestBudgetFeasibleBacktracking(t *testing.T) {
+	clients, r, c := routingFixture(6, 2)
+	c.Strategy, c.ReuseCap, c.MaxPathPricePerByte = LowCost, 1, 14
+	for i := range r {
+		r[i].Price = 1 + uint64(i/3)*2
+	}
+	for seed := range byte(16) {
+		n, report, err := BuildMatrixMultiObjective(clients, r, [32]byte{seed}, c)
+		if err != nil || len(n.Rows) != 2 {
+			t.Fatal(seed, err)
+		}
+		costs := []uint64{report.Paths[0].Raw.Cost, report.Paths[1].Raw.Cost}
+		slices.Sort(costs)
+		if !slices.Equal(costs, []uint64{10, 14}) {
+			t.Fatal(costs)
+		}
+		for _, u := range report.Usage {
+			if u.Uses != 1 {
+				t.Fatal("reservation not rolled back", u)
+			}
+		}
+	}
+	c.MaxPathPricePerByte = 9
+	if _, _, err := BuildMatrixMultiObjective(clients, r, [32]byte{}, c); err == nil {
+		t.Fatal("infeasible budget accepted")
+	}
+}
+
+func TestLargePoolConstraintsDeterministic(t *testing.T) {
+	for _, size := range []int{40, 41, 100} {
+		clients, r, c := routingFixture(size, 4)
+		c.ReuseCap, c.MaxPathPricePerByte = 2, 14
+		c.Weights = ScoreWeights{1, 2, 3, 4}
+		for i := range r {
+			r[i].AS = fmt.Sprint(i % 9)
+			r[i].Price = uint64(i%4 + 1)
+			r[i].MaxPaths = i%2 + 1
+		}
+		// Keep exactly size eligible relays across the sampling boundary.
+		_, bad, _ := routingFixture(size+4, 4)
+		bad = bad[size:]
+		for _, v := range bad {
+			c.Status[hex.EncodeToString(v.Pub)] = StatusNormal
+		}
+		bad[0].Online = false
+		bad[1].Tier = "basic"
+		bad[2].Stake = 0
+		c.Status[hex.EncodeToString(bad[3].Pub)] = StatusRestricted
+		r = append(r, bad...)
+		c.InitialUsage = map[string]int{hex.EncodeToString(r[0].Pub): 1}
+		for _, strategy := range []RoutingStrategy{Random, LowLatency, LowCost, LoadBalanced, HighStability, Balanced, Custom} {
+			c.Strategy = strategy
+			seed := [32]byte{42}
+			n, report, err := BuildMatrixMultiObjective(clients, r, seed, c)
+			if err != nil {
+				t.Fatal(size, strategy, err)
+			}
+			reversed := slices.Clone(r)
+			slices.Reverse(reversed)
+			again, stats, err := BuildMatrixMultiObjective(clients, reversed, seed, c)
+			if err != nil || !reflect.DeepEqual(n, again) || !reflect.DeepEqual(report, stats) {
+				t.Fatal("nondeterministic", size, strategy, err)
+			}
+			used := map[byte]int{1: 1}
+			for _, client := range clients {
+				row, ok := n.RowForClient(client)
+				if !ok {
+					t.Fatal("missing client")
+				}
+				ases := map[string]bool{}
+				var cost uint64
+				for _, pub := range [][]byte{row.EntryPub, row.MiddlePub, row.ExitPub} {
+					id := pub[0]
+					relay := r[id-1]
+					used[id]++
+					if int(id) > size || ases[relay.AS] || used[id] > min(c.ReuseCap, relay.MaxPaths) {
+						t.Fatal("route constraints", size, strategy, id)
+					}
+					ases[relay.AS] = true
+					cost += 2 * relay.Price
+				}
+				if cost > c.MaxPathPricePerByte || report.Paths[row.ID].Raw.Cost != cost {
+					t.Fatal("budget or report", size, strategy, cost)
+				}
+			}
+		}
+	}
+}

@@ -29,6 +29,10 @@ contract RelayMarketTest is TestBase {
         DeployMarket script = new DeployMarket();
         script.validateConfig(31337, OP, OP, 1000);
         script.validateConfig(84532, OP, OTHER, type(uint64).max);
+        vm.expectRevert(bytes("unsupported chain"));
+        script.validateConfig(1, OP, OTHER, 1000);
+        vm.expectRevert(bytes("unsupported chain"));
+        script.validateConfig(99999, OP, OTHER, 1000);
         vm.expectRevert(bytes("admin required"));
         script.validateConfig(84532, OP, address(0), 0);
         vm.expectRevert(bytes("separate admin required"));
@@ -203,9 +207,15 @@ contract RelayMarketTest is TestBase {
         m.deregisterRelay(N);
         vm.expectRevert(Market.RelayInactive.selector);
         m.updateQuote(N, 2, 1, 1, 120, 2, H);
+        vm.expectRevert(Market.RelayInactive.selector);
+        m.setRelayOnline(N, true);
+        vm.expectRevert(Market.RelayInactive.selector);
+        m.rotateX25519Key(N, X);
         vm.expectRevert(Market.NodeAlreadyRegistered.selector);
         m.registerRelay(N, X, A, 1, 2000, 1, 1);
         vm.stopPrank();
         m.registerRelay(H, Y, A, 1, 2000, 1, 1);
+        assertEq(m.x25519ToNodePub(Y), H, "reassigned to live node");
+        assertEq(m.getRelay(N).x25519Pub, Y, "historical key retained");
     }
 }

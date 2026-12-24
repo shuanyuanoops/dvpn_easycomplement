@@ -12,10 +12,14 @@ import (
 type testCircuit struct {
 	name      string
 	preserved atomic.Int32
+	drained   atomic.Bool
 	onClose   func() error
 }
 
-func (f *testCircuit) ID() string { return f.name }
+func (f *testCircuit) ID() string           { return f.name }
+func (f *testCircuit) BeginDrain()          { f.drained.Store(true) }
+func (f *testCircuit) writeAllowed() bool   { return !f.drained.Load() }
+func (f *testCircuit) renewalAllowed() bool { return !f.drained.Load() }
 func (f *testCircuit) CloseAndPreserve(context.Context) error {
 	f.preserved.Add(1)
 	if f.onClose != nil {
@@ -238,5 +242,145 @@ func TestPeriodicProbesDrivePoolRecovery(t *testing.T) {
 		if i == 4 && (event.FaultNode != "A0" || event.NewCircuitID != "B" || event.Reason != HardFault) {
 			t.Fatal(event)
 		}
+	}
+}
+
+func TestHardFaultStopsWritesBeforeDial(t *testing.T) {
+	for _, hard := range []bool{true, false} {
+		archive := make(chan struct{})
+		flushErr := errors.New("archive incomplete")
+		old := &testCircuit{name: "old", onClose: func() error { <-archive; return flushErr }}
+		policy := DefaultPolicy()
+		policy.ConfirmWindows = 1
+		var ctrl *FailoverController
+		cfg := FailoverConfig{Policy: policy, NowFn: func() time.Time { return time.Unix(100, 0) }, Dialer: dialFunc(func(context.Context, Route) (Circuit, error) {
+			if old.writeAllowed() || old.renewalAllowed() {
+				t.Error("old handle still admits writes or renewals")
+			}
+			if active, _ := ctrl.Active(); active != nil {
+				t.Error("draining handle still published")
+			}
+			records := ctrl.RetiredRecords()
+			if len(records) != 1 || records[0].Circuit != old || !errors.Is(records[0].Err(), ErrBusy) {
+				t.Error("archive should be pending")
+			}
+			return &testCircuit{name: "new"}, nil
+		})}
+		var err error
+		ctrl, err = NewFailoverController(cfg, old, route("A"), []Route{route("B")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !old.writeAllowed() || !old.renewalAllowed() {
+			t.Fatal("premature drain")
+		}
+		event, err := ctrl.Step(t.Context(), Observation{CircuitID: "old", Disconnected: hard, Scores: map[string]float64{"A": 1, "B": 0}})
+		close(archive)
+		if err != nil || event == nil {
+			t.Fatal(event, err)
+		}
+		record := ctrl.RetiredRecords()[0]
+		select {
+		case <-record.Done:
+			if !errors.Is(record.Err(), flushErr) {
+				t.Fatal("lost per-circuit error")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("archive did not finish")
+		}
+		if active, _ := ctrl.Active(); active == nil || active.ID() != "new" {
+			t.Fatal("waiting closed controller")
+		}
+		if !errors.Is(ctrl.Close(), flushErr) || old.preserved.Load() != 1 {
+			t.Fatal("duplicate or missing archive")
+		}
+	}
+}
+
+func TestFaultLatchSurvivesProbeRecovery(t *testing.T) {
+	overlap := route("B")
+	overlap.Hops[0] = "A2"
+	refreshes, dials := 0, 0
+	cfg := FailoverConfig{NowFn: func() time.Time { return time.Unix(100, 0) },
+		Refresher: refreshFunc(func(_ context.Context, excluded []string) ([]Route, error) {
+			refreshes++
+			if !slices.Equal(excluded, []string{"A2"}) {
+				t.Errorf("lost exclusion %v", excluded)
+			}
+			if refreshes == 1 {
+				return nil, ErrNoBackup
+			}
+			return []Route{overlap}, nil
+		}),
+		Dialer: dialFunc(func(context.Context, Route) (Circuit, error) {
+			dials++
+			return &testCircuit{name: "new"}, nil
+		}),
+	}
+	ctrl, err := NewFailoverController(cfg, &testCircuit{name: "old"}, route("A"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	for _, o := range []Observation{
+		{CircuitID: "old", Disconnected: true, FaultNode: "A2"},
+		{CircuitID: "old", Samples: []LinkQualitySample{{RelayPubHex: "A2", Reachable: true, SampledAt: time.Unix(101, 0)}}},
+	} {
+		if _, err := ctrl.Step(t.Context(), o); !errors.Is(err, ErrNoBackup) || dials != 0 {
+			t.Fatal("dialed faulted node", err)
+		}
+	}
+	ctrl.ClearFaultedNode("A2")
+	if event, err := ctrl.Step(t.Context(), Observation{CircuitID: "old"}); err != nil || event == nil || dials != 1 || refreshes != 2 {
+		t.Fatal(event, err)
+	}
+}
+
+func TestDuplicateSoftObservation(t *testing.T) {
+	cfg := FailoverConfig{NowFn: func() time.Time { return time.Unix(100, 0) }, Dialer: dialFunc(func(_ context.Context, r Route) (Circuit, error) {
+		return &testCircuit{name: r.ID}, nil
+	})}
+	ctrl, err := NewFailoverController(cfg, &testCircuit{name: "A"}, route("A"), []Route{route("B"), route("C")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	for _, id := range []uint64{10, 10, 9, 11, 10, 11, 12} {
+		event, err := ctrl.Step(t.Context(), Observation{CircuitID: "A", RoundID: id, Scores: map[string]float64{"A": 1, "B": .5}})
+		if err != nil || (event != nil) != (id == 12) {
+			t.Fatal("wrong confirmation count", id, event, err)
+		}
+	}
+	if _, err := ctrl.Step(t.Context(), Observation{CircuitID: "B", RoundID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	event, err := ctrl.Step(t.Context(), Observation{CircuitID: "B", RoundID: 1, Disconnected: true, FaultNode: "B1"})
+	if err != nil || event == nil || event.Reason != HardFault {
+		t.Fatal("suppressed hard failure", event, err)
+	}
+}
+
+func TestFailedSoftDialKeepsOldCircuitFenced(t *testing.T) {
+	policy := DefaultPolicy()
+	policy.ConfirmWindows = 1
+	old := &testCircuit{name: "old"}
+	cfg := FailoverConfig{Policy: policy, NowFn: func() time.Time { return time.Unix(100, 0) }, Dialer: dialFunc(func(_ context.Context, r Route) (Circuit, error) {
+		if r.ID == "B" {
+			return nil, ErrNoBackup
+		}
+		return &testCircuit{name: r.ID}, nil
+	})}
+	ctrl, err := NewFailoverController(cfg, old, route("A"), []Route{route("B"), route("C")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	_, err = ctrl.Step(t.Context(), Observation{CircuitID: "old", Scores: map[string]float64{"A": 1, "B": 0}})
+	if active, _ := ctrl.Active(); active != nil || old.writeAllowed() || !errors.Is(err, ErrNoBackup) {
+		t.Fatal("failed dial revived old circuit")
+	}
+	event, err := ctrl.Step(t.Context(), Observation{CircuitID: "old"})
+	if err != nil || event == nil || event.NewCircuitID != "C" || len(ctrl.RetiredRecords()) != 1 {
+		t.Fatal("retry failed", event, err)
 	}
 }

@@ -181,12 +181,15 @@ func TestAuditPackPrivacy(t *testing.T) {
 	}
 }
 
-// Walk all leaves, including nested verdicts and meter counters. Fail when
+// Walk all wire leaves, including nested verdicts and meter counters. Fail when
 // a new field is added without a mutation rule.
 func mutateLeaves(t *testing.T, v reflect.Value, check func(), path string) {
 	switch v.Kind() {
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
+			if !v.Type().Field(i).IsExported() {
+				continue
+			} // local provenance is never serialized
 			mutateLeaves(t, v.Field(i), check, path+"."+v.Type().Field(i).Name)
 		}
 		return
@@ -267,6 +270,7 @@ type auditAdmin struct {
 	market.MarketBackend
 	record market.RelayRecord
 	hash   [32]byte
+	writes int
 }
 
 func (a *auditAdmin) GetRelay(context.Context, [32]byte) (market.RelayRecord, error) {
@@ -277,6 +281,7 @@ func (a *auditAdmin) SetRelayStatus(_ context.Context, node [32]byte, s market.R
 		return errPack
 	}
 	a.record.Status = s
+	a.writes++
 	a.hash = h
 	return nil
 }
@@ -300,5 +305,167 @@ func TestAuditMarketSync(t *testing.T) {
 	a.record.QuoteHash[0]++
 	if p.SyncMarket(t.Context(), a, pub) == nil {
 		t.Fatal("stale anchor")
+	}
+}
+
+func TestQoSWindowIdempotence(t *testing.T) {
+	cfg, _ := DefaultQoSConfig(TierStandard)
+	s, err := NewQoSScorer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := make([]WindowSample, cfg.Policy.MinSamples)
+	for i := range bad {
+		bad[i] = WindowSample{Auditable: true, TimedOut: true}
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			v, a, err := s.CloseWindowWithID(8, bad)
+			if err != nil || !v.Anomaly || a.Status != Watch || a.ConsecutiveAnomalies != 1 {
+				t.Error("duplicate counted", v, a, err)
+			}
+		})
+	}
+	wg.Wait()
+	first := s.Snapshot()
+	if _, err := s.Observe(SessionQuality{10, 0, 1, 1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	v, a, err := s.CloseWindowWithID(8, nil)
+	if err != nil || !v.Anomaly || a != first || s.Snapshot().Score == first.Score {
+		t.Fatal("did not return cached result")
+	}
+	for _, id := range []uint64{0, 7} {
+		if _, _, err := s.CloseWindowWithID(id, bad); err == nil {
+			t.Fatal("old window accepted")
+		}
+	}
+	if _, a, err := s.CloseWindowWithID(9, bad); err != nil || a.ConsecutiveAnomalies != 2 || a.Status != Watch {
+		t.Fatal(a, err)
+	}
+}
+
+func TestAuditPackRejectsSensitiveBytes(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	node, relayKey, _ := ed25519.GenerateKey(nil)
+	var r market.RelayRecord
+	r.NodePub = [32]byte(node)
+	r.X25519Pub[0], r.ASIDHash[0], r.Operator[0] = 1, 2, 3
+	r.Tier, r.VirtualStake, r.Status = market.TierStandard, 2000, market.StatusNormal
+	r.PricePerByte, r.MaxPaths, r.MaxBytes, r.QuoteNonce, r.QuoteValidUntil = 3, 1, 1000, 1, 2000
+	q, err := market.SignServiceQuote(market.ServiceQuote{
+		Format: market.ServiceQuoteFormat, Epoch: 3, NodePub: node, OperatorAddr: r.Operator.Hex(), Tier: r.Tier,
+		PricePerByte: 3, MaxPaths: 1, MinGrantBytes: 1, MaxBytes: 1000, ValidFrom: 900, ValidUntil: 2000, Nonce: 1,
+	}, relayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.QuoteHash, _ = q.Quote.Digest()
+	stats := QualityAuditStats{GeneratedAt: time.Unix(1000, 0), WindowSeq: 3, Snapshot: QoSSnapshot{Score: 75, Status: Normal}, Verdicts: examplePack().WindowVerdicts}
+	grants := [][32]byte{{1, 2, 3}}
+	p, err := NewQualityAuditEvidencePack(r, q, stats, grants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats.Verdicts[0].Reason = "secret"
+	grants[0] = [32]byte(key.Seed())
+	if p.Seal(key) != nil {
+		t.Fatal("constructor aliased inputs")
+	}
+	good, err := p.MarshalVerified(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded QualityAuditEvidencePack
+	if json.Unmarshal(good, &decoded) != nil {
+		t.Fatal("decode")
+	}
+	if _, err := json.Marshal(decoded); err == nil {
+		t.Fatal("trusted a key from the wire")
+	}
+	if data, err := decoded.MarshalVerified(pub); err != nil || !bytes.Equal(data, good) {
+		t.Fatal("verified roundtrip")
+	}
+	for _, wrong := range []ed25519.PublicKey{nil, node} {
+		if data, err := p.MarshalVerified(wrong); err == nil || len(data) > 0 {
+			t.Fatal("untrusted publication")
+		}
+	}
+	for _, secret := range [][]byte{key, relayKey, bytes.Repeat([]byte{0xa5}, 64)} {
+		bad := p
+		bad.AuditorSig = secret
+		if data, err := bad.MarshalVerified(pub); err == nil || len(data) != 0 {
+			t.Fatal("published private bytes")
+		}
+		if data, err := json.Marshal(bad); err == nil || len(data) != 0 {
+			t.Fatal("JSON leaked invalid signature")
+		}
+		marker := hex.EncodeToString(secret[:32])
+		for i := range 3 {
+			bad = p
+			switch i {
+			case 0:
+				bad.NodePubHex = marker
+			case 1:
+				bad.ActiveQuoteHash = marker
+			case 2:
+				bad.RecentGrantHashes = []string{marker}
+			}
+			if bad.Seal(key) == nil {
+				t.Fatal("re-signed substituted public input")
+			}
+			if data, err := json.Marshal(bad); err == nil || len(data) != 0 {
+				t.Fatal("exported substituted field")
+			}
+		}
+	}
+	r.QuoteHash = [32]byte(relayKey.Seed())
+	stats.Verdicts = nil
+	if _, err := NewQualityAuditEvidencePack(r, q, stats, nil); err == nil {
+		t.Fatal("unverified quote accepted")
+	}
+}
+
+func TestAuditPackOutOfOrderSync(t *testing.T) {
+	p := examplePack()
+	pub, key, _ := ed25519.GenerateKey(nil)
+	a := new(auditAdmin)
+	a.record.Status = market.StatusNormal
+	a.record.Tier = string(p.Tier)
+	hex.Decode(a.record.NodePub[:], []byte(p.NodePubHex))
+	hex.Decode(a.record.Operator[:], []byte(p.OperatorAddr[2:]))
+	hex.Decode(a.record.QuoteHash[:], []byte(p.ActiveQuoteHash))
+	p.WindowSeq, p.CurrentStatus = 5, Restricted
+	if p.Seal(key) != nil {
+		t.Fatal("seal")
+	}
+	var syncer GovernanceSyncer
+	submit := func(pack QualityAuditEvidencePack) error { return syncer.SyncMarket(t.Context(), a, pub, pack) }
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := submit(p); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, tc := range []struct {
+		epoch, seq uint64
+		generated  int64
+	}{{2, 10, 1100}, {3, 4, 1100}, {3, 6, 999}, {3, 5, 1000}, {3, 5, 1100}, {3, 0, 1100}} {
+		old := p
+		old.Epoch, old.WindowSeq, old.GeneratedAt, old.CurrentStatus = tc.epoch, tc.seq, tc.generated, Normal
+		if old.Seal(key) != nil || submit(old) == nil {
+			t.Fatalf("accepted stale evidence %+v", tc)
+		}
+	}
+	if a.writes != 1 || a.record.Status != market.StatusRestricted {
+		t.Fatal("replayed or rolled back")
+	}
+	p.Epoch, p.WindowSeq, p.CurrentStatus = 4, 1, Normal
+	if p.Seal(key) != nil || submit(p) != nil || a.writes != 2 || a.record.Status != market.StatusNormal {
+		t.Fatal("new epoch rejected")
 	}
 }

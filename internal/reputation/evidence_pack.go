@@ -11,6 +11,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"dvpn-sim/internal/market"
 )
@@ -30,6 +32,7 @@ type QualityAuditEvidencePack struct {
 	Format            string            `json:"format"`
 	GeneratedAt       int64             `json:"generated_at"`
 	Epoch             uint64            `json:"epoch"`
+	WindowSeq         uint64            `json:"window_seq,omitempty"`
 	NodePubHex        string            `json:"node_pub_hex"`
 	OperatorAddr      string            `json:"operator_addr"`
 	Tier              Tier              `json:"tier"`
@@ -41,9 +44,50 @@ type QualityAuditEvidencePack struct {
 	MeterStatsSummary MeterStatsSummary `json:"meter_stats_summary"`
 	PackHash          string            `json:"pack_hash"`
 	AuditorSig        []byte            `json:"auditor_sig,omitempty"`
+
+	// Local provenance only. Neither value is trusted from the wire.
+	sealedBy          ed25519.PublicKey
+	constructedDigest *[32]byte
 }
 
 var errPack = errors.New("reputation: invalid quality audit pack")
+
+// QualityAuditStats carries aggregates only. Grant hashes must come from
+// verified grants. Arbitrary 32-byte inputs cannot be identified as secrets
+// from their shape alone.
+type QualityAuditStats struct {
+	GeneratedAt time.Time
+	WindowSeq   uint64
+	Snapshot    QoSSnapshot
+	Verdicts    []WindowVerdict
+	Meter       MeterStatsSummary
+}
+
+// NewQualityAuditEvidencePack binds identity and price to a signed quote
+// checked against a trusted market snapshot at the audit time. Changing
+// the constructed contents requires rebuilding from the source records.
+func NewQualityAuditEvidencePack(record market.RelayRecord, quote market.SignedServiceQuote, stats QualityAuditStats, grantHashes [][32]byte) (QualityAuditEvidencePack, error) {
+	if stats.WindowSeq == 0 || quote.Verify(market.VerifyOptions{
+		Epoch: quote.Quote.Epoch, Record: &record, NowFn: func() time.Time { return stats.GeneratedAt },
+	}) != nil {
+		return QualityAuditEvidencePack{}, errPack
+	}
+	p := QualityAuditEvidencePack{
+		Format: QualityAuditFormat, GeneratedAt: stats.GeneratedAt.Unix(), Epoch: quote.Quote.Epoch, WindowSeq: stats.WindowSeq,
+		NodePubHex: hex.EncodeToString(record.NodePub[:]), OperatorAddr: record.Operator.Hex(), Tier: Tier(record.Tier),
+		CurrentStatus: stats.Snapshot.Status, ReputationScore: stats.Snapshot.Score, WindowVerdicts: slices.Clone(stats.Verdicts),
+		ActiveQuoteHash: hex.EncodeToString(record.QuoteHash[:]), MeterStatsSummary: stats.Meter,
+	}
+	for _, hash := range grantHashes {
+		p.RecentGrantHashes = append(p.RecentGrantHashes, hex.EncodeToString(hash[:]))
+	}
+	d, err := p.digest()
+	if err != nil {
+		return QualityAuditEvidencePack{}, err
+	}
+	p.constructedDigest = &d
+	return p, nil
+}
 
 func publicHex(s string, n int) bool {
 	if len(s) != 2*n || s != strings.ToLower(s) || strings.Trim(s, "0") == "" {
@@ -116,6 +160,10 @@ func (p QualityAuditEvidencePack) digest() ([32]byte, error) {
 	put(m.Confirmed)
 	put(m.Refused)
 	put(m.WireBytes)
+	// Preserve the legacy checksum for packs without an explicit sequence.
+	if p.WindowSeq != 0 {
+		put(p.WindowSeq)
+	}
 	h.Sum(out[:0])
 	return out, nil
 }
@@ -124,7 +172,7 @@ func (p QualityAuditEvidencePack) digest() ([32]byte, error) {
 // signed pack, and a verifier providing a key never accepts a stripped signature.
 func (p *QualityAuditEvidencePack) Seal(key ed25519.PrivateKey) error {
 	d, err := p.digest()
-	if err != nil || (key != nil && len(key) != ed25519.PrivateKeySize) {
+	if err != nil || (p.constructedDigest != nil && *p.constructedDigest != d) || (key != nil && len(key) != ed25519.PrivateKeySize) {
 		return errPack
 	}
 	// A seed has the same width as a public commitment. Reject accidental
@@ -137,8 +185,10 @@ func (p *QualityAuditEvidencePack) Seal(key ed25519.PrivateKey) error {
 	}
 	p.PackHash = hex.EncodeToString(d[:])
 	p.AuditorSig = nil
+	p.sealedBy = nil
 	if key != nil {
 		p.AuditorSig = ed25519.Sign(key, d[:])
+		p.sealedBy = key.Public().(ed25519.PublicKey)
 	}
 	return nil
 }
@@ -157,35 +207,92 @@ func (p QualityAuditEvidencePack) Verify(key ed25519.PublicKey) error {
 	return nil
 }
 
-// Validate even for direct json.Marshal calls on untrusted or modified values.
-func (p QualityAuditEvidencePack) MarshalJSON() ([]byte, error) {
-	d, err := p.digest()
-	if err != nil || p.PackHash != hex.EncodeToString(d[:]) ||
-		(len(p.AuditorSig) != 0 && len(p.AuditorSig) != ed25519.SignatureSize) {
+// MarshalVerified is the publication boundary for signed packs. Always
+// provide an independently trusted auditor key, including after decoding.
+func (p QualityAuditEvidencePack) MarshalVerified(auditorPub ed25519.PublicKey) ([]byte, error) {
+	if len(auditorPub) != ed25519.PublicKeySize || p.Verify(auditorPub) != nil {
 		return nil, errPack
 	}
 	type wire QualityAuditEvidencePack
 	return json.Marshal(wire(p))
 }
 
-// SyncMarket is an explicit admin action on the latest accepted window.
-// The admin owns freshness and sequencing. Refresh the directory after a
-// change. Never publish an unsigned pack or use the score as a payment input.
+// MarshalJSON supports checksums and locally signed values. A decoded
+// signature has no local key and must go through MarshalVerified.
+func (p QualityAuditEvidencePack) MarshalJSON() ([]byte, error) {
+	if len(p.AuditorSig) != 0 || p.sealedBy != nil {
+		return p.MarshalVerified(p.sealedBy)
+	}
+	if err := p.Verify(nil); err != nil {
+		return nil, err
+	}
+	type wire QualityAuditEvidencePack
+	return json.Marshal(wire(p))
+}
+
+type governanceCursor struct {
+	gate       chan struct{}
+	epoch, seq uint64
+	generated  int64
+	hash       [32]byte
+}
+
+// GovernanceSyncer serializes administration per relay without holding a
+// mutex across backend calls. Share one instance for a market's lifetime.
+// Ordering is process-local, not durable or a cross-administrator CAS.
+type GovernanceSyncer struct {
+	cursors sync.Map // node pub -> *governanceCursor
+}
+
+var defaultGovernance sync.Map // trusted auditor pub -> *GovernanceSyncer
+
+// SyncMarket retains a process-local stream per trusted auditor for legacy
+// callers. Use a dedicated GovernanceSyncer across auditor rotations.
 func (p QualityAuditEvidencePack) SyncMarket(ctx context.Context, backend market.MarketBackend, auditor ed25519.PublicKey) error {
+	if len(auditor) != ed25519.PublicKeySize {
+		return errPack
+	}
+	stream, _ := defaultGovernance.LoadOrStore([32]byte(auditor), new(GovernanceSyncer))
+	return stream.(*GovernanceSyncer).SyncMarket(ctx, backend, auditor, p)
+}
+
+func (s *GovernanceSyncer) SyncMarket(ctx context.Context, backend market.MarketBackend, auditor ed25519.PublicKey, p QualityAuditEvidencePack) error {
 	if backend == nil || auditor == nil || p.Verify(auditor) != nil {
 		return errPack
 	}
-	node, _ := hex.DecodeString(p.NodePubHex)
-	hash, _ := hex.DecodeString(p.PackHash)
-	record, err := backend.GetRelay(ctx, [32]byte(node))
+	nodeBytes, _ := hex.DecodeString(p.NodePubHex)
+	hashBytes, _ := hex.DecodeString(p.PackHash)
+	node, hash := [32]byte(nodeBytes), [32]byte(hashBytes)
+	entry, _ := s.cursors.LoadOrStore(node, &governanceCursor{gate: make(chan struct{}, 1)})
+	last := entry.(*governanceCursor)
+	select {
+	case last.gate <- struct{}{}:
+		defer func() { <-last.gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	duplicate := last.epoch != 0 && hash == last.hash
+	if !duplicate && (p.Epoch < last.epoch || p.Epoch == last.epoch &&
+		(p.GeneratedAt < last.generated || p.WindowSeq < last.seq ||
+			p.WindowSeq == last.seq && (last.seq != 0 || p.GeneratedAt == last.generated))) {
+		return errors.New("reputation: stale or conflicting governance evidence")
+	}
+	record, err := backend.GetRelay(ctx, node)
 	if err != nil {
 		return err
 	}
-	if record.NodePub != [32]byte(node) || record.Operator.Hex() != p.OperatorAddr ||
+	if record.NodePub != node || record.Operator.Hex() != p.OperatorAddr ||
 		record.Tier != string(p.Tier) || hex.EncodeToString(record.QuoteHash[:]) != p.ActiveQuoteHash ||
 		record.Status < market.StatusNormal || record.Status > market.StatusRestricted {
 		return errPack
 	}
+	if duplicate {
+		return nil
+	}
 	status := map[Status]market.RelayStatus{Normal: market.StatusNormal, Watch: market.StatusWatch, Restricted: market.StatusRestricted}
-	return backend.SetRelayStatus(ctx, record.NodePub, status[p.CurrentStatus], [32]byte(hash))
+	if err := backend.SetRelayStatus(ctx, node, status[p.CurrentStatus], hash); err != nil {
+		return err
+	}
+	last.epoch, last.seq, last.generated, last.hash = p.Epoch, p.WindowSeq, p.GeneratedAt, hash
+	return nil
 }

@@ -26,10 +26,11 @@ type localState struct {
 
 type localStore struct {
 	directoryCache
-	opts  Options
-	path  string
-	mu    sync.RWMutex
-	state localState
+	opts    Options
+	path    string
+	writeMu sync.Mutex // Serializes snapshot, persistence and publication across account views.
+	mu      sync.RWMutex
+	state   localState
 }
 
 // LocalMarketBackend simulates trusted accounts. Use a single store per file
@@ -138,7 +139,6 @@ func (b *LocalMarketBackend) AsAccount(actor escrow.EVMAddress) *LocalMarketBack
 
 func (b *LocalMarketBackend) Close() error { return nil }
 
-var errUnauthorized = errors.New("market: unauthorized account")
 var ErrNotFound = errors.New("market: unknown relay")
 
 func (s localState) lookup(n [32]byte) (*RelayRecord, error) {
@@ -197,17 +197,19 @@ func (b *LocalMarketBackend) Refresh(ctx context.Context, in DirectoryInput) err
 }
 
 func (b *LocalMarketBackend) write(ctx context.Context, change func(*localState, time.Time) error) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if b.actor.IsZero() {
-		return errUnauthorized
+		return ErrUnauthorized
 	}
+	b.mu.RLock()
 	next := b.state
 	next.Records = slices.Clone(next.Records)
 	next.Evidence = maps.Clone(next.Evidence)
+	b.mu.RUnlock()
 	now := clock(b.opts.NowFn)()
 	if now.Unix() < 0 {
 		return errors.New("market: invalid clock")
@@ -220,8 +222,10 @@ func (b *LocalMarketBackend) write(ctx context.Context, change func(*localState,
 	}
 	committed, err := saveState(b.path, next)
 	if committed {
+		b.mu.Lock()
 		b.invalidate()
 		b.state = next
+		b.mu.Unlock()
 	}
 	return err
 }
@@ -263,7 +267,7 @@ func (b *LocalMarketBackend) UpdateQuote(ctx context.Context, q SignedServiceQuo
 	}
 	return b.edit(ctx, [32]byte(q.Quote.NodePub), func(s *localState, r *RelayRecord, now time.Time) error {
 		if s.Paused {
-			return errors.New("market: paused")
+			return ErrPaused
 		}
 		next, err := q.next(*r, b.actor, now, b.opts.Bands)
 		*r = next
@@ -274,7 +278,7 @@ func (b *LocalMarketBackend) UpdateQuote(ctx context.Context, q SignedServiceQuo
 func (b *LocalMarketBackend) RotateX25519Key(ctx context.Context, n, key [32]byte) error {
 	return b.edit(ctx, n, func(s *localState, r *RelayRecord, _ time.Time) error {
 		if r.Operator != b.actor || s.Paused {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		if !s.keyFree(key) {
 			return errors.New("market: unavailable transport key")
@@ -287,7 +291,7 @@ func (b *LocalMarketBackend) RotateX25519Key(ctx context.Context, n, key [32]byt
 func (b *LocalMarketBackend) SetRelayOnline(ctx context.Context, n [32]byte, online bool) error {
 	return b.edit(ctx, n, func(s *localState, r *RelayRecord, _ time.Time) error {
 		if r.Operator != b.actor || online && (s.Paused || r.Status == StatusRestricted) {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		r.Online = online
 		return nil
@@ -297,7 +301,7 @@ func (b *LocalMarketBackend) SetRelayOnline(ctx context.Context, n [32]byte, onl
 func (b *LocalMarketBackend) SetRelayStatus(ctx context.Context, n [32]byte, status RelayStatus, evidence [32]byte) error {
 	return b.edit(ctx, n, func(s *localState, r *RelayRecord, _ time.Time) error {
 		if b.actor != s.Admin {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		if status < StatusNormal || status > StatusRestricted {
 			return errors.New("market: invalid governance status")
@@ -311,7 +315,7 @@ func (b *LocalMarketBackend) SetRelayStatus(ctx context.Context, n [32]byte, sta
 func (b *LocalMarketBackend) DeregisterRelay(ctx context.Context, n [32]byte) error {
 	return b.edit(ctx, n, func(s *localState, r *RelayRecord, _ time.Time) error {
 		if b.actor != s.Admin && b.actor != r.Operator {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		r.Status, r.Online = StatusDeregistered, false
 		return nil
@@ -321,7 +325,7 @@ func (b *LocalMarketBackend) DeregisterRelay(ctx context.Context, n [32]byte) er
 func (b *LocalMarketBackend) SetPaused(ctx context.Context, p bool) error {
 	return b.write(ctx, func(s *localState, _ time.Time) error {
 		if b.actor != s.Admin {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		s.Paused = p
 		return nil
@@ -331,7 +335,7 @@ func (b *LocalMarketBackend) SetPaused(ctx context.Context, p bool) error {
 func (b *LocalMarketBackend) SetMinStake(ctx context.Context, v uint64) error {
 	return b.write(ctx, func(s *localState, _ time.Time) error {
 		if b.actor != s.Admin {
-			return errUnauthorized
+			return ErrUnauthorized
 		}
 		s.MinStake = v
 		return nil

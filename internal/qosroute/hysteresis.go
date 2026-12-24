@@ -31,6 +31,7 @@ type Hysteresis struct {
 	policy    Policy
 	candidate string
 	streak    int
+	lastRound uint64
 	last      time.Time
 	hasLast   bool
 	switches  []time.Time
@@ -44,6 +45,18 @@ func NewHysteresis(p Policy) (*Hysteresis, error) {
 		return nil, errors.New("qosroute: invalid failover policy")
 	}
 	return &Hysteresis{policy: p}, nil
+}
+
+// The watermark survives streak resets, but belongs to one circuit only.
+func (h *Hysteresis) acceptRound(id uint64) bool {
+	if id == 0 {
+		return true
+	}
+	if id <= h.lastRound {
+		return false
+	}
+	h.lastRound = id
+	return true
 }
 
 func (h *Hysteresis) reset() { h.candidate = ""; h.streak = 0 }
@@ -80,6 +93,7 @@ func (h *Hysteresis) ObserveSoft(now time.Time, route string, current, backup fl
 func (h *Hysteresis) RecordSwitch(now time.Time) {
 	h.reset()
 	h.expire(now)
+	h.lastRound = 0
 	h.last, h.hasLast = now, true
 	h.switches = append(h.switches, now)
 	if len(h.switches) > h.policy.MaxSwitchesPerWindow {
