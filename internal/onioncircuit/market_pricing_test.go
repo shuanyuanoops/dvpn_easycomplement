@@ -208,6 +208,7 @@ func setupMarketThreeHopFixture(t *testing.T, prices [3]uint64, tiers [3]string,
 		if err != nil {
 			t.Fatalf("NewMarketOrderValidator hop %d: %v", hop, err)
 		}
+		rf.env.node.mu.Lock()
 		rf.env.node.Meter.RequireEscrowBacked = true
 		rf.env.node.Meter.EscrowPub = svc.EscrowPub()
 		rf.env.node.Meter.EscrowRedeemer = redeemer
@@ -222,6 +223,7 @@ func setupMarketThreeHopFixture(t *testing.T, prices [3]uint64, tiers [3]string,
 			}
 			return false
 		}
+		rf.env.node.mu.Unlock()
 	}
 
 	return fx
