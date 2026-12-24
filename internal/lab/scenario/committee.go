@@ -115,6 +115,9 @@ func startReviewers(rd *supervisor.RunDir, sup *supervisor.Supervisor, network e
 	return nil
 }
 
+// Matches the constructor allocation in LabTreasury.
+const presetBond = 2000
+
 func setupBonds(ctx context.Context, rd *supervisor.RunDir, ids map[string]DPRelayIdentity) error {
 	l, err := escrow.OpenLab(ctx, filepath.Join(rd.Path, "network.json"))
 	if err != nil {
@@ -133,7 +136,7 @@ func setupBonds(ctx context.Context, rd *supervisor.RunDir, ids map[string]DPRel
 		if _, err = l.Operate(ctx, k, "register", id.ReceiptPubHex, escrow.Keccak256(raw), 0); err != nil {
 			return err
 		}
-		if _, err = l.Operate(ctx, k, "stake", id.ReceiptPubHex, [32]byte{}, 2000); err != nil {
+		if _, err = l.Operate(ctx, k, "stake", id.ReceiptPubHex, [32]byte{}, presetBond); err != nil {
 			return err
 		}
 	}

@@ -44,6 +44,7 @@ const (
 // DPStartInfraReq initializes VCA, veth/client netns, DHT, DKG, AS, private
 // route directory, matrixgate, and the local HTTP test target inside unshare -Urnm.
 type DPStartInfraReq struct {
+	BondedPool        bool              `json:"bonded_pool,omitempty"`
 	Transfer          TransferConfig    `json:"transfer"`
 	RunID             string            `json:"run_id"`
 	PaddingMode       string            `json:"padding_mode"`
@@ -834,8 +835,7 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 	}
 	time.Sleep(350 * time.Millisecond)
 
-	// 5. Private init for 5 AS-diverse relays + 2 clients, committee-signed directory,
-	//    and private 3-of-5 AS-diverse route assignment.
+	// 5. Initialize five relays, two clients and a signed bootstrap directory.
 	mlBin := filepath.Join(a.binDir, "matrixlab")
 	relaySpecs := []struct {
 		label, addr, asName, opID, tier, stake string
@@ -847,6 +847,9 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		{"relay-5", "10.202.0.1:18405", "AS5", "op-5", "high_assurance", "3500"},
 	}
 	for _, rs := range relaySpecs {
+		if req.BondedPool {
+			rs.stake = strconv.FormatUint(presetBond, 10)
+		}
 		if _, err := a.runCmd(mlBin, "init", "-private", "-label", rs.label, "-kind", "relay",
 			"-ip", rs.addr, "-tun-ip", "10.97.0.1/24", "-as", rs.asName,
 			"-operator-id", rs.opID, "-tier", rs.tier, "-stake", rs.stake, "-out", workDir); err != nil {
@@ -892,15 +895,18 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.assignAndFetchRoute(); err != nil {
-		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-
-	// 6. Start TLS 1.3 + ECH matrixgate in front of Entry.
-	if err := a.startMatrixGate(); err != nil {
-		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
+	// Only the static profiles can assign at bootstrap. For the bonded
+	// profile wait for registration, on-chain stake and live probes. The
+	// first /connect-client then assigns a route and starts its matrixgate.
+	if !req.BondedPool {
+		if err := a.assignAndFetchRoute(); err != nil {
+			writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := a.startMatrixGate(); err != nil {
+			writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 
 	// 7. Start pure-Go local HTTP test target inside the data-plane netns.

@@ -503,7 +503,7 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 		if m.initialSeedAmount == 0 {
 			m.initialSeedAmount = 600000
 		}
-		m.initialSeedAmount += 10000
+		m.initialSeedAmount += uint64(len(DefaultRelayIDs)) * presetBond
 	}
 	m.used = opts.AutoBuy > 0 || opts.AutoConnect
 	if opts.GrantTTLSec > 0 {
@@ -1087,6 +1087,7 @@ func (m *Manager) startDataPlaneAndRelays(
 
 	var infraResp DPStartInfraResp
 	if err := doDPCall(ctx, dpCLI, dpTok, "/start-infra", DPStartInfraReq{
+		BondedPool:        profile == ProfileSchemeAEVMLocal,
 		Transfer:          m.transfer,
 		RunID:             rd.RunID,
 		PaddingMode:       paddingMode,

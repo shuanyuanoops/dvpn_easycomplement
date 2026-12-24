@@ -37,8 +37,12 @@ def main():
     if not __debug__:
         raise SystemExit("run without -O so acceptance assertions stay active")
     options = argparse.ArgumentParser(description=__doc__)
-    options.add_argument("--evidence", type=Path, help="write a new public summary, excluding paths, secrets and circuit IDs")
-    output = options.parse_args().evidence
+    mode = options.add_mutually_exclusive_group()
+    mode.add_argument("--live-pool", action="store_true", help="join during an existing connection and keep all presets online")
+    mode.add_argument("--evidence", type=Path, help="write a new public summary, excluding paths, secrets and circuit IDs")
+    args = options.parse_args()
+    output = args.evidence
+    budget = 4800000 if args.live_pool else 1200000
     work = Path(tempfile.mkdtemp(prefix="dv.", dir="/tmp"))
     os.umask(0o077)
     print("isolated run", work, flush=True)
@@ -109,7 +113,7 @@ def main():
         wait_for(lambda: api("lab", "status"))
         run_id = api("lab", "runs", {"profile": "scheme-a-evm-local"})["run_id"]
         st = api("lab", f"runs/{run_id}/start", {
-            "seed_alice": 1200000, "grant_ttl_sec": 60, "grace_sec": 8, "auto_settle": False,
+            "seed_alice": budget, "grant_ttl_sec": 60, "grace_sec": 8, "auto_settle": False,
             "transfer": dict(mode="demo", denomination=100000, grant_bytes=96000,
                              vouchers=12, pay_exit_forward=True, price_per_byte=1)})
         root = Path(st["run_dir"])
@@ -161,15 +165,34 @@ def main():
             rows = api("lab", "status")["pool"]["rows"] or []
             return next((row for row in rows if row["id"] == "relay-6" and row["state"] == state), None)
 
+        def connect():
+            r = api("client", "connect", dict(props, grant_ttl_sec=180, grant_bytes=96000))
+            chosen = {x["relay_id"] for x in r["hops"]}
+            assert len(chosen) == 3
+            return chosen
+
+        def message():
+            result = api("client", "traffic", dict(props, target="inbox", to="bob", message="three hops", app_encrypt=True))
+            assert result["ok"] and result["encrypted"] and result["http_status"] == 200
+            return result
+
+        if args.live_pool:
+            # Reserve six grants each for the old path and the post-exit path.
+            cmd("buy", "-dir", wallet, "-id", "live", "-count", "48")
+            original = connect()
+            message()
+            before = call("totalGrantLocked()")
+            assert "relay-6" not in original and before == 600000
+
         who = relay("init")
         relay("register")
         wait_for(lambda: sixth("质押不足"))
         credit = ("-amount", "2000", "-to", who)
         assert not vote(1, 0, "credit", *credit)
         cmd("vote", "-key", work / "owner-1.key", "-nonce", "0", "-action", "credit", *credit, reject=True)
-        assert call("totalIssued()") == 1210000
+        assert call("totalIssued()") == budget + 10000
         assert vote(3, 0, "credit", *credit)
-        assert call("totalIssued()") == 1212000
+        assert call("totalIssued()") == budget + 12000
         relay("stake", "-amount", "999")
         wait_for(lambda: (sixth("质押不足") or {}).get("stake") == 999)
         relay("stake", "-amount", "1001")
@@ -178,6 +201,31 @@ def main():
         wait_for(lambda: sixth("可选"))
         assert call("totalStaked()") == 12000
         print("registered, 999 excluded, 2000 offline, live challenge passed", flush=True)
+
+        if args.live_pool:
+            message()
+            assert call("totalGrantLocked()") == before
+            api("client", "disconnect", props)
+            print("old circuit carried TLS before and after joining, no new grants", flush=True)
+            for attempt in range(1, 7):
+                assert sum(r["eligible"] for r in api("lab", "status")["pool"]["rows"]) == 6
+                chosen = connect()
+                message()
+                api("client", "disconnect", props)
+                if "relay-6" in chosen:
+                    break
+            else:
+                raise RuntimeError("not selected in six random draws, no forced selection")
+            payout = api("relay/relay-6", "settle", props)["delta_amount"]
+            assert payout > 0 and json.loads(relay("status"))["balance"] == payout
+            print("all six live, relay-6 selected on draw", attempt, "paid", payout, flush=True)
+            relay("exit")
+            wait_for(lambda: sixth("退出冷却"))
+            assert "relay-6" not in connect() and node.poll() is None
+            message()
+            api("client", "disconnect", props)
+            print("after exit five presets still served a fresh TLS request", flush=True)
+            return
 
         # Guarantee one reproducible selection by taking three old relays offline.
         for i in (3, 4, 5):
@@ -189,8 +237,7 @@ def main():
         assert call("totalIssuerReserve()") == 1200000
         route = api("client", "connect", dict(props, grant_ttl_sec=60, grant_bytes=96000))
         assert {x["relay_id"] for x in route["hops"]} == {"relay-1", "relay-2", "relay-6"}
-        traffic = api("client", "traffic", dict(props, target="inbox", to="bob", message="three hops", app_encrypt=True))
-        assert traffic["ok"] and traffic["encrypted"] and traffic["http_status"] == 200
+        traffic = message()
         api("client", "disconnect", props)
         assert call("totalGrantLocked()") == 600000
         print("2/3 funded six grants, real TLS response bytes", traffic["body_bytes"], flush=True)
