@@ -93,6 +93,10 @@ func ComputeBatchID(buyerAddr20 []byte, keyID string, count uint32, commitment [
 // computes their ordered keccak256 commitment and unique batchId, and returns a
 // ready-to-persist MintBatchJournal BEFORE the buyer submits buyVoucherBatch on-chain.
 func PrepareVoucherBatch(ks *PublicKeySet, buyerHex string, count uint32) (*MintBatchJournal, error) {
+	return PrepareBoundBatch(ks, buyerHex, count, nil)
+}
+
+func PrepareBoundBatch(ks *PublicKeySet, buyerHex string, count uint32, bind func([]byte) [16]byte) (*MintBatchJournal, error) {
 	if err := ks.Validate(); err != nil {
 		return nil, err
 	}
@@ -108,7 +112,7 @@ func PrepareVoucherBatch(ks *PublicKeySet, buyerHex string, count uint32) (*Mint
 		return nil, fmt.Errorf("blindvoucher: invalid buyer ethereum address hex %q", buyerHex)
 	}
 
-	items, leafHashes, err := prepareMintItems(ks, count)
+	items, leafHashes, err := prepareMintItems(ks, count, bind)
 	if err != nil {
 		return nil, err
 	}
@@ -227,18 +231,18 @@ func PrepareLocalMint(ks *PublicKeySet, account string, count uint32) (*MintBatc
 	if account == "" || count == 0 {
 		return nil, errors.New("missing account or count")
 	}
-	items, _, err := prepareMintItems(ks, count)
+	items, _, err := prepareMintItems(ks, count, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &MintBatchJournal{Buyer: account, KeyID: ks.KeyID, Denom: ks.Denomination, ExpiresAt: ks.ExpiresAt, Count: count, CreatedAt: time.Now().Unix(), Items: items}, nil
 }
 
-func prepareMintItems(ks *PublicKeySet, count uint32) ([]*MintBatchItemJournal, [][]byte, error) {
+func prepareMintItems(ks *PublicKeySet, count uint32, bind func([]byte) [16]byte) ([]*MintBatchItemJournal, [][]byte, error) {
 	items := make([]*MintBatchItemJournal, 0, count)
 	leafHashes := make([][]byte, 0, count)
 	for i := uint32(0); i < count; i++ {
-		blinded, st, err := PrepareAndBlind(ks)
+		blinded, st, err := prepareSalt(ks, bind)
 		if err != nil {
 			return nil, nil, fmt.Errorf("blindvoucher: prepare batch item %d: %w", i, err)
 		}

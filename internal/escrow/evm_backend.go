@@ -149,6 +149,7 @@ type GrantFundedEventData struct {
 
 // EVMBackendConfig configures EVMTreasuryBackend.
 type EVMBackendConfig struct {
+	ReviewDir               string
 	LabAnvilGasCap          bool
 	RPCURL                  string
 	ContractAddr            string
@@ -175,6 +176,7 @@ type EVMBackendConfig struct {
 // EVMTreasuryBackend implements TreasuryBackend against DVPNVoucherTreasury.sol
 // via JSON-RPC while keeping all RSA blind-voucher and Ed25519 verification in Go.
 type EVMTreasuryBackend struct {
+	reviewDir       string
 	mu              sync.Mutex
 	client          *EVMClient
 	contractAddr    EVMAddress
@@ -287,8 +289,8 @@ func NewEVMTreasuryBackend(cfg EVMBackendConfig) (*EVMTreasuryBackend, error) {
 
 	pubHex := hex.EncodeToString(ePriv.Public().(ed25519.PublicKey))
 	b := &EVMTreasuryBackend{
-		client:               client,
-		contractAddr:         contractAddr,
+		client:       client,
+		contractAddr: contractAddr, reviewDir: cfg.ReviewDir,
 		vvaKey:               vvaKey,
 		adminKey:             adminKey,
 		reorgWindow:          reorgWin,
@@ -468,8 +470,15 @@ func (b *EVMTreasuryBackend) verifyDeploymentOnChain(
 	if err != nil {
 		return fmt.Errorf("escrow/evm: decode SCOPE(): %w", err)
 	}
-	if gotScope != ExpectedTreasuryScope {
-		return fmt.Errorf("escrow/evm: contract SCOPE() %q != expected %q", gotScope, ExpectedTreasuryScope)
+	scope := ExpectedTreasuryScope
+	if b.reviewDir != "" {
+		scope = LabScope
+		if !isLocalRPCURL(b.client.rpcURL) || expectedChainID != LocalAnvilChainID {
+			return errors.New("committee requires local Anvil")
+		}
+	}
+	if gotScope != scope {
+		return fmt.Errorf("escrow/evm: contract SCOPE() %q != expected %q", gotScope, scope)
 	}
 
 	vvaRaw, err := b.client.Call(ctx, nil, b.contractAddr, abiEncodeCall("vva()"))
@@ -1876,6 +1885,10 @@ func (b *EVMTreasuryBackend) RedeemVoucherForGrant(
 		abiWordBytes16(cid16),
 		abiWordBytes32(authDigest32),
 	)
+	data, err = b.attest(ctx, data, serviceEvidence{Voucher: voucher, Key: ksPub, Grant: grant, Auth: auth})
+	if err != nil {
+		return nil, err
+	}
 	if _, _, err := b.client.SendManagedTx(ctx, ManagedTxRequest{
 		RequestID:     reqID,
 		OperationType: "Redeem",
@@ -2188,6 +2201,10 @@ func (b *EVMTreasuryBackend) SettleReceipt(r *onionmeter.LinkReceipt, now time.T
 		strconv.FormatUint(r.CumBytes, 10),
 		strconv.FormatUint(r.CumPackets, 10),
 	)
+	data, err = b.attest(ctx, data, serviceEvidence{Receipt: r})
+	if err != nil {
+		return nil, err
+	}
 	rcpt, _, err := b.client.SendManagedTx(ctx, ManagedTxRequest{
 		RequestID:     reqID,
 		OperationType: "Settle",
@@ -2430,6 +2447,10 @@ func (b *EVMTreasuryBackend) RefundUnusedVoucher(
 	)
 	reqID := "refund-voucher:" + nullKey
 	pHash := ComputeTxPayloadHash("RefundUnusedVoucher", b.chainID, b.contractAddr, b.vvaKey.Address(), nullKey, kid, recipientHex)
+	data, err = b.attest(ctx, data, serviceEvidence{Voucher: voucher, Key: ksPub, Refund: refundAuth})
+	if err != nil {
+		return nil, err
+	}
 	rcpt, _, err := b.client.SendManagedTx(ctx, ManagedTxRequest{
 		RequestID:     reqID,
 		OperationType: "RefundUnusedVoucher",
@@ -2565,13 +2586,26 @@ func (b *EVMTreasuryBackend) AuditConservation() ConservationReport {
 		rep.AuditError = err.Error()
 		return rep
 	}
+	if b.reviewDir != "" {
+		raw, err := b.client.Call(ctx, nil, b.contractAddr, abiEncodeCall("totalStaked()"))
+		if err != nil {
+			rep.AuditError = err.Error()
+			return rep
+		}
+		if rep.Staked, err = decodeWordUint64(raw, 0); err != nil {
+			rep.AuditError = err.Error()
+			return rep
+		}
+		rep.Scope = LabScope
+	}
 	rep.Conserved = conserved
 	rep.TotalDeposited = issued
 	rep.AccountsTotal = accts
 	rep.IssuerReserve = reserve
 	rep.GrantLockedTotal = locked
 	rep.RelayBalanceTotal = relays
-	rep.SumCheck = accts + reserve + locked + relays
+	rep.SumCheck = accts + reserve + locked + relays + rep.Staked
+	rep.Conserved = rep.Conserved && rep.SumCheck == issued
 	return rep
 }
 

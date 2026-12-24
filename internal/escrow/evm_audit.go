@@ -87,7 +87,10 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, fmt.Errorf("auditor: eth_blockNumber: %w", err)
 	}
 
-	rawCons, err := cli.Call(ctx, nil, contract, abiEncodeCall("conservationStatus()"))
+	read := func(method string) ([]byte, error) {
+		return cli.callAt(ctx, nil, contract, abiEncodeCall(method), fmt.Sprintf("0x%x", latestBlk))
+	}
+	rawCons, err := read("conservationStatus()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: conservationStatus(): %w", err)
 	}
@@ -119,7 +122,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	rawAdmin, err := cli.Call(ctx, nil, contract, abiEncodeCall("admin()"))
+	rawAdmin, err := read("admin()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: admin(): %w", err)
 	}
@@ -128,7 +131,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	rawVva, err := cli.Call(ctx, nil, contract, abiEncodeCall("vva()"))
+	rawVva, err := read("vva()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: vva(): %w", err)
 	}
@@ -137,7 +140,19 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	paused, err := cli.TreasuryPaused(ctx, contract)
+	st, err := read("totalStaked()")
+	if err != nil {
+		return nil, err
+	}
+	staked, err := decodeWordUint64(st, 0)
+	if err != nil {
+		return nil, err
+	}
+	pa, err := read("paused()")
+	if err != nil {
+		return nil, err
+	}
+	paused, err := decodeWordBool(pa, 0)
 	if err != nil {
 		return nil, fmt.Errorf("auditor: paused(): %w", err)
 	}
@@ -201,7 +216,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			ev.Severity = "warn"
 			ev.Amount = amt
-			ev.Summary = fmt.Sprintf("管理员增发积分 +%d μCR → %s", amt, acct)
+			ev.Summary = fmt.Sprintf("积分入账 +%d μCR → %s", amt, acct)
 		case tPaused:
 			counts["paused_updated"]++
 			counts["admin_actions"]++
@@ -210,10 +225,10 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			if p {
 				ev.Severity = "warn"
-				ev.Summary = "管理员暂停了全网账本"
+				ev.Summary = "多签暂停购券、授权及结算"
 			} else {
 				ev.Severity = "ok"
-				ev.Summary = "管理员恢复了全网账本"
+				ev.Summary = "多签恢复账本"
 			}
 		case tAdmin:
 			if blk > fromBlock {
@@ -315,7 +330,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		events = events[len(events)-60:]
 	}
 
-	sum := accts + reserve + locked + relays
+	sum := accts + reserve + locked + relays + staked
 	diff := int64(sum) - int64(issued)
 
 	return &TreasuryAuditSnapshot{
@@ -326,7 +341,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		VvaAddress:      vvaAddr.Hex(),
 		Paused:          paused,
 		Conservation: ConservationReport{
-			TotalDeposited:    issued,
+			Staked: staked, SumCheck: sum, TotalDeposited: issued,
 			AccountsTotal:     accts,
 			IssuerReserve:     reserve,
 			GrantLockedTotal:  locked,

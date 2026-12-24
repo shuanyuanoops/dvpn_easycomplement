@@ -71,6 +71,7 @@ type BuyerBatchConfig struct {
 	UserToken        string
 	CACertPath       string
 	BuyerKeyHex      string
+	RefundKey        *EVMKey
 	KeyID            string // optional; defaults to first ACTIVE keyset
 	Count            uint32
 	RequestID        string // optional stable idempotency key for safe retries
@@ -253,6 +254,13 @@ func BuyVoucherBatchEVM(ctx context.Context, cfg BuyerBatchConfig) (*BuyerBatchR
 		if strings.TrimSpace(cfg.KeyID) != "" && !strings.EqualFold(strings.TrimSpace(cfg.KeyID), loaded.KeyID) {
 			return nil, fmt.Errorf("%w: existing batch journal key_id %s != requested %s", ErrIdempotencyConflict, loaded.KeyID, cfg.KeyID)
 		}
+		if manifest.Scope == LabScope {
+			for _, item := range loaded.Items {
+				if cfg.RefundKey == nil || item == nil || len(item.Salt) != 16 || [16]byte(item.Salt) != refundSalt(cfg.RefundKey, item.RedeemPub) {
+					return nil, errors.New("inconsistent refund wallet")
+				}
+			}
+		}
 		journal = loaded
 		resumed = true
 		for _, cand := range off.KeySets {
@@ -295,7 +303,14 @@ func BuyVoucherBatchEVM(ctx context.Context, cfg BuyerBatchConfig) (*BuyerBatchR
 					ErrInsufficientBalance, buyerAddr.Hex(), bal, uint64(cfg.Count)*ks.Denomination, cfg.Count)
 			}
 		}
-		j, perr := blindvoucher.PrepareVoucherBatch(ks, buyerAddr.Hex(), cfg.Count)
+		var bind func([]byte) [16]byte
+		if manifest.Scope == LabScope {
+			if cfg.RefundKey == nil {
+				return nil, errors.New("refund signer required")
+			}
+			bind = func(pub []byte) [16]byte { return refundSalt(cfg.RefundKey, pub) }
+		}
+		j, perr := blindvoucher.PrepareBoundBatch(ks, buyerAddr.Hex(), cfg.Count, bind)
 		if perr != nil {
 			return nil, fmt.Errorf("escrow/evm-buyer: prepare batch: %w", perr)
 		}

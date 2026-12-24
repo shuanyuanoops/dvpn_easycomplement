@@ -91,6 +91,7 @@ type FundedGrantRecord struct {
 
 // ConservationReport summarizes the Escrow balance-sheet audit.
 type ConservationReport struct {
+	Staked            uint64 `json:"staked,omitempty"`
 	Scope             string `json:"scope"`
 	Paused            bool   `json:"paused"`
 	TotalDeposited    uint64 `json:"total_deposited"`

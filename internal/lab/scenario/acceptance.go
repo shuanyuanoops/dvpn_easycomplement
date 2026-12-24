@@ -499,7 +499,7 @@ func (m *Manager) checkRefund(ctx context.Context, rd *supervisor.RunDir, grants
 		return nil, err
 	}
 	cons := st.Conservation
-	if !cons.Conserved || cons.Overflow || cons.AuditError != "" || cons.TotalDeposited != seed || cons.SumCheck != seed || cons.GrantLockedTotal != 0 || cons.RelayBalanceTotal != stats.Paid || cons.IssuerReserve != uint64(m.transfer.Vouchers-len(grants))*m.transfer.Denomination || cons.AccountsTotal != seed-m.transfer.cost()+locked {
+	if !cons.Conserved || cons.Overflow || cons.AuditError != "" || cons.TotalDeposited != seed+cons.Staked || cons.SumCheck != seed+cons.Staked || cons.GrantLockedTotal != 0 || cons.RelayBalanceTotal != stats.Paid || cons.IssuerReserve != uint64(m.transfer.Vouchers-len(grants))*m.transfer.Denomination || cons.AccountsTotal != seed-m.transfer.cost()+locked {
 		return nil, errors.New("final credit conservation mismatch")
 	}
 	if m.transfer.streaming() {

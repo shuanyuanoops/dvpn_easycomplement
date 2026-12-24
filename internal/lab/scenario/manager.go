@@ -496,6 +496,12 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 	m.transfer = opts.Transfer
 	m.autoSettle = opts.AutoSettle || opts.Transfer.streaming()
 	m.initialSeedAmount = opts.SeedAlice
+	if profileUsesEVM(m.profile) {
+		if m.initialSeedAmount == 0 {
+			m.initialSeedAmount = 600000
+		}
+		m.initialSeedAmount += 10000
+	}
 	m.used = opts.AutoBuy > 0 || opts.AutoConnect
 	if opts.GrantTTLSec > 0 {
 		m.grantTTLDefault = opts.GrantTTLSec
@@ -546,6 +552,7 @@ func (m *Manager) StartRun(ctx context.Context, runID string, opts StartOptions)
 
 	// Build isolated binaries strictly into rd.BinDir (NEVER touches repo bin/).
 	targets := map[string]string{
+		"dvpnctl":   "./cmd/dvpnctl",
 		"escrowd":   "./cmd/escrowd",
 		"matrixlab": "./cmd/matrixlab",
 	}
@@ -757,50 +764,76 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 	rpcURL := fmt.Sprintf("http://127.0.0.1:%d", anvilPort)
 	anvilState := filepath.Join(rd.EscrowDir, "anvil-state.json")
 
-	_, err = sup.StartProcess(supervisor.ProcessSpec{
-		Name:   "anvil",
-		Role:   "evm",
-		Binary: anvilBin,
-		Args: []string{
-			"--host", "127.0.0.1",
-			"--port", strconv.Itoa(anvilPort),
-			"--chain-id", strconv.FormatUint(escrow.LocalAnvilChainID, 10),
-			"--silent", "--preserve-historical-states",
-			"--state", anvilState,
-			"--state-interval", "2",
-		},
-		Dir:        rd.EscrowDir,
-		Env:        cleanProxyEnv(os.Environ()),
-		ListenAddr: fmt.Sprintf("127.0.0.1:%d", anvilPort),
-		LogPath:    filepath.Join(rd.LogsDir, "anvil.log"),
-	})
+	external := os.Getenv("DVPN_LAB_RPC")
+	if external != "" {
+		rpcURL = external
+		local, err := escrow.Anvil(ctx, rpcURL)
+		if err != nil {
+			return err
+		}
+		block, err := local.BlockNumber(ctx)
+		if err != nil || block != 0 {
+			return errors.New("external Anvil must be a fresh dedicated chain")
+		}
+		_, port, _ := net.SplitHostPort(strings.TrimPrefix(rpcURL, "http://"))
+		anvilPort, err = strconv.Atoi(port)
+		if err != nil {
+			return err
+		}
+	} else {
+		_, err = sup.StartProcess(supervisor.ProcessSpec{
+			Name:   "anvil",
+			Role:   "evm",
+			Binary: anvilBin,
+			Args: []string{
+				"--host", "127.0.0.1",
+				"--port", strconv.Itoa(anvilPort),
+				"--chain-id", strconv.FormatUint(escrow.LocalAnvilChainID, 10),
+				"--silent", "--preserve-historical-states",
+				"--state", anvilState,
+				"--state-interval", "2",
+			},
+			Dir:        rd.EscrowDir,
+			Env:        cleanProxyEnv(os.Environ()),
+			ListenAddr: fmt.Sprintf("127.0.0.1:%d", anvilPort),
+			LogPath:    filepath.Join(rd.LogsDir, "anvil.log"),
+		})
+		if err != nil {
+			return err
+		}
+
+		probe := escrow.NewEVMClient(rpcURL, 1)
+		probe.SetExpectedChainID(escrow.LocalAnvilChainID)
+		ready := false
+		for i := 0; i < 60; i++ {
+			if !sup.IsAlive("anvil") {
+				return fmt.Errorf("anvil exited early; check %s", filepath.Join(rd.LogsDir, "anvil.log"))
+			}
+			pctx, pcancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			cid, cerr := probe.ChainID(pctx)
+			pcancel()
+			if cerr == nil && cid != nil && cid.Uint64() == escrow.LocalAnvilChainID {
+				ready = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !ready {
+			return fmt.Errorf("anvil did not become ready at %s", rpcURL)
+		}
+		sup.MarkRunning("anvil")
+
+	}
+	evmCLI, err := escrow.Anvil(ctx, rpcURL)
 	if err != nil {
 		return err
 	}
-
-	evmCLI := escrow.NewEVMClient(rpcURL, 1)
-	evmCLI.SetExpectedChainID(escrow.LocalAnvilChainID)
-	ready := false
-	for i := 0; i < 60; i++ {
-		if !sup.IsAlive("anvil") {
-			return fmt.Errorf("anvil exited early; check %s", filepath.Join(rd.LogsDir, "anvil.log"))
-		}
-		pctx, pcancel := context.WithTimeout(ctx, 400*time.Millisecond)
-		cid, cerr := evmCLI.ChainID(pctx)
-		pcancel()
-		if cerr == nil && cid != nil && cid.Uint64() == escrow.LocalAnvilChainID {
-			ready = true
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !ready {
-		return fmt.Errorf("anvil did not become ready at %s", rpcURL)
-	}
-	sup.MarkRunning("anvil")
-
 	// Load compiled DVPNVoucherTreasury bytecode (build with forge if artifact missing).
 	bytecodeHex, err := m.loadTreasuryBytecode(ctx)
+	if err != nil {
+		return err
+	}
+	bytecodeHex, issuer, err := m.genesis(ctx, rd, opts.SeedAlice, bytecodeHex)
 	if err != nil {
 		return err
 	}
@@ -833,7 +866,15 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 	_ = os.MkdirAll(keysDir, 0o700)
 	_ = os.MkdirAll(dataDir, 0o700)
 
+	escrowURL := fmt.Sprintf("http://127.0.0.1:%d", escrowPort)
+	if err = startReviewers(rd, sup, escrow.LabNetwork{RPC: rpcURL, Manifest: evmManifest, Issuer: escrowURL, EscrowPub: issuer}); err != nil {
+		return err
+	}
+	if err = os.WriteFile(filepath.Join(rd.ClientDir, "issuer.token"), []byte(userTok), 0600); err != nil {
+		return err
+	}
 	escrowEnv := append(cleanProxyEnv(os.Environ()),
+		"DVPN_REVIEW_DIR="+rd.IPCDir,
 		"DVPN_EVM_VVA_KEY="+anvilVVAKeyHex,
 		"DVPN_EVM_ADMIN_KEY="+anvilAdminKeyHex,
 		"DVPN_VVA_ADMIN_TOKEN="+adminTok,
@@ -854,7 +895,6 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 			"-key-ttl", "72h",
 			"-grace", fmt.Sprintf("%ds", graceSec),
 			"-pub-out", pubOut,
-			"-evm-init-keyset",
 		},
 		Dir:        rd.EscrowDir,
 		Env:        escrowEnv,
@@ -864,7 +904,7 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 	if err != nil {
 		return err
 	}
-	escrowURL := fmt.Sprintf("http://127.0.0.1:%d", escrowPort)
+
 	if err := waitEscrowReady(ctx, sup, escrowURL, pubOut, filepath.Join(rd.LogsDir, "escrowd.log")); err != nil {
 		return err
 	}
@@ -901,14 +941,6 @@ func (m *Manager) startEVMAndEscrow(ctx context.Context, rd *supervisor.RunDir, 
 	}
 	m.mu.Unlock()
 
-	// Seed Alice with initial local test credits if requested (default 600,000 = 10 vouchers).
-	seedAmt := opts.SeedAlice
-	if seedAmt == 0 {
-		seedAmt = 600_000
-	}
-	if _, err := m.adminIssueCredits(ctx, rd.RunID, "init-seed-alice-"+rd.RunID, anvilAliceAddr, seedAmt); err != nil {
-		return fmt.Errorf("seed alice initial credits: %w", err)
-	}
 	return nil
 }
 
@@ -1065,6 +1097,11 @@ func (m *Manager) startDataPlaneAndRelays(
 		return fmt.Errorf("dp-agent start-infra: %w", err)
 	}
 
+	if profile == ProfileSchemeAEVMLocal {
+		if err := setupBonds(ctx, rd, infraResp.Relays); err != nil {
+			return fmt.Errorf("preset stake: %w", err)
+		}
+	}
 	var relaysResp struct {
 		OK        bool                     `json:"ok"`
 		Processes []supervisor.ProcessInfo `json:"processes"`
@@ -1354,19 +1391,26 @@ func (m *Manager) clientBuyVouchers(ctx context.Context, runID, reqID string, co
 	}
 
 	if profileUsesEVM(profile) {
+		if u.External {
+			return nil, errors.New("请用自持钱包 dvpnctl buy 签名购买")
+		}
 		if evmInfo == nil || evmManifestPath == "" {
 			return nil, errors.New("EVM environment is not initialized")
+		}
+		refundKey, err := escrow.ParseEVMPrivateKeyHex(u.refundKeyHex)
+		if err != nil {
+			return nil, err
 		}
 		res, err := escrow.BuyVoucherBatchEVM(ctx, escrow.BuyerBatchConfig{
 			RPCURL:       evmInfo.RPCURL,
 			ManifestPath: evmManifestPath,
 			EscrowURL:    escrowURL,
 			UserToken:    userTok,
-			BuyerKeyHex:  buyerKeyHex,
-			Count:        count,
-			RequestID:    reqID,
-			BuyerDir:     filepath.Join(userDir, buyerSubDir),
-			WalletPath:   walletPath,
+			BuyerKeyHex:  buyerKeyHex, RefundKey: refundKey,
+			Count:      count,
+			RequestID:  reqID,
+			BuyerDir:   filepath.Join(userDir, buyerSubDir),
+			WalletPath: walletPath,
 		})
 		if err != nil {
 			m.mu.Lock()
@@ -1863,13 +1907,36 @@ func (m *Manager) clientClaimRefunds(ctx context.Context, runID string) (*Refund
 	}
 	for _, fg := range funded {
 		row := book.rows[fg.Grant.GrantHash]
-		if row.refunded || row.blocked || row.disputed {
+		if row.refunded || (row.blocked && !profileUsesEVM(m.profile)) || row.disputed {
 			res.SkippedReasons = append(res.SkippedReasons, fg.Grant.GrantHash[:12]+": 已退款或不可退")
 			continue
 		}
 		if !book.now.After(row.deadline) {
 			remSec := int(row.deadline.Sub(book.now).Seconds()) + 1
 			res.SkippedReasons = append(res.SkippedReasons, fmt.Sprintf("%s: 尚未超过有效期与宽限期（剩余约 %d 秒）", fg.Grant.GrantHash[:12], remSec))
+			continue
+		}
+		if profileUsesEVM(m.profile) {
+			if u.External {
+				return nil, errors.New("请用自持钱包 dvpnctl refund 直接签名退款")
+			}
+			k, err := escrow.ParseEVMPrivateKeyHex(u.refundKeyHex)
+			if err != nil {
+				return nil, err
+			}
+			l, err := escrow.OpenLab(ctx, filepath.Join(rd.Path, "network.json"))
+			if err != nil {
+				return nil, err
+			}
+			if _, err = l.Refund(ctx, k, fg.Grant.GrantHash); err != nil {
+				return nil, err
+			}
+			g, err := l.Client.ReadGrant(ctx, l.Contract, fg.Grant.GrantHash)
+			if err != nil || !g.Refunded || g.RefundedTo != k.Address() || g.RefundedAmount != row.locked {
+				return nil, errUnverified
+			}
+			res.GrantsRefunded++
+			res.RefundedAmount += g.RefundedAmount
 			continue
 		}
 		authSig, serr := blindvoucher.SignRefundAuthorization(fg.Grant.GrantHash, dest, fg.RedeemPriv)
@@ -2287,7 +2354,7 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 			st, err := m.fetchAdminEscrowStatus(ctx)
 			if err == nil {
 				c := st.Conservation
-				seed = c.TotalDeposited
+				seed = c.TotalDeposited - c.Staked
 				if !c.Conserved || c.AccountsTotal != seed || c.RelayBalanceTotal != 0 || c.GrantLockedTotal != 0 || c.IssuerReserve != 0 || seed < cfg.cost() {
 					err = errors.New("fresh acceptance requires the full purchase budget and an unused ledger")
 				}
@@ -2620,29 +2687,29 @@ func (m *Manager) ClientStateView(_ context.Context) map[string]any {
 	}
 
 	return map[string]any{
-		"run_id":        runID,
-		"profile":       profile,
-		"run_state":     runState,
-		"environment":   "Local Simulation / Test Only",
-		"chain_badge":   chainBadge,
-		"ledger_mode":   ledgerModeForProfile(profile),
+		"run_id":           runID,
+		"profile":          profile,
+		"run_state":        runState,
+		"environment":      "Local Simulation / Test Only",
+		"chain_badge":      chainBadge,
+		"ledger_mode":      ledgerModeForProfile(profile),
 		"transfer":         transfer,
 		"auto_settle":      autoSettle,
 		"pay_exit_forward": transfer.PayExitForward,
 		"min_vouchers":     transfer.minVouchers(),
 		"grant_ttl_sec":    grantTTL,
-		"wallet_in_use": reserved,
-		"active_user":   activeUser.DemoUser,
-		"users":         demoUsers,
-		"relay_pool":    relayPool,
-		"inbox":         visibleInbox,
-		"inbox_counts":  inboxCounts,
-		"client":        cs,
-		"wallet":        wallet,
-		"last_traffic":  lastTraffic,
-		"last_refund":   lastRefund,
-		"updated_at":    cs.UpdatedAt,
-		"source":        "client-agent-cache",
+		"wallet_in_use":    reserved,
+		"active_user":      activeUser.DemoUser,
+		"users":            demoUsers,
+		"relay_pool":       relayPool,
+		"inbox":            visibleInbox,
+		"inbox_counts":     inboxCounts,
+		"client":           cs,
+		"wallet":           wallet,
+		"last_traffic":     lastTraffic,
+		"last_refund":      lastRefund,
+		"updated_at":       cs.UpdatedAt,
+		"source":           "client-agent-cache",
 	}
 }
 
@@ -3237,8 +3304,8 @@ func (m *Manager) loadTreasuryBytecode(ctx context.Context) (string, error) {
 		}
 		outDir = filepath.Join(m.cfg.RepoRoot, "contracts", outDir)
 	}
-	artifact := filepath.Join(outDir, "DVPNVoucherTreasury.sol", "DVPNVoucherTreasury.json")
-	if _, err := os.Stat(artifact); errors.Is(err, os.ErrNotExist) {
+	artifact := filepath.Join(outDir, "LabTreasury.sol", "LabTreasury.json")
+	{ // refresh the artifact even after a source change
 		forgeBin, ferr := findFoundryBin("forge")
 		if ferr != nil {
 			return "", ferr

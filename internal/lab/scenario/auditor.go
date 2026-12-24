@@ -222,7 +222,7 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		eventCounts = map[string]int{}
 	}
 
-	consSum := cons.AccountsTotal + cons.IssuerReserve + cons.GrantLockedTotal + cons.RelayBalanceTotal
+	consSum := cons.AccountsTotal + cons.IssuerReserve + cons.GrantLockedTotal + cons.RelayBalanceTotal + cons.Staked
 	consDiff := int64(consSum) - int64(cons.TotalDeposited)
 	hasLedger := chainSnap != nil || escrowStatus != nil
 
@@ -260,7 +260,7 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		alerts = append(alerts, AuditorAlert{
 			Code:     "LEDGER_PAUSED",
 			Severity: "warn",
-			Message:  "总控台已暂停全网账本（购券、建链、结算与退款已冻结）",
+			Message:  "已暂停购券、授权与结算。链上到期退款、退出和解锁仍可用",
 		})
 	}
 	if hasLedger && initialSeed > 0 && cons.TotalDeposited > initialSeed {
@@ -268,7 +268,7 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		alerts = append(alerts, AuditorAlert{
 			Code:     "EXTRA_SUPPLY_MINTED",
 			Severity: "warn",
-			Message:  fmt.Sprintf("检测到总控台额外增发虚拟积分 +%d μCR（初始 %d → 当前 %d）", extra, initialSeed, cons.TotalDeposited),
+			Message:  fmt.Sprintf("检测到额外增发虚拟积分 +%d μCR（初始 %d → 当前 %d）", extra, initialSeed, cons.TotalDeposited),
 		})
 	}
 	if overpaidCount > 0 {
