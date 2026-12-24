@@ -159,6 +159,11 @@ func ScopeFilterFor(callerScope string) func(runtimeview.Event) bool {
 		return func(ev runtimeview.Event) bool {
 			return ev.Scope == runtimeview.ScopeClient
 		}
+	case cs == runtimeview.ScopeDest:
+		// Destination / Bob Receiver UI strictly sees ONLY dest-scoped delivery events!
+		return func(ev runtimeview.Event) bool {
+			return ev.Scope == runtimeview.ScopeDest
+		}
 	case strings.HasPrefix(cs, "relay:"):
 		// Each Relay UI strictly sees ONLY its own relay:<id> events!
 		return func(ev runtimeview.Event) bool {

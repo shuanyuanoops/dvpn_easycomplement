@@ -3,14 +3,21 @@ package scenario
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -63,6 +70,7 @@ type DPStartInfraResp struct {
 	EntryAddr  string                     `json:"entry_addr"`
 	GatePort   int                        `json:"gate_port"`
 	HTTPPort   int                        `json:"http_port"`
+	HTTPSPort  int                        `json:"https_port,omitempty"`
 	LeafSHA256 string                     `json:"leaf_sha256"`
 	Hops       []runtimeview.HopSummary   `json:"hops"`
 	Relays     map[string]DPRelayIdentity `json:"relays"`
@@ -71,13 +79,14 @@ type DPStartInfraResp struct {
 
 // DPConnectClientReq dials the 3-hop onion circuit from inside the client netns.
 type DPConnectClientReq struct {
-	RefreshRoute bool   `json:"refresh_route,omitempty"`
-	VouchersPath string `json:"vouchers_path,omitempty"`
-	JournalPath  string `json:"journal_path,omitempty"`
-	FundedOut    string `json:"funded_out,omitempty"`
-	GrantTTLSec  int    `json:"grant_ttl_sec,omitempty"`
-	MaxBytes     uint64 `json:"max_bytes,omitempty"`
-	PricePerByte uint64 `json:"price_per_byte,omitempty"`
+	RefreshRoute   bool   `json:"refresh_route,omitempty"`
+	PayExitForward bool   `json:"pay_exit_forward,omitempty"`
+	VouchersPath   string `json:"vouchers_path,omitempty"`
+	JournalPath    string `json:"journal_path,omitempty"`
+	FundedOut      string `json:"funded_out,omitempty"`
+	GrantTTLSec    int    `json:"grant_ttl_sec,omitempty"`
+	MaxBytes       uint64 `json:"max_bytes,omitempty"`
+	PricePerByte   uint64 `json:"price_per_byte,omitempty"`
 }
 
 // DPConnectClientResp reports verified circuit establishment.
@@ -88,18 +97,42 @@ type DPConnectClientResp struct {
 	LogTail   string                   `json:"log_tail,omitempty"`
 }
 
-// DPTrafficReq triggers a real HTTP request through the client TUN -> 3-hop onion tunnel.
+// DPTrafficReq triggers a real HTTP or HTTPS (TLS 1.3) request through the client TUN -> 3-hop onion tunnel.
 type DPTrafficReq struct {
-	PayloadBytes int `json:"payload_bytes"`
+	PayloadBytes int    `json:"payload_bytes"`
+	Target       string `json:"target,omitempty"`  // ""|"probe" | "news" | "api" | "echo" | "inbox"
+	Message      string `json:"message,omitempty"` // custom message for target="echo"|"inbox"
+	To           string `json:"to,omitempty"`      // recipient user ID for target="inbox" (e.g. "bob", "alice", "public")
+	FromLabel    string `json:"from_label,omitempty"`
+	AppEncrypt   bool   `json:"app_encrypt,omitempty"` // true => end-to-end HTTPS (TLS 1.3) between Alice and Bob
 }
 
-// DPTrafficResp captures real observed HTTP tunnel metrics.
+// DeliveredMessage records a message that genuinely traversed the 3-hop onion
+// tunnel and emerged at the exit-side local target mailroom.
+type DeliveredMessage struct {
+	ID             string `json:"id"`
+	To             string `json:"to"`
+	FromLabel      string `json:"from_label"`
+	Body           string `json:"body"`
+	ReplyBody      string `json:"reply_body,omitempty"`
+	ObservedRemote string `json:"observed_remote"`
+	ReceivedAt     string `json:"received_at"`
+	SizeBytes      int    `json:"size_bytes"`
+	Encrypted      bool   `json:"encrypted,omitempty"`
+	TLSInfo        string `json:"tls_info,omitempty"`
+}
+
+// DPTrafficResp captures real observed HTTP/HTTPS tunnel metrics.
 type DPTrafficResp struct {
 	StartedUS    int64  `json:"started_us"`
 	OK           bool   `json:"ok"`
+	Target       string `json:"target,omitempty"`
+	Encrypted    bool   `json:"encrypted,omitempty"`
+	TLSInfo      string `json:"tls_info,omitempty"`
 	HTTPStatus   int    `json:"http_status"`
 	BodyBytes    int    `json:"body_bytes"`
 	BodyPrefix   string `json:"body_prefix"`
+	ResponseText string `json:"response_text,omitempty"`
 	PayloadBytes int    `json:"payload_bytes"`
 	HeadersUS    int64  `json:"headers_us"`
 	TotalUS      int64  `json:"total_us"`
@@ -136,7 +169,13 @@ type dpAgent struct {
 	procOrder    []string
 	clientNSPID  int
 	httpSrv      *http.Server
+	httpsSrv     *http.Server
+	targetCAPath string
 	escrowBridge io.Closer
+	inboxMu      sync.Mutex
+	inboxSeq     int
+	inboxMsgs    []DeliveredMessage
+	destReply    string
 	infraReq     DPStartInfraReq
 	asToken      string
 	leafSHA      string
@@ -144,6 +183,7 @@ type dpAgent struct {
 	entryAddr    string
 	gatePort     int
 	httpPort     int
+	httpsPort    int
 	hops         []runtimeview.HopSummary
 	relayIDs     map[string]DPRelayIdentity
 	infraReady   bool
@@ -176,6 +216,8 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 		relayIDs:     make(map[string]DPRelayIdentity),
 		gatePort:     17643,
 		httpPort:     18981,
+		httpsPort:    18982,
+		destReply:    "收到！",
 		shutdownDone: make(chan struct{}),
 	}
 
@@ -204,6 +246,8 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 	mux.HandleFunc("/disconnect-client", ag.authWrap(ag.handleDisconnectClient))
 	mux.HandleFunc("/flush-receipts", ag.authWrap(ag.handleFlushReceipts))
 	mux.HandleFunc("/send-traffic", ag.authWrap(ag.handleSendTraffic))
+	mux.HandleFunc("/inbox", ag.authWrap(ag.handleInboxList))
+	mux.HandleFunc("/dest-reply", ag.authWrap(ag.handleDestReply))
 	mux.HandleFunc("/status", ag.authWrap(ag.handleStatus))
 	mux.HandleFunc("/shutdown", ag.authWrap(ag.handleShutdown))
 
@@ -241,7 +285,28 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 // RunHTTPProbe performs a direct (no-proxy) HTTP GET and prints a JSON DPTrafficResp.
 // Invoked inside client netns via nsenter so traffic traverses real TUN -> 3-hop onion!
 func RunHTTPProbe(targetURL string, timeout time.Duration) error {
-	out, err := probeHTTP(targetURL, timeout)
+	return RunHTTPProbeTarget(targetURL, "probe", timeout)
+}
+
+// RunHTTPProbeTarget performs a direct (no-proxy) HTTP GET against a selected
+// exit-side local target service ("probe", "news", "api", "echo", or "inbox").
+func RunHTTPProbeTarget(targetURL, target string, timeout time.Duration) error {
+	return RunHTTPProbeTargetWithCA(targetURL, target, "", timeout)
+}
+
+// RunHTTPProbeTargetWithCA performs a direct (no-proxy) HTTP or TLS 1.3 HTTPS GET
+// (verifying server certificates against caPath when non-empty) and writes JSON DPTrafficResp.
+func RunHTTPProbeTargetWithCA(targetURL, target, caPath string, timeout time.Duration) error {
+	var (
+		out DPTrafficResp
+		err error
+	)
+	if target == "" || target == "probe" {
+		out, err = probeHTTPWithCA(targetURL, caPath, timeout)
+		out.Target = "probe"
+	} else {
+		out, err = probeTargetHTTPWithCA(targetURL, target, caPath, timeout)
+	}
 	if err != nil {
 		out.Error = err.Error()
 	}
@@ -251,12 +316,94 @@ func RunHTTPProbe(targetURL string, timeout time.Duration) error {
 	return err
 }
 
+func newProbeTransport(caPath string) (*http.Transport, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	if strings.TrimSpace(caPath) != "" {
+		pemRaw, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read target CA %s: %w", caPath, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemRaw) {
+			return nil, fmt.Errorf("invalid PEM in target CA %s", caPath)
+		}
+		tr.TLSClientConfig = &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS13,
+			ServerName: "10.97.0.1",
+		}
+	}
+	return tr, nil
+}
+
+func formatTLSState(cs *tls.ConnectionState) (bool, string) {
+	if cs == nil {
+		return false, "明文 HTTP"
+	}
+	ver := "TLS"
+	if cs.Version == tls.VersionTLS13 {
+		ver = "TLS 1.3"
+	}
+	return true, fmt.Sprintf("%s · %s", ver, tls.CipherSuiteName(cs.CipherSuite))
+}
+
+func probeTargetHTTP(targetURL, target string, timeout time.Duration) (DPTrafficResp, error) {
+	return probeTargetHTTPWithCA(targetURL, target, "", timeout)
+}
+
+func probeTargetHTTPWithCA(targetURL, target, caPath string, timeout time.Duration) (DPTrafficResp, error) {
+	out := DPTrafficResp{TargetURL: targetURL, Target: target}
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	tr, err := newProbeTransport(caPath)
+	if err != nil {
+		return out, err
+	}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	start := time.Now()
+	out.StartedUS = start.UnixMicro()
+	resp, err := cli.Get(targetURL)
+	if err != nil {
+		out.TotalUS = time.Since(start).Microseconds()
+		return out, err
+	}
+	out.HeadersUS = time.Since(start).Microseconds()
+	defer resp.Body.Close()
+	out.Encrypted, out.TLSInfo = formatTLSState(resp.TLS)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	out.TotalUS = time.Since(start).Microseconds()
+	out.LatencyMS = out.TotalUS / 1000
+	out.HTTPStatus = resp.StatusCode
+	out.BodyBytes = len(body)
+	if err != nil {
+		return out, err
+	}
+	if resp.StatusCode != http.StatusOK || len(body) == 0 {
+		return out, fmt.Errorf("unexpected HTTP %d from target %s (%d B)", resp.StatusCode, target, len(body))
+	}
+	preview := string(body)
+	if len(preview) > 512 {
+		preview = preview[:512] + "…"
+	}
+	out.BodyPrefix = string(body[:min(48, len(body))])
+	out.ResponseText = runtimeview.SanitizeString(preview)
+	out.OK = true
+	return out, nil
+}
+
 func probeBody(n int) []byte {
 	const pattern = "0123456789abcdef"
 	return []byte("SCHEME-A-BLIND-VOUCHER-ESCROW-OK:" + strings.Repeat(pattern, (n+15)/16)[:n] + "\n")
 }
 
 func probeHTTP(targetURL string, timeout time.Duration) (DPTrafficResp, error) {
+	return probeHTTPWithCA(targetURL, "", timeout)
+}
+
+func probeHTTPWithCA(targetURL, caPath string, timeout time.Duration) (DPTrafficResp, error) {
 	out := DPTrafficResp{TargetURL: targetURL}
 	u, err := url.Parse(targetURL)
 	if err != nil {
@@ -271,8 +418,10 @@ func probeHTTP(targetURL string, timeout time.Duration) (DPTrafficResp, error) {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
+	tr, err := newProbeTransport(caPath)
+	if err != nil {
+		return out, err
+	}
 	defer tr.CloseIdleConnections()
 	cli := &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	start := time.Now()
@@ -284,6 +433,7 @@ func probeHTTP(targetURL string, timeout time.Duration) (DPTrafficResp, error) {
 	}
 	out.HeadersUS = time.Since(start).Microseconds()
 	defer resp.Body.Close()
+	out.Encrypted, out.TLSInfo = formatTLSState(resp.TLS)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(expected)+1)))
 	out.TotalUS = time.Since(start).Microseconds()
 	out.LatencyMS = out.TotalUS / 1000
@@ -679,7 +829,8 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 	}
 	time.Sleep(350 * time.Millisecond)
 
-	// 5. Private init for 3 relays + 2 clients, committee-signed directory, private route assignment.
+	// 5. Private init for 5 AS-diverse relays + 2 clients, committee-signed directory,
+	//    and private 3-of-5 AS-diverse route assignment.
 	mlBin := filepath.Join(a.binDir, "matrixlab")
 	relaySpecs := []struct {
 		label, addr, asName, opID, tier, stake string
@@ -687,6 +838,8 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		{"relay-1", "10.202.0.1:18401", "AS1", "op-1", "standard", "2000"},
 		{"relay-2", "10.202.0.1:18402", "AS2", "op-2", "standard", "2000"},
 		{"relay-3", "10.202.0.1:18403", "AS3", "op-3", "high_assurance", "3000"},
+		{"relay-4", "10.202.0.1:18404", "AS4", "op-4", "standard", "2500"},
+		{"relay-5", "10.202.0.1:18405", "AS5", "op-5", "high_assurance", "3500"},
 	}
 	for _, rs := range relaySpecs {
 		if _, err := a.runCmd(mlBin, "init", "-private", "-label", rs.label, "-kind", "relay",
@@ -729,7 +882,7 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 	dirPath := filepath.Join(workDir, "directory.json")
 	if _, err := a.runCmd(mlBin, "sign-directory", "-dir", workDir, "-dkg", dkgFile,
 		"-as0", "http://127.0.0.1:17680", "-as1", "http://127.0.0.1:17681", "-as-token", a.asToken,
-		"-epoch", "1", "-ttl", "30m", "-dht", "127.0.0.1:19601", "-out", dirPath); err != nil {
+		"-epoch", "1", "-ttl", "24h", "-dht", "127.0.0.1:19601", "-out", dirPath); err != nil {
 		writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -758,6 +911,7 @@ func (a *dpAgent) handleStartInfra(w http.ResponseWriter, r *http.Request) {
 		EntryAddr:  a.entryAddr,
 		GatePort:   a.gatePort,
 		HTTPPort:   a.httpPort,
+		HTTPSPort:  a.httpsPort,
 		LeafSHA256: a.leafSHA,
 		Hops:       a.hops,
 		Relays:     a.relayIDs,
@@ -773,6 +927,7 @@ func (a *dpAgent) assignAndFetchRoute() error {
 	routePath := filepath.Join(workDir, "route-client-1.json")
 
 	if _, err := a.runCmd(mlBin, "assign-private", "-dir", workDir, "-dkg", dkgFile, "-directory", dirPath,
+		"-ticket-ttl", "24h",
 		"-dht", "127.0.0.1:19601", "-as0", "http://127.0.0.1:17680", "-as1", "http://127.0.0.1:17681", "-as-token", a.asToken); err != nil {
 		return err
 	}
@@ -792,7 +947,16 @@ func (a *dpAgent) assignAndFetchRoute() error {
 		return err
 	}
 	a.entryAddr = bundle.Hops[0].Addr
-	a.hops = runtimeview.SummarizeRouteHops(&bundle)
+	hops := runtimeview.SummarizeRouteHops(&bundle)
+	for i := range hops {
+		for id, ident := range a.relayIDs {
+			if ident.ListenAddr == hops[i].Addr {
+				hops[i].RelayID = id
+				break
+			}
+		}
+	}
+	a.hops = hops
 	return nil
 }
 
@@ -819,6 +983,7 @@ func (a *dpAgent) startMatrixGate() error {
 			"-cert", filepath.Join(vcaDir, "leaf.pem"),
 			"-key", filepath.Join(vcaDir, "leaf-key.pem"),
 			"-tls-name", "dvpn.local", "-ech", "-ech-out", echPath,
+			"-idle-timeout", "24h",
 		}, nil, listenAddr, logPath); err != nil {
 		return err
 	}
@@ -834,10 +999,83 @@ func (a *dpAgent) startMatrixGate() error {
 	return errors.New("matrixgate did not become ready")
 }
 
+// generateTargetTLS creates an isolated P-256 Root CA and leaf certificate for
+// the local Bob/destination target service (10.97.0.1 / bob.dvpn.local) so
+// Alice and Bob can negotiate real end-to-end TLS 1.3 inside the 3-hop tunnel.
+func generateTargetTLS(dir string) (caPath string, leafCert tls.Certificate, err error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", tls.Certificate{}, err
+	}
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "dVPN Local Target Root CA"},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath = filepath.Join(dir, "target-ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		return "", tls.Certificate{}, err
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "bob.dvpn.local"},
+		NotBefore:    now.Add(-5 * time.Minute),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("10.97.0.1"), net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"bob.dvpn.local", "dest.dvpn.local", "localhost"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caTmpl, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	leafCert, err = tls.X509KeyPair(leafPEM, keyPEM)
+	if err != nil {
+		return "", tls.Certificate{}, err
+	}
+	return caPath, leafCert, nil
+}
+
 func (a *dpAgent) startHTTPTarget() error {
 	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", a.httpPort))
 	if err != nil {
 		return fmt.Errorf("listen http target: %w", err)
+	}
+	httpsLn, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", a.httpsPort))
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("listen https target: %w", err)
+	}
+	caPath, leafCert, err := generateTargetTLS(filepath.Join(a.runDir, "work", "target-tls"))
+	if err != nil {
+		_ = ln.Close()
+		_ = httpsLn.Close()
+		return fmt.Errorf("generate target TLS cert: %w", err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -867,15 +1105,123 @@ func (a *dpAgent) startHTTPTarget() error {
 		}
 		_, _ = w.Write(body)
 	})
+	mux.HandleFunc("/site/news", func(w http.ResponseWriter, r *http.Request) {
+		enc, tlsDesc := formatTLSState(r.TLS)
+		port := a.httpPort
+		if enc {
+			port = a.httpsPort
+		}
+		body := fmt.Sprintf(
+			"【dVPN 本地模拟资讯站 · 出口直达验证】\n"+
+				"服务地址: 10.97.0.1:%d/site/news · 应用层协议: %s\n"+
+				"服务器时间: %s\n"+
+				"来访隧道 IP: %s（出口仅可见虚拟内网 IP，不可见买家账号与盲券来源）\n"+
+				"内容摘要: 本请求已真实穿过 TLS 1.3 + ECH 网关与 3 跳洋葱加密中继链路，按实际加密帧字节生成双签收据。\n",
+			port, tlsDesc, time.Now().UTC().Format("2006-01-02 15:04:05 UTC"), r.RemoteAddr,
+		)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	})
+	mux.HandleFunc("/site/api", func(w http.ResponseWriter, r *http.Request) {
+		enc, tlsDesc := formatTLSState(r.TLS)
+		note := "明文 HTTP：出口可观测未加密请求内容，但仍无法关联用户账本身份"
+		if enc {
+			note = "端到端 HTTPS (TLS 1.3)：出口节点仅见 TLS 1.3 密文记录，无法解密正文，且无法关联账本身份"
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"service":                 "dvpn-exit-privacy-api",
+			"server_time_utc":         time.Now().UTC().Format(time.RFC3339),
+			"observed_tunnel_remote":  r.RemoteAddr,
+			"app_layer_encrypted":     enc,
+			"tls_info":                tlsDesc,
+			"sees_buyer_account":      false,
+			"sees_voucher_nullifier":  false,
+			"sees_previous_hops":      false,
+			"note":                    note,
+		})
+	})
+	mux.HandleFunc("/site/echo", func(w http.ResponseWriter, r *http.Request) {
+		msg := strings.TrimSpace(r.URL.Query().Get("msg"))
+		if msg == "" {
+			msg = "Hello dVPN 3-Hop Onion!"
+		}
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		_, tlsDesc := formatTLSState(r.TLS)
+		body := fmt.Sprintf("【出口目标服务回显 · %s】已收到经三跳洋葱隧道传来的消息：\n「%s」\n来访隧道地址：%s · 时间：%s",
+			tlsDesc, msg, r.RemoteAddr, time.Now().UTC().Format("15:04:05 UTC"))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	})
+	mux.HandleFunc("/site/inbox/send", func(w http.ResponseWriter, r *http.Request) {
+		to := normalizeInboxTarget(r.URL.Query().Get("to"))
+		fromLabel := strings.TrimSpace(r.URL.Query().Get("from"))
+		if fromLabel == "" {
+			fromLabel = "匿名发件人"
+		}
+		if len(fromLabel) > 32 {
+			fromLabel = fromLabel[:32]
+		}
+		msg := strings.TrimSpace(r.URL.Query().Get("msg"))
+		if msg == "" {
+			http.Error(w, "message required", http.StatusBadRequest)
+			return
+		}
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		enc, tlsDesc := formatTLSState(r.TLS)
+		a.inboxMu.Lock()
+		a.inboxSeq++
+		replyBody := strings.TrimSpace(a.destReply)
+		if replyBody == "" {
+			replyBody = "收到！"
+		}
+		dm := DeliveredMessage{
+			ID:             fmt.Sprintf("msg-%d", a.inboxSeq),
+			To:             to,
+			FromLabel:      runtimeview.SanitizeString(fromLabel),
+			Body:           runtimeview.SanitizeString(msg),
+			ReplyBody:      runtimeview.SanitizeString(replyBody),
+			ObservedRemote: r.RemoteAddr,
+			ReceivedAt:     time.Now().UTC().Format("15:04:05"),
+			SizeBytes:      len(msg),
+			Encrypted:      enc,
+			TLSInfo:        tlsDesc,
+		}
+		a.inboxMsgs = append(a.inboxMsgs, dm)
+		if len(a.inboxMsgs) > 100 {
+			a.inboxMsgs = a.inboxMsgs[len(a.inboxMsgs)-100:]
+		}
+		a.inboxMu.Unlock()
+
+		respText := dm.ReplyBody
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respText))
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	httpsSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	tlsLn := tls.NewListener(httpsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{leafCert},
+	})
 	a.mu.Lock()
 	a.httpSrv = srv
+	a.httpsSrv = httpsSrv
+	a.targetCAPath = caPath
 	a.mu.Unlock()
 	go func() { _ = srv.Serve(ln) }()
+	go func() { _ = httpsSrv.Serve(tlsLn) }()
 	return nil
 }
 
@@ -891,15 +1237,17 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 	relayDir := filepath.Join(a.runDir, "relays", relayID)
 	_ = os.MkdirAll(relayDir, 0o700)
 
+	priceStr := strconv.FormatUint(a.infraReq.Transfer.effectivePrice(), 10)
 	args := []string{
 		"onion-relay",
 		"-priv", filepath.Join(relayDir, "priv-"+relayID+".json"),
 		"-dkg", filepath.Join(workDir, "dkg.json"),
 		"-tun", "-lab-exit-tun", "-tun-name", "dvpn-sa", "-tun-ip", "10.97.0.1/24", "-mtu", "800",
 		"-padding-mode", a.infraReq.PaddingMode, "-frame", "1200",
+		"-idle-timeout", "24h",
 		"-replay-log", filepath.Join(relayDir, "replay.jsonl"),
 		"-meter", "-directory", filepath.Join(workDir, "directory.json"),
-		"-meter-price", "3", "-meter-ack-interval", "2400",
+		"-meter-price", priceStr, "-meter-ack-interval", "2400",
 		"-grants-out", filepath.Join(relayDir, "grants.json"),
 		"-receipts-out", filepath.Join(relayDir, "receipts.json"),
 		"-receipt-wal", filepath.Join(relayDir, "receipts.wal.jsonl"),
@@ -944,7 +1292,7 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 }
 
 func (a *dpAgent) handleStartRelays(w http.ResponseWriter, _ *http.Request) {
-	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
+	for _, rid := range DefaultRelayIDs {
 		if err := a.startOneRelay(rid); err != nil {
 			writeDPJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1017,7 +1365,7 @@ func (a *dpAgent) handleConnectClient(w http.ResponseWriter, r *http.Request) {
 
 	grantTTL := req.GrantTTLSec
 	if grantTTL <= 0 {
-		grantTTL = 120
+		grantTTL = 86400
 	}
 	maxBytes := req.MaxBytes
 	if maxBytes == 0 {
@@ -1048,6 +1396,9 @@ func (a *dpAgent) handleConnectClient(w http.ResponseWriter, r *http.Request) {
 	args = a.infraReq.Transfer.meterArgs(args)
 	if a.infraReq.RequireEscrow {
 		args = append(args, "-require-escrow", "-auto-renew")
+		if req.PayExitForward {
+			args = append(args, "-pay-exit-forward")
+		}
 		if a.infraReq.Transfer.streaming() {
 			args = append(args, "-stream-stats", filepath.Join(clientDir, "stream-stats.json"))
 		}
@@ -1162,7 +1513,7 @@ func (a *dpAgent) handleDisconnectClient(w http.ResponseWriter, _ *http.Request)
 	}
 	// Also flush relays so their saved receipts reflect the closed circuit.
 	time.Sleep(250 * time.Millisecond)
-	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
+	for _, rid := range DefaultRelayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -1178,7 +1529,7 @@ func (a *dpAgent) handleDisconnectClient(w http.ResponseWriter, _ *http.Request)
 func (a *dpAgent) handleFlushReceipts(w http.ResponseWriter, _ *http.Request) {
 	a.signalProc("onion-client", syscall.SIGUSR1)
 	time.Sleep(260 * time.Millisecond)
-	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
+	for _, rid := range DefaultRelayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(180 * time.Millisecond)
@@ -1187,8 +1538,31 @@ func (a *dpAgent) handleFlushReceipts(w http.ResponseWriter, _ *http.Request) {
 
 func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 	var req DPTrafficReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || req.PayloadBytes < 64 || req.PayloadBytes > 256*1024 {
-		writeDPJSON(w, 400, DPTrafficResp{Error: "invalid payload size"})
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeDPJSON(w, 400, DPTrafficResp{Error: "invalid traffic request"})
+		return
+	}
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if target == "" {
+		target = "probe"
+	}
+	switch target {
+	case "probe":
+		if req.PayloadBytes < 64 || req.PayloadBytes > 256*1024 {
+			writeDPJSON(w, 400, DPTrafficResp{Error: "invalid payload size"})
+			return
+		}
+	case "news", "api", "echo", "inbox":
+		if len(req.Message) > 256 {
+			writeDPJSON(w, 400, DPTrafficResp{Error: "消息内容不能超过 256 字节"})
+			return
+		}
+		if target == "inbox" && strings.TrimSpace(req.Message) == "" {
+			writeDPJSON(w, 400, DPTrafficResp{Error: "请输入要发送的消息内容"})
+			return
+		}
+	default:
+		writeDPJSON(w, 400, DPTrafficResp{Error: "unsupported local target service"})
 		return
 	}
 	if !a.isProcAlive("onion-client") {
@@ -1200,8 +1574,33 @@ func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 	_, _ = a.runCmd("nsenter", "-t", strconv.Itoa(a.clientNSPID), "-n", "ping", "-c", "1", "-W", "1", "10.97.0.1")
 	time.Sleep(150 * time.Millisecond)
 
-	targetURL := fmt.Sprintf("http://10.97.0.1:%d/?bytes=%d", a.httpPort, req.PayloadBytes)
-	cmd := exec.CommandContext(r.Context(), "nsenter", "-t", strconv.Itoa(a.clientNSPID), "-n", a.selfBin, "http-probe", "-url", targetURL)
+	scheme := "http"
+	port := a.httpPort
+	if req.AppEncrypt {
+		scheme = "https"
+		port = a.httpsPort
+	}
+	var targetURL string
+	switch target {
+	case "probe":
+		targetURL = fmt.Sprintf("%s://10.97.0.1:%d/?bytes=%d", scheme, port, req.PayloadBytes)
+	case "news":
+		targetURL = fmt.Sprintf("%s://10.97.0.1:%d/site/news", scheme, port)
+	case "api":
+		targetURL = fmt.Sprintf("%s://10.97.0.1:%d/site/api", scheme, port)
+	case "echo":
+		targetURL = fmt.Sprintf("%s://10.97.0.1:%d/site/echo?msg=%s", scheme, port, url.QueryEscape(strings.TrimSpace(req.Message)))
+	case "inbox":
+		to := normalizeInboxTarget(req.To)
+		fromLabel := strings.TrimSpace(req.FromLabel)
+		targetURL = fmt.Sprintf("%s://10.97.0.1:%d/site/inbox/send?to=%s&from=%s&msg=%s",
+			scheme, port, url.QueryEscape(to), url.QueryEscape(fromLabel), url.QueryEscape(strings.TrimSpace(req.Message)))
+	}
+	probeArgs := []string{"-t", strconv.Itoa(a.clientNSPID), "-n", a.selfBin, "http-probe", "-target", target, "-url", targetURL}
+	if req.AppEncrypt && a.targetCAPath != "" {
+		probeArgs = append(probeArgs, "-ca", a.targetCAPath)
+	}
+	cmd := exec.CommandContext(r.Context(), "nsenter", probeArgs...)
 	cmd.Env = cleanProxyEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	var resp DPTrafficResp
@@ -1212,15 +1611,61 @@ func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 	// Flush receipts down the 3-hop chain so UI immediately sees updated dual-signed receipts!
 	a.signalProc("onion-client", syscall.SIGUSR1)
 	time.Sleep(240 * time.Millisecond)
-	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
+	for _, rid := range DefaultRelayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(160 * time.Millisecond)
-	if err != nil || !resp.OK || resp.PayloadBytes != req.PayloadBytes || resp.BodyBytes != len(probeBody(req.PayloadBytes)) {
+	if target == "probe" {
+		if err != nil || !resp.OK || resp.PayloadBytes != req.PayloadBytes || resp.BodyBytes != len(probeBody(req.PayloadBytes)) {
+			writeDPJSON(w, http.StatusBadGateway, resp)
+			return
+		}
+	} else if err != nil || !resp.OK || resp.HTTPStatus != http.StatusOK || resp.BodyBytes == 0 {
 		writeDPJSON(w, http.StatusBadGateway, resp)
 		return
 	}
 	writeDPJSON(w, http.StatusOK, resp)
+}
+
+func normalizeInboxTarget(raw string) string {
+	s := normalizeUserSlug(raw)
+	if s == "" {
+		return "public"
+	}
+	return s
+}
+
+func (a *dpAgent) handleInboxList(w http.ResponseWriter, _ *http.Request) {
+	a.inboxMu.Lock()
+	cp := append([]DeliveredMessage(nil), a.inboxMsgs...)
+	rep := a.destReply
+	a.inboxMu.Unlock()
+	writeDPJSON(w, http.StatusOK, map[string]any{"ok": true, "messages": cp, "auto_reply": rep})
+}
+
+func (a *dpAgent) handleDestReply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reply string `json:"reply"`
+		Clear bool   `json:"clear"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeDPJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request"})
+		return
+	}
+	a.inboxMu.Lock()
+	if req.Clear {
+		a.inboxMsgs = nil
+	}
+	if s := strings.TrimSpace(req.Reply); s != "" {
+		if len(s) > 200 {
+			s = s[:200]
+		}
+		a.destReply = runtimeview.SanitizeString(s)
+	}
+	rep := a.destReply
+	cp := append([]DeliveredMessage(nil), a.inboxMsgs...)
+	a.inboxMu.Unlock()
+	writeDPJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_reply": rep, "messages": cp})
 }
 
 func (a *dpAgent) shutdownAll() {
@@ -1230,19 +1675,26 @@ func (a *dpAgent) shutdownAll() {
 	a.closing = true
 	// Strict reverse-tier shutdown: client -> relays -> gate/http -> infra -> bridge.
 	a.stopProc("onion-client", 5*time.Second)
-	for _, rid := range []string{"relay-1", "relay-2", "relay-3"} {
+	for _, rid := range DefaultRelayIDs {
 		a.stopProc(rid, 4*time.Second)
 	}
 	a.mu.Lock()
 	hs := a.httpSrv
+	hss := a.httpsSrv
 	br := a.escrowBridge
 	a.httpSrv = nil
+	a.httpsSrv = nil
 	a.escrowBridge = nil
 	names := append([]string(nil), a.procOrder...)
 	a.mu.Unlock()
 	if hs != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = hs.Shutdown(ctx)
+		cancel()
+	}
+	if hss != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = hss.Shutdown(ctx)
 		cancel()
 	}
 	for i := len(names) - 1; i >= 0; i-- {

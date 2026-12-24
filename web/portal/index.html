@@ -3,56 +3,82 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>dVPN-sim 本地测试与演示入口</title>
+  <title>dVPN-sim</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <span class="brand">dVPN-sim 本地联合测试台</span>
-      <span class="role-tag">Portal</span>
+      <span class="brand"><span class="brand-dot"></span>dVPN-sim</span>
     </div>
     <div class="topbar-right">
-      <span class="env-badge">本地模拟 / Test Only · 仅监听 127.0.0.1</span>
+      <span class="env-badge">本地演示</span>
     </div>
   </header>
 
   <main class="container">
-    <div class="notice warn">
-      <strong>安全与隐私边界说明：</strong>
-      本界面仅用于本机课程演示与联调测试。Client UI、三个 Relay UI 与 Lab Console 分别运行在独立的角色作用域与服务端鉴权边界下；
-      浏览器不持有任何 Buyer/VVA/Admin/Relay 私钥或盲化随机数；EVM 模式使用本地 Anvil (ChainID 31337) 虚拟积分，不涉及真实资金或公共测试网。
-    </div>
-
     <div class="portal-grid">
       <a class="portal-card" href="/lab" target="_blank" rel="noopener">
-        <div class="controls" style="margin-bottom:8px;"><span class="pill warn">Lab Console / Operator</span></div>
-        <h3>1. Lab Console（测试编排与账本控制台）</h3>
-        <p>创建隔离运行目录、一键启停 Profile（含 Anvil 31337 / 本地 Escrow / 3 跳 TUN）、发放测试积分、检查资金守恒与运行完整 E2E 报告。</p>
+        <div><span class="pill warn">总控</span></div>
+        <h3>总控台</h3>
+        <p>启停环境 · 发积分 · 资金守恒</p>
+        <div class="portal-card-cta">打开 →</div>
+      </a>
+
+      <a class="portal-card" href="/auditor" target="_blank" rel="noopener">
+        <div><span class="pill ok">监督方</span></div>
+        <h3>独立监督方</h3>
+        <p>链上直查 · 盯防总控 · 五节点对账</p>
+        <div class="portal-card-cta">打开 →</div>
       </a>
 
       <a class="portal-card" href="/client" target="_blank" rel="noopener">
-        <div class="controls" style="margin-bottom:8px;"><span class="pill ok">Client UI</span></div>
-        <h3>2. Client UI（客户端视角）</h3>
-        <p>查看 3 跳 PFS 线路与 TLS 1.3+ECH 连接、管理本地盲券钱包（RFC 9474 购买/恢复）、发起真实 HTTP 流量、查看 Grant 与退款。</p>
+        <div><span class="pill ok">客户端</span></div>
+        <h3>Alice</h3>
+        <p>买盲券 · 建三跳 · 发消息</p>
+        <div class="portal-card-cta">打开 →</div>
+      </a>
+
+      <a class="portal-card" href="/dest" target="_blank" rel="noopener">
+        <div><span class="pill ok">对端客户</span></div>
+        <h3>Bob</h3>
+        <p>实时收消息 · 自定义回复</p>
+        <div class="portal-card-cta">打开 →</div>
       </a>
 
       <a class="portal-card" href="/relay/relay-1" target="_blank" rel="noopener">
-        <div class="controls" style="margin-bottom:8px;"><span class="pill">Relay 1 (隔离节点)</span></div>
-        <h3>3a. Relay-1 UI（中继节点 1）</h3>
-        <p>仅查看 relay-1 自身动态角色（由 HopTicket 决定）、转发计量、Grant/Receipt 与自身链上/账本结算收入，与其余节点严格隔离。</p>
+        <div><span class="pill info">AS1</span></div>
+        <h3>中继节点 1</h3>
+        <p>过境密文 · 收据结算</p>
+        <div class="portal-card-cta">打开 →</div>
       </a>
 
       <a class="portal-card" href="/relay/relay-2" target="_blank" rel="noopener">
-        <div class="controls" style="margin-bottom:8px;"><span class="pill">Relay 2 (隔离节点)</span></div>
-        <h3>3b. Relay-2 UI（中继节点 2）</h3>
-        <p>仅查看 relay-2 自身运行状态、双签 Receipt 批次与自身结算收益，看不到买家身份、Client 钱包或其他 Relay 的私有数据。</p>
+        <div><span class="pill info">AS2</span></div>
+        <h3>中继节点 2</h3>
+        <p>过境密文 · 收据结算</p>
+        <div class="portal-card-cta">打开 →</div>
       </a>
 
       <a class="portal-card" href="/relay/relay-3" target="_blank" rel="noopener">
-        <div class="controls" style="margin-bottom:8px;"><span class="pill">Relay 3 (隔离节点)</span></div>
-        <h3>3c. Relay-3 UI（中继节点 3）</h3>
-        <p>仅查看 relay-3 自身转发量、安全拒收计数、Grant 配额与一键结算（含二次点击幂等验证）。</p>
+        <div><span class="pill info">AS3</span></div>
+        <h3>中继节点 3</h3>
+        <p>过境密文 · 收据结算</p>
+        <div class="portal-card-cta">打开 →</div>
+      </a>
+
+      <a class="portal-card" href="/relay/relay-4" target="_blank" rel="noopener">
+        <div><span class="pill info">AS4</span></div>
+        <h3>中继节点 4</h3>
+        <p>过境密文 · 收据结算</p>
+        <div class="portal-card-cta">打开 →</div>
+      </a>
+
+      <a class="portal-card" href="/relay/relay-5" target="_blank" rel="noopener">
+        <div><span class="pill info">AS5</span></div>
+        <h3>中继节点 5</h3>
+        <p>过境密文 · 收据结算</p>
+        <div class="portal-card-cta">打开 →</div>
       </a>
     </div>
   </main>

@@ -5,13 +5,22 @@
   let csrfToken = "";
   let currentScope = "";
   let activeRunID = "";
-  let sseConn = null;
+  let syncCleanup = null;
   let toastTimer = null;
+  const syncChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("dvpn-sim-ui-sync") : null;
+
+  function notifyOtherTabs() {
+    if (!syncChannel) return;
+    try { syncChannel.postMessage({ t: Date.now() }); } catch (_) {}
+  }
 
   window.addEventListener("beforeunload", function () {
     csrfToken = "";
-    if (sseConn) {
-      try { sseConn.close(); } catch (_) {}
+    if (syncCleanup) {
+      try { syncCleanup(); } catch (_) {}
+    }
+    if (syncChannel) {
+      try { syncChannel.close(); } catch (_) {}
     }
   });
 
@@ -33,16 +42,80 @@
     return s.slice(0, n) + "…" + s.slice(-4);
   }
 
+  function fmtNum(v) {
+    if (v === null || v === undefined || v === "" || isNaN(Number(v))) return "-";
+    return Number(v).toLocaleString("en-US");
+  }
+
+  // Human-scale virtual credit display: 1 CR = 1,000,000 uCR (ledger integer micro-credits).
+  function fmtCredits(v) {
+    if (v === null || v === undefined || v === "" || isNaN(Number(v))) return "-";
+    const n = Number(v);
+    const cr = n / 1000000;
+    if (n === 0) return "0 CR";
+    if (cr >= 10) return cr.toFixed(2) + " CR";
+    if (cr >= 0.01) return cr.toFixed(3).replace(/0+$/, "").replace(/\.$/, "") + " CR";
+    return cr.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") + " CR";
+  }
+
+  function fmtCreditsDetail(v) {
+    if (v === null || v === undefined || v === "" || isNaN(Number(v))) return "-";
+    return fmtCredits(v) + " (" + fmtNum(v) + "\u00A0μCR)";
+  }
+
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (!isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
   function fmtTime(iso) {
     if (!iso) return "未知";
     const d = new Date(iso);
     if (isNaN(d.getTime())) return String(iso);
     const diff = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
     const clock = d.toLocaleTimeString();
-    if (diff < 3) return clock + " (刚刚更新)";
-    if (diff < 60) return clock + " (" + diff + "s 前)";
-    return clock + " (" + Math.round(diff / 60) + "m 前)";
+    if (diff < 3) return clock + " · 刚刚";
+    if (diff < 60) return clock + " · " + diff + "s 前";
+    return clock + " · " + Math.round(diff / 60) + "m 前";
   }
+
+  const STATE_LABELS = {
+    RUNNING: "运行中",
+    ESTABLISHED: "已连通",
+    DISCONNECTED: "未连接",
+    VERIFIED: "已核验",
+    CONFIRMED: "已确认",
+    CONFIRMED_LOCAL: "已确认",
+    ACTIVE: "生效中",
+    PASS: "通过",
+    TRUE: "守恒通过",
+    STARTING: "启动中",
+    CONNECTING: "连接中",
+    STOPPING: "停止中",
+    STOPPED: "已停止",
+    IDLE: "待启动",
+    PENDING: "待确认",
+    BROADCAST: "已广播",
+    STALE: "缓存快照",
+    UNVERIFIED: "待核验",
+    UNAVAILABLE: "未启用",
+    UNKNOWN: "未知",
+    DEGRADED: "降级",
+    RETIRED: "已退役",
+    CREATED: "已就绪",
+    EXPIRED: "已过期",
+    LOCAL: "本地",
+    FAILED: "失败",
+    REVERTED: "已回滚",
+    REVOKED: "已吊销",
+    FAIL: "未通过",
+    FALSE: "异常",
+    PAUSED: "已暂停",
+    "N/A": "未启用",
+  };
 
   function statePill(state) {
     const s = String(state || "UNKNOWN").toUpperCase();
@@ -54,7 +127,19 @@
     } else if (["FAILED", "REVERTED", "REVOKED", "FAIL", "FALSE", "PAUSED"].includes(s)) {
       cls = "err";
     }
-    return '<span class="pill ' + cls + '">' + esc(s) + "</span>";
+    const label = STATE_LABELS[s] || s;
+    return '<span class="pill ' + cls + '" title="' + esc(s) + '">' + esc(label) + "</span>";
+  }
+
+  const ROLE_LABELS = {
+    ENTRY: "入口节点",
+    MIDDLE: "中继节点",
+    EXIT: "出口节点",
+    RELAY: "中继节点",
+  };
+
+  function roleLabel(role) {
+    return ROLE_LABELS[String(role || "").toUpperCase()] || String(role || "-");
   }
 
   function newRequestID(prefix) {
@@ -124,17 +209,17 @@
       bd.className = "modal-backdrop";
       bd.innerHTML =
         '<div class="modal-box">' +
-        '  <h3>需要角色访问令牌 (Strict Auth)</h3>' +
+        '  <h3>需要角色访问令牌</h3>' +
         '  <p id="dvpn-lm-desc"></p>' +
         '  <input type="password" id="dvpn-lm-token" placeholder="粘贴对应角色令牌（仅保留于内存）" style="width:100%" />' +
-        '  <div id="dvpn-lm-err" class="muted" style="color:#b42318;margin-top:6px;"></div>' +
+        '  <div id="dvpn-lm-err" class="muted" style="color:#b91c1c;margin-top:6px;"></div>' +
         '  <div class="modal-actions">' +
         '    <button type="button" class="primary" id="dvpn-lm-submit">登录该角色</button>' +
         '  </div>' +
         '</div>';
       document.body.appendChild(bd);
     }
-    document.getElementById("dvpn-lm-desc").textContent = "目标角色作用域：" + scope + "。令牌不会写入 localStorage 或 URL。";
+    document.getElementById("dvpn-lm-desc").textContent = "目标角色作用域：" + scope + "。令牌不会写入本地存储或网址。";
     const inp = document.getElementById("dvpn-lm-token");
     const errEl = document.getElementById("dvpn-lm-err");
     inp.value = "";
@@ -189,6 +274,7 @@
       err.data = data;
       throw err;
     }
+    notifyOtherTabs();
     return data;
   }
 
@@ -211,13 +297,10 @@
       err.data = data;
       throw err;
     }
+    notifyOtherTabs();
     return data;
   }
 
-  // Unified single-flight + coalescing + visibility-aware refresh scheduler.
-  // Prevents concurrent GET pile-ups, respects minIntervalMs, pauses non-forced
-  // background refreshes while document.hidden is true, and performs one clean
-  // sync when the tab returns to foreground.
   function createRefreshScheduler(opts) {
     const fetchFn = opts.fetchFn;
     const minIntervalMs = Math.max(250, Number(opts.minIntervalMs || 1000));
@@ -309,73 +392,110 @@
     };
   }
 
-  function connectSSE(url, onEvent, onStatus) {
-    if (sseConn) {
-      try { sseConn.close(); } catch (_) {}
+  // Zero-blocking-socket cross-tab live sync.
+  // Browsers enforce a strict 6-connection HTTP/1.1 cap per origin; holding permanent
+  // EventSource SSE sockets across Lab + Client + Dest + 5 Relays (8 tabs) deadlocks
+  // Portal and API requests. Instead, we combine instant BroadcastChannel nudges
+  // (zero TCP sockets, zero payload secrets) with gentle visibility-aware polling.
+  function connectSSE(_url, onEvent, onStatus) {
+    if (syncCleanup) {
+      try { syncCleanup(); } catch (_) {}
+      syncCleanup = null;
     }
-    let backoff = 1000;
     let closed = false;
-    let openedOnce = false;
-
-    function dispatch(evType, ev) {
-      if (!onEvent) return;
-      let parsed = null;
-      if (ev && typeof ev.data === "string" && ev.data.length > 0) {
-        try { parsed = JSON.parse(ev.data); } catch (_) { parsed = null; }
-      }
-      onEvent(evType, parsed, ev);
+    const trigger = function () {
+      if (closed || document.hidden || !onEvent) return;
+      onEvent("sync", null, null);
+    };
+    const onMsg = function () { trigger(); };
+    const onVis = function () {
+      if (!document.hidden) trigger();
+    };
+    if (syncChannel) {
+      syncChannel.addEventListener("message", onMsg);
     }
+    document.addEventListener("visibilitychange", onVis);
+    const timer = setInterval(trigger, 1800);
+    if (onStatus) onStatus("CONNECTED", false);
 
-    function open() {
+    const close = function () {
       if (closed) return;
-      if (onStatus) onStatus("CONNECTING", openedOnce);
-      const es = new EventSource(url, { withCredentials: true });
-      sseConn = es;
-      es.onopen = function () {
-        const isReconnect = openedOnce;
-        openedOnce = true;
-        backoff = 1000;
-        if (onStatus) onStatus("CONNECTED", isReconnect);
-      };
-      es.onmessage = function (ev) {
-        dispatch("message", ev);
-      };
-      [
-        "process.state_changed",
-        "client.circuit_state_changed",
-        "client.meter_snapshot",
-        "client.wallet_summary_changed",
-        "relay.metrics_snapshot",
-        "grant.state_changed",
-        "receipt.batch_closed",
-        "settlement.completed",
-        "runtime.error",
-      ].forEach(function (evType) {
-        es.addEventListener(evType, function (ev) {
-          dispatch(evType, ev);
-        });
-      });
-      es.onerror = function () {
-        try { es.close(); } catch (_) {}
-        if (onStatus) onStatus("RECONNECTING", true);
-        setTimeout(open, backoff);
-        backoff = Math.min(backoff * 2, 10000);
-      };
-    }
-    open();
-    return function close() {
       closed = true;
-      if (sseConn) {
-        try { sseConn.close(); } catch (_) {}
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+      if (syncChannel) {
+        syncChannel.removeEventListener("message", onMsg);
       }
     };
+    syncCleanup = close;
+    return close;
+  }
+
+  function setStepState(id, state) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.className = "flow-step" + (state ? " " + state : "");
+  }
+
+  function renderErrorBox(id, errText, state) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const msg = String(errText || "").trim();
+    if (!msg) {
+      state.lastText = "";
+      state.dismissedText = "";
+      el.className = "notice err err-banner";
+      el.style.display = "none";
+      return;
+    }
+    state.lastText = msg;
+    if (state.dismissedText === msg) {
+      el.className = "notice err err-banner";
+      el.style.display = "none";
+      return;
+    }
+    el.className = "notice err err-banner open";
+    el.style.display = "";
+    if (el.dataset.msg !== msg) {
+      el.dataset.msg = msg;
+      el.innerHTML =
+        '<span>' + esc(msg) + '</span>' +
+        '<button type="button" class="err-close" aria-label="关闭">×</button>';
+      const btn = el.querySelector(".err-close");
+      if (btn) {
+        btn.onclick = () => {
+          state.dismissedText = msg;
+          el.className = "notice err err-banner";
+          el.style.display = "none";
+        };
+      }
+    }
+  }
+
+  function dismissErrorBox(id, state) {
+    if (state && state.lastText) {
+      state.dismissedText = state.lastText;
+    }
+    const el = document.getElementById(id);
+    if (el) {
+      el.className = "notice err err-banner";
+      el.style.display = "none";
+    }
   }
 
   window.DVPN = {
     esc: esc,
     shortHex: shortHex,
+    fmtNum: fmtNum,
+    fmtCredits: fmtCredits,
+    fmtCreditsDetail: fmtCreditsDetail,
+    fmtBytes: fmtBytes,
     fmtTime: fmtTime,
     statePill: statePill,
+    roleLabel: roleLabel,
+    setStepState: setStepState,
+    renderErrorBox: renderErrorBox,
+    dismissErrorBox: dismissErrorBox,
     newRequestID: newRequestID,
     showToast: showToast,
     confirmAction: confirmAction,

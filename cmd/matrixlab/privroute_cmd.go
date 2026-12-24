@@ -38,7 +38,7 @@ func dhtPutTTL(key string, val []byte, bootstrap string, ttl time.Duration) erro
 		return err
 	}
 	defer n.Close()
-	if err := n.Join(bootstrap); err != nil {
+	if err := n.Discover(bootstrap); err != nil {
 		return err
 	}
 	return n.PutReliableWithTTL(key, val, 3, ttl)

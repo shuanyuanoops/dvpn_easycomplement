@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	ScopeLab    = "lab"
-	ScopeClient = "client"
+	ScopeLab     = "lab"
+	ScopeClient  = "client"
+	ScopeDest    = "dest"
+	ScopeAuditor = "auditor"
 
 	CSRFHeader = "X-CSRF-Token"
 )
@@ -58,6 +60,12 @@ func NewManager(relayIDs []string, strictAuth bool) (*Manager, error) {
 		return nil, err
 	}
 	if err := m.addRole(ScopeClient, "dvpn_client_session", "/api/client"); err != nil {
+		return nil, err
+	}
+	if err := m.addRole(ScopeDest, "dvpn_dest_session", "/api/dest"); err != nil {
+		return nil, err
+	}
+	if err := m.addRole(ScopeAuditor, "dvpn_auditor_session", "/api/auditor"); err != nil {
 		return nil, err
 	}
 	for _, rid := range relayIDs {

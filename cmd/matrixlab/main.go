@@ -2159,7 +2159,7 @@ func initParticipant(args []string) {
 			if err := os.WriteFile(tokenFile, []byte(tok), 0o644); err != nil {
 				log.Fatal(err)
 			}
-			if err := dhtPut("subc:"+tok, raw, *dhtBootstrap); err != nil {
+			if err := dhtPutTTL("subc:"+tok, raw, *dhtBootstrap, 24*time.Hour); err != nil {
 				log.Fatalf("dht subc: %v", err)
 			}
 			fmt.Printf("init -private label=%s kind=client: encrypted submission in DHT under random token (no plaintext rcpt: published)\n", *label)
@@ -2461,10 +2461,10 @@ func dhtPut(key string, val []byte, bootstrap string) error {
 		if err != nil {
 			return err
 		}
-		err = n.Join(bootstrap)
+		err = n.Discover(bootstrap)
 		if err == nil {
 			err = n.PutReliable(key, val, 3)
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 		n.Close()
 		if err != nil {
@@ -2489,7 +2489,7 @@ func dhtGet(key, bootstrap string) ([]byte, error) {
 		return nil, err
 	}
 	defer n.Close()
-	if err := n.Join(bootstrap); err != nil {
+	if err := n.Discover(bootstrap); err != nil {
 		return nil, err
 	}
 	return n.Get(key, 3)

@@ -4,8 +4,10 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -300,6 +302,14 @@ func onionRelayCmd(args []string) {
 			EscrowPub:           escrowPub,
 			EscrowRedeemer:      redeemer,
 		}
+		if *grantsOut != "" {
+			if existingGrants, gerr := onionmeter.LoadGrantsJSON(*grantsOut); gerr == nil && len(existingGrants) > 0 {
+				node.LoadArchivedGrants(existingGrants)
+			}
+		}
+		// Hydrate previously archived dual-signed receipts from the WAL on startup
+		// so a relay restart never wipes receipts.json on SIGUSR1 or shutdown.
+		node.InitReceiptWAL()
 	}
 	node.OnCircuitClosed = func(cid onioncircuit.CircID) {
 		ipToCircMu.Lock()
@@ -332,11 +342,39 @@ func onionRelayCmd(args []string) {
 		log.Fatalf("onion-relay: telemetry publisher: %v", terr)
 	}
 	var detailTracker telemetryDetailTracker
+	var lastObsSeq atomic.Uint64
 	buildRelaySnap := func(procState string, forceDetails bool) *runtimeview.RelaySnapshot {
 		now := time.Now().UTC()
 		grants := node.Grants()
 		receipts := node.Receipts()
 		det := detailTracker.Evaluate(grants, receipts, now, forceDetails)
+		obsSeq := node.ObservedWireCount()
+		var obsFrames []runtimeview.ObservedFrameSummary
+		if forceDetails || obsSeq != lastObsSeq.Load() {
+			lastObsSeq.Store(obsSeq)
+			rawObs := node.ObservedFrames()
+			if len(rawObs) > 0 {
+				obsFrames = make([]runtimeview.ObservedFrameSummary, 0, len(rawObs))
+				for _, f := range rawObs {
+					obsFrames = append(obsFrames, runtimeview.ObservedFrameSummary{
+						Seq:          f.Seq,
+						Timestamp:    f.Timestamp,
+						Direction:    f.Direction,
+						HopRole:      f.HopRole,
+						WireBytes:    f.WireBytes,
+						InCircID:     f.InCircID,
+						OutCircID:    f.OutCircID,
+						InCipherHex:  f.InCipherHex,
+						OutCipherHex: f.OutCipherHex,
+						ASCIIPreview:     f.ASCIIPreview,
+						EntropyBits:      f.EntropyBits,
+						ExitBoundary:     f.ExitBoundary,
+						ExitEncrypted:    f.ExitEncrypted,
+						ExitPlainPreview: runtimeview.SanitizeString(f.ExitPlainPreview),
+					})
+				}
+			}
+		}
 
 		tunMu.Lock()
 		exitActive := tunDev != nil
@@ -388,6 +426,8 @@ func onionRelayCmd(args []string) {
 			ReceiptsTruncated:          det.ReceiptsTruncated,
 			Grants:                     det.Grants,
 			Receipts:                   det.Receipts,
+			ObservedSeq:                obsSeq,
+			ObservedFrames:             obsFrames,
 		}
 	}
 	var saveMu sync.Mutex
@@ -540,6 +580,7 @@ func onionClientCmd(args []string) {
 	requireEscrow := fs.Bool("require-escrow", false, "require Escrow-backed Grants funded via blind vouchers")
 	streamOut := fs.String("stream-stats", "", "write aggregate stream statistics on shutdown")
 	autoRenew := fs.Bool("auto-renew", true, "seamlessly auto-renew low/exhausted Grants mid-circuit using spare wallet vouchers")
+	payExitForward := fs.Bool("pay-exit-forward", false, "fund a 6th blind-voucher Grant so Exit also earns fairly for response-coupled FORWARD traffic")
 	fundedGrantsOut := fs.String("funded-grants-out", "", "optional JSON path to save ClientFundedGrants (+ redeemPriv) for post-expiry Escrow refunds")
 	telemetryEndpoint := fs.String("telemetry-endpoint", "", "optional Lab Supervisor telemetry endpoint (unix:///path.sock or http://127.0.0.1:port)")
 	telemetryRunID := fs.String("telemetry-run-id", "", "optional Lab run ID for structured telemetry")
@@ -671,6 +712,7 @@ func onionClientCmd(args []string) {
 			EscrowPub:           escrowPub,
 			Vouchers:            vouchers,
 			AutoRenew:           *autoRenew,
+			PayExitForward:      *payExitForward,
 			JournalPath:         strings.TrimSpace(*journalPath),
 			WalletPath:          strings.TrimSpace(*vouchersPath),
 			WalletRef:           loadedWallet,
@@ -771,6 +813,10 @@ func onionClientCmd(args []string) {
 		det := detailTracker.Evaluate(grants, receipts, now, forceDetails)
 
 		cstate, _ := circuitStateVal.Load().(string)
+		lastErr := getLastErr()
+		if lastErr == "" {
+			lastErr = circ.LastRenewError()
+		}
 		return &runtimeview.ClientSnapshot{
 			RunID:             *telemetryRunID,
 			ClientID:          clientID,
@@ -803,7 +849,7 @@ func onionClientCmd(args []string) {
 			ReceiptsTruncated: det.ReceiptsTruncated,
 			Grants:            det.Grants,
 			Receipts:          det.Receipts,
-			LastError:         getLastErr(),
+			LastError:         lastErr,
 		}
 	}
 	var saveMu sync.Mutex
@@ -879,7 +925,8 @@ func onionClientCmd(args []string) {
 			if err != nil {
 				if !shuttingDown.Load() {
 					circuitStateVal.Store(runtimeview.CircuitDisconnected)
-					setLastErr(err.Error())
+					setLastErr(formatClientRecvError(err))
+					log.Printf("onion-client: RecvPacket: %v", err)
 					if pub != nil {
 						_ = pub.SendClient(runtimeview.EventClientCircuitStateChanged, buildClientSnap(runtimeview.ProcessRunning, true))
 					}
@@ -888,6 +935,9 @@ func onionClientCmd(args []string) {
 			}
 			if _, err := dev.Write(pkt); err != nil {
 				return
+			}
+			if circ.LastRenewError() == "" && getLastErr() != "" {
+				setLastErr("")
 			}
 		}
 	})
@@ -908,8 +958,20 @@ func onionClientCmd(args []string) {
 				return
 			}
 			if err := circ.SendPacket(pkt); err != nil {
-				setLastErr(err.Error())
+				msg := formatClientRecvError(err)
+				if errors.Is(err, onionmeter.ErrGrantExpired) {
+					msg = "当前链路授权有效期已到期（超时已自动停止扣费）；请点击「断开连接」释放旧会话（未用完押金可在宽限期后领回），再重新建立三跳连接"
+				} else if errors.Is(err, onionmeter.ErrGrantExhausted) {
+					if re := circ.LastRenewError(); re != "" {
+						msg = re
+					} else {
+						msg = fmt.Sprintf("当前链路授权流量额度已用尽（%v）；请先断开连接并补购盲券，或换更大单券授权额度重新连接", err)
+					}
+				}
+				setLastErr(msg)
 				log.Printf("onion-client: SendPacket: %v", err)
+			} else if circ.LastRenewError() == "" && getLastErr() != "" {
+				setLastErr("")
 			}
 		}
 	})
@@ -1127,4 +1189,25 @@ func (t *telemetryDetailTracker) Evaluate(
 		res.Receipts, res.ReceiptsTruncated = runtimeview.SummarizeReceiptsLimited(receipts, grants, runtimeview.DefaultMaxSummaryItems)
 	}
 	return res
+}
+
+// formatClientRecvError turns low-level transport teardown errors (especially
+// raw io.EOF when matrixgate closes an idle or broken TLS connection) into a
+// clear Chinese diagnostic for Client UI.
+func formatClientRecvError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "入口加密连接已断开（网关空闲超时或入口节点/网关已关闭）；请点击「断开连接」释放旧会话后再重新连接"
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "加密隧道连接已关闭；请点击「断开连接」清理当前会话后再重新连接"
+	}
+	s := err.Error()
+	low := strings.ToLower(s)
+	if strings.Contains(low, "broken pipe") || strings.Contains(low, "connection reset") {
+		return "入口加密连接被对端重置（入口网关或首跳节点可能已重启）；请点击「断开连接」后再重新连接"
+	}
+	return s
 }

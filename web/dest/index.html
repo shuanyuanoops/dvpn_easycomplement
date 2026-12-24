@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bob · dVPN-sim 客户端</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand"><span class="brand-dot"></span>客户端 · Bob</span>
+      <span id="d-sse-pill" class="pill warn">连接中</span>
+    </div>
+    <div class="topbar-right">
+      <span id="d-exit-addr" class="role-tag mono">10.97.0.1</span>
+      <span id="d-run-badge" class="role-tag mono">待启动</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="kpi-strip" style="margin-bottom:16px;">
+      <div class="kpi highlight-ok">
+        <div class="kpi-label">收到消息</div>
+        <div id="d-bob-count" class="kpi-val">0 条</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">最近来访 IP</div>
+        <div id="d-last-remote" class="kpi-val mono" style="font-size:15px;">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">付款人信息</div>
+        <div class="kpi-val" style="font-size:15px;">不可见</div>
+      </div>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Bob 对话窗口</h2>
+        <div class="controls" style="margin:0;">
+          <span id="d-updated" class="panel-meta">-</span>
+          <button id="btn-d-clear" type="button" class="subtle">清空</button>
+          <button id="btn-d-refresh" type="button" class="subtle">刷新</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="controls" style="margin-bottom:12px;">
+          <label class="inline">Bob 自动回复
+            <input id="inp-bob-reply" type="text" value="收到！" maxlength="200" style="width:260px;" />
+          </label>
+          <button id="btn-save-reply" type="button" class="primary">保存回复</button>
+        </div>
+
+        <div id="d-chat-feed" class="chat-feed">
+          <div class="muted" style="text-align:center;padding:24px 0;">暂无消息</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+  <script src="/dest/dest.js"></script>
+</body>
+</html>

@@ -41,7 +41,8 @@ func saveBytes(path string, raw []byte) error {
 func (m *Manager) reportLiterals() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	vals := append(m.auth.AllSecretTokens(), anvilAdminKeyHex, anvilVVAKeyHex, anvilAliceKeyHex, m.escrowAdminToken, m.escrowUserToken, m.dpControlToken)
+	vals := append(m.auth.AllSecretTokens(), allAnvilDevSecretKeys()...)
+	vals = append(vals, m.escrowAdminToken, m.escrowUserToken, m.dpControlToken)
 	return append(vals, m.reportSecrets...)
 }
 

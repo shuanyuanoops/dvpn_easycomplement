@@ -1,133 +1,130 @@
-# dVPN-sim 本地 EVM 开发与下一阶段（Client / Relay / Operator UI）交接文档
+# dVPN-sim 本地演示与答辩交接文档（2026-12-24 最新基线）
 
-**最后更新：** 2026-12-19  
-**项目性质：** 课程大作业 / 研究原型（`dvpn-sim` / Scheme A + EVM Treasury）  
-**用途：** 交给下一个对话或工程 Agent，直接从当前已完成基线出发，推进 **Client 侧 UI、Relay 侧 UI、Operator 侧 UI 以及大作业一键演示闭环**。
+- **最后更新：** 2026-12-24
+- **项目性质：** 课程大作业 / 研究原型（`dvpn-sim` · Scheme A 匿名盲券 + 本地 EVM 托管账本 + 五节点三跳洋葱演示台 + 独立只读监督方）
+- **用途：** 作为当前仓库唯一最新交接入口，供同学协作、答辩演示或后续 Agent 接手时查阅：**最新能力、详细演示流程与逐笔对账表、用户注册/验证与账单存储位置、总控台权限与独立监督方制衡机制、实测验证记录与硬性边界。**
 
-> 核心原则：
-> 1. **本地 Anvil 优先，零外部依赖**：全程使用本机 Anvil（ChainID `31337`）模拟链，不需要真实 ETH、水龙头、外部 RPC 或浏览器钱包。Base Sepolia 公共测试网仅作可选加分项，不是前置条件。
-> 2. **面向大作业答辩与人类可读**：所有脚本、页面和文档都应简单直观、开箱即用，不做过度复杂的重型工程或难以运行的构建链。
-> 3. **不破坏既有安全与隐私边界**：UI 不能把私钥放进浏览器，不能为了做演示绕过 Go VVA 的盲签验证或合约守恒校验。
+> **配套文档**：
+> - 课程实验报告初稿（可直接微调并插图）：`docs/EXPERIMENT_REPORT_DRAFT.md`
+> - 项目总览与命令速查：`README.md`
+> - 变更日志：`CHANGELOG.md`
+> - 持续传输与双缓冲对照实验记录：`docs/ADAPTIVE_STREAM.md`、`docs/GRANT_BUFFER_EXPERIMENT.md`
+> - 早期讨论与历史交接快照（不得覆盖本文档与源码事实）：`docs/SCHEME_A_HANDOFF.md`、`docs/GPT.md`、`docs/HANDOFF.md`
 
 ---
 
-## 1. 当前已完成基线（2026-12-19 实测通过）
+## 1. 一句话总结当前状态
 
-上一阶段已全部收口并验证完成，**下一阶段不要重复返工**：
+**本地五节点三跳洋葱演示台已完成最终演示化升级：支持默认 24 小时不断链、Alice ↔ Bob 对端双向对话与按次自由切换 HTTPS (TLS 1.3) / HTTP 明文、三跳公平计费（含出口第 6 券回包联动双签，入口/中继/出口收益完全相等）、极简无冗余 UI 与自动消错提示，并新增零特权只读「独立监督方 (`/auditor`)」页面直接查链上合约与公开事件，实时监督总控台增发/暂停行为并核对五节点账实一致。**
 
-| 模块 | 状态 | 关键文件与说明 |
+---
+
+## 2. 最新一轮核心升级清单（2026-12-24）
+
+1. **三跳公平计费（出口上行回包联动第 6 券）**：
+   - 新增第 6 张独立临时密钥盲券（`voucherSubExitFwd = 0x06`、`CmdExitFwdAck = 0x12`），客户端只在真实收到经出口返回的双向回包后，才向出口补签对应上行字节数的双签收据。
+   - **效果**：诚实出口拿“上行 + 下行”2 段报酬，与入口、中继**完全相等**；若出口把包丢进黑洞不转发，客户端不会签发上行收据，黑洞出口拿 **0 元**。
+2. **Alice ↔ Bob 自由切换真 HTTPS (TLS 1.3) 与明文 HTTP**：
+   - Bob 对端同时监听明文 HTTP（`10.97.0.1:18981`）和真 HTTPS TLS 1.3（`10.97.0.1:18982`，独立本地 CA + ECDHE 协商），客户端每条消息可随时切换、无需断链。
+   - 中继节点页面新增**过境密文观测表**：第 1/2 跳始终只见高熵密文（熵约 `7.8+ / 8.0`）；第 3 跳出口走明文 HTTP 时可见明文，切换 HTTPS TLS 1.3 后连出口也只见 `TLS 1.3` 密文块。
+3. **Bob 改为对端客户对话窗口（彻底移除“邮箱/收件箱”）**：
+   - `/dest` 页面改为 `客户端 · Bob`，支持自定义 **Bob 自动回复**（`POST /api/dest/reply`，仅 `dest` 角色可调）和清空记录；Alice（`/client`）与 Bob（`/dest`）双端同步展示对话气泡。
+4. **演示默认不过期（24 小时）+ 浏览器连接死锁与卡死修复**：
+   - 交互演示默认 Grant 有效期 **24 小时（`86400s`）**、Escrow 密钥集 **72 小时**、目录/票据/DHT `subc:`/网关注入与中继空闲超时均为 **24 小时**；仅当需要专门演示“过期退款”时在高级设置切回 `30 秒`。
+   - 修复客户端 `error: EOF`、浏览器同源 6 条 SSE 连接占满导致 Portal 打不开（改为 `BroadcastChannel` + 低频轮询）、DHT 旧死节点污染导致换路重连卡死、发包后按钮短暂变灰以及旧报错红条不消失等问题。
+5. **极简人话界面 + 新增「独立监督方 (`/auditor`)」**：
+   - 全部 6 类页面（入口 `/`、总控台 `/lab`、监督方 `/auditor`、Alice `/client`、Bob `/dest`、中继 `/relay/relay-1..5`）去除进度条、长段注释和冗余二次确认弹窗。
+   - 新增只读角色 `ScopeAuditor`（`/auditor`、`GET /api/auditor/state`，**零写接口**）：绕过总控台直接用零权限 JSON-RPC 读取链上 `conservationStatus()`、`paused()`、`admin()`、`vva()` 及 `eth_getLogs` 全量公开事件，实时告警总控台额外增发或暂停行为，并逐一核对 5 个中继节点的收据确认额与账本实到余额。
+
+---
+
+## 3. 详细演示过程与逐笔对账说明（可直接照着讲）
+
+### 3.1 启动命令
+
+```bash
+bash scripts/run_lab_e2e.sh --no-autostart
+```
+
+终端打印 `http://127.0.0.1:17800/`，在浏览器打开入口页，分别打开：
+- **总控台**（`/lab`）
+- **独立监督方**（`/auditor`）
+- **Alice**（`/client`）
+- **Bob**（`/dest`）
+- 建链后再从 Alice 页面点击已入选的 3 个中继节点与 1 个未入选节点。
+
+### 3.2 逐步骤演示与每一笔账如何对上
+
+以默认 **推荐演示档（`100 KB / 券`、单价 `1 μCR/B`、开启出口上行 6 券计费、自动结算、24h 有效期）** 为例（`1 CR = 1,000,000 μCR`）：
+
+| 步骤 | 操作 | 总发行 | 用户余额 | 盲券储备 | 服务锁仓 | 节点收益 | 如何现场验证对账 |
+|---|---|---:|---:|---:|---:|---:|---|
+| **① 启动环境** | 总控台点「启动环境」 | `1,200,000` (`1.20 CR`) | `1,200,000` | `0` | `0` | `0` | 总控台与监督方同时显示**资金守恒差值 = 0**；监督方链上事件出现 `CreditDeposited +1,200,000`（创世额度）与 `KeySetRegistered (面额 100,000)`。 |
+| **② 买 12 张盲券** | Alice 页点「购买盲券」(12 张) | `1,200,000` | `0` | `1,200,000` | `0` | `0` | 12 张 × `100,000 μCR` = `1,200,000 μCR` 从**用户余额(蓝)**划入**盲券储备(紫)**。总和仍为 `1,200,000`。监督方捕获 `VoucherBatchPurchased (12 张)`。 |
+| **③ 建三跳连接** | Alice 页点「建立连接」 | `1,200,000` | `0` | `600,000` | `600,000` | `0` | 匿名选出 3 跳（如节点 2→3→5），消耗 **6 张盲券**（每跳上行 1 + 下行 1）：`6 × 100,000 = 600,000 μCR` 从**盲券储备(紫)**划入**服务锁仓(橙)**，剩余 6 张留作备用/重连。监督方出现 6 条 `GrantFunded`（**无买单人关联**）。 |
+| **④ Bob 设回复 & Alice 发加密消息** | Bob 页改自动回复（如 `收到，很稳！`）并保存；Alice 选 `🔒 HTTPS (TLS 1.3)` 发一句话 | `1,200,000` | `0` | `600,000` | `600,000 - 3X` | `3X` | 每次洋葱传输按固定 `1200 B` 帧计费。若本轮单跳双向共确认 $N$ 帧（例如共 27 帧 = `32,400 B`，按单价 `1 μCR/B` 即每跳 $X = 32,400\ \mu\text{CR}$）：**3 跳各自实到完全相等的 $X$**，合计划转 $3X = 97,200\ \mu\text{CR}$ 从**服务锁仓(橙)**进入**节点收益(绿)**（锁仓剩 `502,800`）。 |
+| **⑤ 验证隐私与幂等** | 打开入口/中继/出口/未入选节点页 | 不变 | 不变 | 不变 | 不变 | 不变 | ① 入口/中继仅见高熵密文；② 出口走 HTTPS 只见 `🔒 TLS 1.3` 密文（再切 `HTTP 明文` 发一条即可当场对比出口看到明文）；③ 未入选 2 节点全程 `0 B / 0 μCR`；④ 对已入选节点再点「提交收据结算」，显示**防重跳过、新增 0**。 |
+| **⑥ 监督方盯防总控台** | 在总控台点一次「暂停账本」或「发放积分」 | 若增发 `+$A$` | `+$A$` | 不变 | 不变 | 不变 | **切到独立监督方 `/auditor`**：立即弹出黄色告警——直接从链上事件捕获 `PausedUpdated` / `CreditDeposited`，列出块号与额外增发额，并核对 5 节点「收据确认额 == 账本实到额」，验证三跳收益相等、未入选 0 流量。 |
+| **⑦ （可选）过期退款** | 若启动时将授权时长设为 `30 秒`：发完消息断开并等 30 秒+宽限后，Alice 点「领取过期退款」 | 不变 | `+$R$`（进独立退款账户） | 不变 | `-$R$`（归 0） | 不变 | 6 份授权剩余未用锁仓 $R = 600,000 - 3X$ **分毫不差**退回 Alice 的**独立退款账户**；随后可在 Alice 钱包下拉把来源切换为「退款账户」匿名再买新盲券！ |
+
+> **一句话记清守恒公式**：任何时刻，不管处于上面哪一步，合约 `_assertConserved()` 与独立监督方直查都满足：
+> $$\text{总发行} = \text{用户余额（含退款账户）} + \text{盲券储备} + \text{服务锁仓} + \text{节点收益}$$
+
+---
+
+## 4. 注册/验证用户信息与账单存储位置（源码级事实）
+
+### 4.1 谁负责注册与验证用户信息？存在哪里？
+
+| 角色 / 身份 | 谁来注册与验证 | 存在哪里（当前原型实现） |
 |---|---|---|
-| **Solidity 账本合约** | 已完成并验过 | `contracts/src/DVPNVoucherTreasury.sol`、`contracts/script/Deploy.s.sol`（Foundry 10 个单测 + 64 runs / 2048 calls 状态不变量 fuzz 全过；如无明确必要不要修改合约） |
-| **EVM-3B 可靠性收口（P1/P2/P3 + P2 Final Closure）** | 已完成并验过 | `internal/escrow/`（KeySet 一致快照扫描、4 态 TxJournal、`PreCommitFailure` vs `CommitDurabilityUnknown` 降级锁覆盖全部 Treasury 写入口、Receipt 核验与历史交易 `reconcile` 全路径统一返回 `TxRPCVerificationError` / HTTP `502 UNVERIFIED`）。共 **16 组** `TestEVM3B_*` + `-race` + 全仓库 `go test ./...` 全部通过 |
-| **本地一键启动脚本** | 已完成并验过 | `scripts/dev_evm_local.sh`：一键拉起本地 Anvil (`31337`) + `forge create` 部署合约（不触碰 `contracts/broadcast/`）+ 写出完整 `deployment-manifest.json` + 启动 EVM 模式 `escrowd` + 支持 `--keep-state`（真正保存 `anvil-state.json` + `keys/` + `data/`）+ 目录标记防误删保护 + `env.sh` 零私钥。已实测跑通“启动 → 充值 → 链上买盲券 + RSA 盲签验签 → 关闭 → `--keep-state` 恢复（含余额/守恒/幂等/盲签复用）” |
-| **数据面三跳洋葱 + TUN/netns E2E（文件账本模式）** | 已完成并验过 | `scripts/run_scheme_a_e2e.sh`（真实 Linux `unshare -Urnm` + TUN + 3 跳洋葱 + RFC 9474 盲签 + 自动续期 + 结算 + 退款；注意它目前用的是 `escrowd` 的本地 JSON 文件账本，尚未接 EVM 模式） |
-| **Web UI（Operator / Client / Relay）** | **尚未实现（下一阶段核心目标）** | 目前没有任何可视化界面，所有操作只能靠命令行脚本和 `curl`/`cast` |
+| **演示用户账号（Alice / 新建用户）** | **客户端没有中心实名注册服务器**。本地 EVM 模式下对应 Anvil 预设的 4 组地址对（买券地址 + 独立退款地址）；轻量账本模式下由用户在客户端本地创建，**仅本地记录在内存 `m.demoUsers` 与隔离目录**，初始余额恒为 `0`。 | • 用户余额：存在链上合约 `DVPNVoucherTreasury.accounts[address]`（Anvil 本地链状态）或轻量账本 `<run-dir>/escrow/escrow-state.json`。<br>• 本地钱包、盲券去盲秘密与兑换日志：严格存在 `<run-dir>/client/`（多用户在 `<run-dir>/client/users/<slug>/`）下的 `wallet.json`、`journal.json`、`funded-grants.json`（权限 `0700/0600`，私钥不出本地后端）。 |
+| **用户身份的“验证方式”** | **靠密码学签名验证，而非账号密码登录**：<br>① 买盲券时：链上合约验证 `msg.sender`（ECDSA 交易签名）且余额足够；<br>② 盲券领章时：VVA 核对链上 `MintBatch` 的买家、张数和盲化承诺哈希；<br>③ 建链兑换/退款时：VVA 验证 **RSA 盲签 + 每张券专属一次性 Ed25519 私钥签名**（完全不验证用户名或买家地址！）。 | • 盲签公钥/密钥集元数据：链上 `_keySets[keyId]` + `<run-dir>/escrow/`；<br>• 已花/已退盲券防双花黑名单：链上 `_nullifiers[nullifier]`（不可逆写死）。 |
+| **中继节点身份与路由目录** | 启动时由本地选路委员会（2-of-3 AS）生成 Ed25519 收款公钥与 X25519 密钥，签发签名目录 `signed-directory.json` 并通过匿名洗牌签发防重放通行票据。 | • 目录与票据：`<run-dir>/work/`；<br>• 各节点私有密钥与隔离状态：`<run-dir>/relays/relay-{1..5}/`（权限 `0700`）。 |
+| **网页角色访问隔离（Cookie/Token）** | `dvpn-lab` 内置 `internal/lab/auth` 按角色签发独立随机令牌与路径隔离 `HttpOnly` Cookie（`/api/lab`、`/api/auditor`、`/api/client`、`/api/dest`、`/api/relay/relay-N` 互不越权）。 | 仅存内存与 `<run-dir>/keys/` 下 `0600` 文件，绝不写入 HTML/前端存储/日志。 |
 
-### 当前工作树与 Git 安全红线
-- 分支：`main`，基线 HEAD：`705a812`；当前工作树约 182 项既有修改/未跟踪内容（含 `internal/escrow/`、`cmd/escrowd/`、`contracts/`、`scripts/dev_evm_local.sh`）。
-- **严禁执行**：`git reset --hard`、`git clean`、`git checkout`/`switch`、`git stash`、`git rebase`、`git commit`、`git push`。不得清理或覆盖任何已有未跟踪目录和文件。
+### 4.2 账单（授权、双签收据、结算记录）存在哪里？
 
----
+分为**三层相互校验的持久化账本**：
 
-## 2. 先澄清：需要买 ETH 或连测试网吗？
-
-**不需要。**
-
-| 名称 | 用途 | 是否需要真实资金 |
-|---|---|---|
-| 本地 Anvil 预置测试 ETH | 本机模拟 EVM 交易 Gas（ChainID `31337`） | 否（Anvil 自动赠送，纯本机模拟） |
-| 合约里的虚拟积分（Credits） | 本项目自己定义的余额、盲券储备、Grant 锁仓与 Relay 收入单位 | 否（不是 ETH，也不是 ERC-20） |
-| Base Sepolia 测试 ETH | 仅在未来**可选**公链演示阶段支付 84532 测试网 Gas | 否（大作业当前阶段不需要做） |
+1. **客户端本地账单**（`<run-dir>/client/` 及 `<run-dir>/client/users/<slug>/`）：
+   - `wallet.json`：未花盲券；
+   - `journal.json` / `funded-grants.json`：已兑付授权记录（用于崩溃恢复与过期退款）；
+   - `grants-client.json`、`receipts-client.json`、`receipts-client.wal.jsonl`：客户端侧第 1 跳授权与追加式双签收据日志。
+2. **各中继节点独立本地账单**（`<run-dir>/relays/relay-{1..5}/`）：
+   - `grants.json`：本节点收到的已出资服务授权；
+   - `receipts.json` 与 `receipts.wal.jsonl`：本节点逐跳累计双签收据（追加写 WAL，节点重启自动从 WAL 恢复，绝不丢账）。
+3. **全局权威结算账本（链上 / 托管账本）**：
+   - **本地链模式（`scheme-a-evm-local`）**：全部权威账目存在本地 Anvil 链上的 `DVPNVoucherTreasury` 合约存储（`_keySets`、`_mintBatches`、`_nullifiers`、`_grants`、`accounts`、`relayBalances`）及不可篡改的区块事件日志（`VoucherBatchPurchased`、`GrantFunded`、`ReceiptSettled`、`GrantRefunded`、`CreditDeposited`、`PausedUpdated`）；
+   - **轻量账本模式（`scheme-a-local`）**：存在 `<run-dir>/escrow/escrow-state.json`。
 
 ---
 
-## 3. 下一阶段核心任务：三角色 Web UI + EVM 全链路本地演示
+## 5. 总控台权限边界与“独立监督方”制衡机制
 
-用户明确提出：**作为课程大作业，只看终端字符非常累，需要清晰区分不同角色的 Web UI，尤其是 Client 侧和 Relay 侧的不同视角，同时要有清晰、无脑可跟着跑的操作与测试方式。**
-
-### 3.1 三个角色的界面分工（清晰体现隐私与权限边界）
-
-建议采用**轻量、零重型前端构建依赖**的方式实现（例如由 Go 直接内嵌或托管纯 HTML/CSS/原生 JS 页面，打开本机浏览器即用，不需要折腾复杂 Node/Webpack 工程；既可以放在不同本机端口，也可以提供清晰角色入口但**后端 API 严格按角色与数据权限隔离**）：
-
-#### 1) Operator / Admin Console（运营与账本控制台）
-- **定位**：给管理员/老师看整个系统的健康度、链上账本守恒和风控状态。
-- **展示内容**：
-  - 当前连接模式（Local Anvil `31337`）、合约地址、部署区块、合约是否暂停；
-  - **资金守恒看板**：`总发行量 = 用户总余额 + 未用盲券储备 + Grant 锁仓 + Relay 总收入`（实时显示 `CONSERVED: true/false`）；
-  - Active / Retired / Revoked `KeySet` 列表、TxJournal 状态（是否处于降级锁、最近交易状态）。
-- **操作按钮**：
-  - 给指定测试用户（如 Alice）发放测试积分（前端自动带 `Idempotency-Key`，演示幂等防重复入账）；
-  - 暂停 / 恢复合约；
-  - 一键刷新链上状态。
-- **隐私边界**：Operator 能看全网总额和账号充值，但**看不到**用户发了什么流量、也无法把“谁买了盲券”和“哪张盲券换成了哪个 Grant”关联起来。
-
-#### 2) Client UI（客户端视角）
-- **定位**：给普通用户（如 Alice）用，管理自己的余额、盲券钱包、VPN 隧道连接和退款。
-- **展示内容**：
-  - 自己的账户地址与链上可用积分余额；
-  - 本地盲券钱包：持有多少张未用盲券、每张面额、已用/已退数量；
-  - VPN 连接状态：当前分配的 3 跳洋葱路径（Entry → Middle → Exit）、Padding 模式、已传流量、各跳 Grant 剩余额度与自动续期次数；
-  - 一键测试结果（如通过 3 跳隧道访问测试页的响应与耗时）。
-- **操作按钮**：
-  - **购买盲券**：选择张数（如 2 张 / 5 张），由本机受控 Go 后端/Client 进程替本地开发账号（Alice）调用 Anvil `buyVoucherBatch` + `escrowd /v1/vouchers/mint-batch-item` 完成 RFC 9474 盲签并写入本地钱包（**私钥留在 Go 后端进程，绝不放进浏览器 JS**）；
-  - **连接 / 发起测试流量**（可选对接真实 3 跳洋葱隧道或受控本地 Demo 隧道，须在界面上如实标明当前是否走了真实 TUN/netns）；
-  - **申请退款**：对过期未用完的 Grant 余额或未使用的盲券一键退回至新的退款地址（展示匿名退款边界）。
-- **隐私边界**：Client 只能看到自己的余额、钱包和连接，看不到其他用户数据或全网账本明细。
-
-#### 3) Relay UI（中继节点视角）
-- **定位**：给中继节点运营者看（支持分别查看 Relay 1 / Relay 2 / Relay 3，例如每节点独立状态页或节点切换器，但每个节点仅读取该节点自己的本地运行状态与链上收入）。
-- **展示内容**：
-  - 本节点标识（如 `relay-1` / `relay-2` / `relay-3`）、公钥（Ed25519 pub）、监听地址、是否出口节点（Exit）；
-  - 实时统计：当前承载 circuit 数、收到的有效 Grant 数量、转发的前向/反向帧数与字节数、已签发的双签 Receipt 数量；
-  - 本节点的链上收入余额（查询合约 `relayBalances(nodePub)`）与待结算金额。
-- **操作按钮**：
-  - **一键提交结算**：把本节点本地收到的双签 `LinkReceipt` 提交给 `escrowd /v1/receipts/settle`，实时看到链上 `relayBalances` 增长，再次点击演示**幂等不重复结算**。
-- **隐私边界**：Relay UI **看不到**买家以太坊地址、看不到买家充值记录、看不到盲券批次，只能看到匿名 Grant、本跳密文流量统计和自己的收入。
-
-### 3.2 需要补齐的一处后端小缺口（Client 侧 EVM 买券衔接）
-当前代码盘点结论：
-- `cmd/matrixlab/scheme_a_cmd.go` 里的 `buy-vouchers` 目前只调 `cli.MintBlindVoucher`（本地 JSON 模式专用接口）；
-- EVM 模式下，用户必须先自己上链调用 `buyVoucherBatch(keyId, count, batchId, commitment)`，再向 `escrowd` 调用 `/v1/vouchers/mint-batch-item` 拿到盲签并解盲生成标准 `wallet.json`。
-- `onion-relay` 和 `onion-client` 的兑换（`/v1/grants/redeem`）、结算（`/settle`）、退款（`/refund-grant`、`/refund-voucher`）已经走通用 `escrowd` HTTP 接口，可直接对接 EVM 模式的 `escrowd`。
-
-因此下一阶段实施顺序建议为：
-1. **步骤 1（打通 Client EVM 买券 + 状态暴露）**：
-   - 给本地 Go 侧补齐 EVM 买券封装（支持在本地 Anvil 下走真实 `buyVoucherBatch` + `/v1/vouchers/mint-batch-item` + RFC 9474 解盲落盘标准 `wallet.json`）；
-   - 给 `onion-relay` / `onion-client` 或轻量 Demo 协调器补上只读状态 HTTP JSON 接口（供 Relay UI / Client UI 拉取真实运行数据，不伪造数据）。
-2. **步骤 2（实现三角色轻量 Web UI）**：
-   - Operator UI（例如 `escrowd` 同源 `/ui` 或独立静态面板）：连真实 `/v1/admin/status`、`/v1/offerings`、`/v1/admin/credits/issue`、`/v1/admin/pause`；
-   - Client UI：连本地 Client/Buyer 后端，展示余额、钱包、购买盲券、发流量、退款；
-   - Relay UI：连本地 Relay 节点状态与结算接口，展示本跳流量/Grant/Receipt、一键结算、查看链上 `relayBalances`。
-3. **步骤 3（大作业一键演示脚本 + 傻瓜式演示指南）**：
-   - 保留现有 `scripts/dev_evm_local.sh`（单开本地 EVM + 合约 + `escrowd`）不被破坏；
-   - 新增或扩展一键演示入口，启动后在终端直接打印 3 个可点击的本地浏览器 URL（Operator / Client / Relay）以及每一步在页面上点什么、会出现什么变化。
+1. **坦诚说明总控台（`admin`）能做什么、不能做什么**：
+   - **总控台能做的（演示管理员权限）**：启停实验进程、调用 `depositCredit` 发放虚拟测试积分、调用 `setPaused` 暂停/恢复账本、注册/吊销盲签密钥集。
+   - **总控台绝对做不到的（合约与密码学硬边界）**：不能私自扣用户账上的钱（只有用户私钥调 `buyVoucherBatch` 可扣）、不能破坏资金守恒（合约 `_assertConserved()` 强制回滚）、不能伪造中继双签收据或篡改已结算余额、看不到用户私钥/盲券号/退款地址和 Alice ↔ Bob 明文消息。
+2. **如何制衡总控台？—— 新增独立只读「监督方 (`/auditor`)」**：
+   - 权限完全隔离（`ScopeAuditor`，**零写接口**，不能增发、不能暂停、不能控节点），只能做**公开独立核验**：
+     - 直接调用链上只读 RPC（`eth_call` + `eth_getLogs`），不轻信总控台返回的数据；
+     - 监控管理员一切敏感动作：**只要总控台额外发了积分或点了暂停，监督方立刻触发告警并把链上块号和事件写进公开审计流水**；
+     - 独立把 5 个中继节点的「双签收据确认额」与「账本实到余额」逐一比对，校验三跳公平性与未入选节点零流量隔离。
+   - **生产化演进方向（答辩可主动提出）**：在真实主网部署时，应把合约 `admin` 改为 **多签钱包 + 时间锁（Timelock + Multisig）**，把铸币权替换为真实资产质押入金（彻底取消任意 `depositCredit`），并把 VVA 拆为 **门限盲签委员会**，从机制上消除单点管理员权限。
 
 ---
 
-## 4. 当前已有的测试与运行方式（人话对照表）
+## 6. 已完成的验证记录（2026-12-24）
 
-下一阶段改动前后，均可按此表验证，**所有命令都在仓库根目录执行**：
-
-| 想测什么 | 开几个终端 | 具体命令 | 这步干了什么 / 通过标志 |
-|---|---|---|---|
-| **1. 只跑自动化单元测试（最基础体检）** | 1 个终端 | `umask 0022 && go test -race -count=1 ./internal/escrow ./cmd/escrowd` | 自动拉起临时 Anvil 跑全部 EVM 单元 + 16 组 3B 故障注入测试；看到 `ok dvpn-sim/internal/escrow` 和 `ok dvpn-sim/cmd/escrowd` 即通过 |
-| **2. 跑合约测试 + 一次性链上烟雾测试** | 1 个终端 | `umask 0022 && bash scripts/run_evm1_anvil_smoke.sh` | 跑 Foundry 合约单测/fuzz + 临时 Anvil 全生命周期脚本；看到 `OK: EVM-1 Anvil live smoke test passed` 即通过（注意：此脚本会清理 `contracts/broadcast/Deploy.s.sol/31337`） |
-| **3. 跑真实三跳洋葱 + TUN 端到端演示（本地文件账本版）** | 1 个终端 | `umask 0022 && PADDING_MODE=fixed bash scripts/run_scheme_a_e2e.sh` | 在本机 Linux `netns` + 真实 TUN 网卡上跑完整 3 跳洋葱 + 盲券 + 自动续期 + 结算 + 退款 + 重启守恒；看到 `OK: Full Scheme A E2E passed` 即通过（当前使用本地文件账本，非 EVM） |
-| **4. 长期挂起本地 EVM 环境供手动调试 / 后续 UI 连接** | 2 个终端 | **终端 1**：`bash scripts/dev_evm_local.sh --seed-alice 300000`（加 `--keep-state` 可跨重启保留数据）<br>**终端 2**：`source /tmp/dvpn-dev-evm/env.sh` 后执行终端 1 打印的 `curl` 命令 | **终端 1** 持续运行本机 Anvil + 已部署合约 + EVM 版 `escrowd`，不要关（想停按 `Ctrl-C`）；**终端 2** 用来查状态、充测试积分、买券调试 |
+- **静态与前端审计**：全部 6 份前端 JS（含 `auditor.js`、`dest.js`）通过 `node --check`；全站 HTML/JS 核查 `邮箱/收件箱/投递/签收/留言板` 为 0 命中；DOM ID 全量静态交叉核对 0 缺失；`git diff --check`、`go vet ./...`、`go build ./...` 通过；`contracts/` 与仓库 `bin/` 保持未修改。
+- **Go 竞态与安全隔离回归**：`go test -race -count=1 ./internal/onioncircuit ./internal/runtimeview ./internal/lab/... ./cmd/matrixlab ./cmd/matrixgate ./internal/dhtnet` 全部通过（含 6 券出口上行计费与防黑洞测试、TLS 1.3 探测测试、`ScopeDest`/`ScopeAuditor` 跨角色 403 拒绝与零秘密泄露审计）。
+- **智能合约与不变量测试**：`forge test` 11/11 通过（含 64 轮 / 2,048 次调用资金守恒模糊测试）。
+- **实机全链路与独立监督方验收**：实测 `scheme-a-evm-local`（24h 授权、Alice ↔ Bob TLS 1.3 对话、出口仅见密文、3 跳等额收款、总控台暂停/增发立即被 `/auditor` 经链上 `eth_getLogs` 捕获告警）全部通过，零残留进程。
 
 ---
 
-## 5. 下一阶段 Agent 的执行约束与验收标准
+## 7. 不可破坏的约束与交接红线
 
-1. **先读源码再动手**：改代码前必须先读 `cmd/escrowd/main.go`、`internal/escrow/http.go`、`cmd/matrixlab/onion_cmd.go`、`cmd/matrixlab/scheme_a_cmd.go`、`scripts/dev_evm_local.sh`。
-2. **禁止假数据 / 假流程**：UI 展示的余额、盲券、Grant、Receipt、守恒状态必须全部来自真实 `escrowd` / Anvil / `onion-relay` / `onion-client` 状态，不得写死 mock 数据糊弄展示。
-3. **严格区分角色与隐私边界**：
-   - 浏览器中**绝不保存** Admin / VVA / Buyer 私钥；
-   - Relay UI 不得读取 Admin Token 或展示买家身份信息；
-   - Client UI 不得展示全网其他用户的账本余额。
-4. **保持现有成果不回退**：
-   - 不改 `contracts/src/DVPNVoucherTreasury.sol`（除非经用户明确同意）；
-   - 不破坏 `scripts/dev_evm_local.sh` 的目录防误删保护、`--keep-state` 持久化与 `env.sh` 零私钥约束；
-   - 完成后必须实测：`go test -race -count=1 ./internal/escrow ./cmd/escrowd`、`go test ./...`、`go build ./...`、以及启动完整 UI 后在浏览器/HTTP 实测三个角色的全部核心操作。
-5. **Base Sepolia 公共测试网**：继续保持**延后可选**，除非用户明确提出再单独开启，不得将其作为 UI 或大作业演示的前置依赖。
-6. **汇报风格要求**：给用户汇报时务必**说人话**——写清楚开了几个终端、每个终端跑什么、浏览器打开哪几个网址、每个按钮点了之后后台发生了什么、屏幕上能看到什么变化。
+1. **Git 红线**：严禁未经用户明确指令执行 `git push`、`git commit`、`git reset --hard`、`git clean`、`git checkout` 或修改仓库 `bin/*` 目录；`contracts/src/DVPNVoucherTreasury.sol` 保持冻结。
+2. **安全隔离红线**：所有 Anvil 测试私钥与角色令牌绝不进入 HTML、DOM、API 响应或验收报告。
+3. **诚实边界**：本原型仅面向单机课程实验与虚拟测试积分；双签收据证明逐跳密文转发与双向回包闭环，不等价于外部公网单向物理交付证明；固定帧填充不能对抗全局被动流量相关性分析。

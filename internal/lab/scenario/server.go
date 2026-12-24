@@ -73,6 +73,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/lab/", s.handleLabAsset)
 	s.mux.HandleFunc("/client", s.handleClientPage)
 	s.mux.HandleFunc("/client/", s.handleClientAsset)
+	s.mux.HandleFunc("/dest", s.handleDestPage)
+	s.mux.HandleFunc("/dest/", s.handleDestAsset)
+	s.mux.HandleFunc("/auditor", s.handleAuditorPage)
+	s.mux.HandleFunc("/auditor/", s.handleAuditorAsset)
 	s.mux.HandleFunc("/relay/", s.handleRelayRoute)
 
 	// Explicit login endpoint (used in -strict-auth mode or manual role switching).
@@ -92,6 +96,8 @@ func (s *Server) registerRoutes() {
 	// Client UI API (strictly auth.ScopeClient).
 	s.mux.HandleFunc("/api/client/session", s.requireRole(auth.ScopeClient, false, s.handleSessionInfo))
 	s.mux.HandleFunc("/api/client/state", s.requireRole(auth.ScopeClient, false, s.handleClientState))
+	s.mux.HandleFunc("/api/client/users", s.requireRole(auth.ScopeClient, true, s.handleClientCreateUser))
+	s.mux.HandleFunc("/api/client/users/select", s.requireRole(auth.ScopeClient, true, s.handleClientSelectUser))
 	s.mux.HandleFunc("/api/client/connect", s.requireRole(auth.ScopeClient, true, s.handleClientConnect))
 	s.mux.HandleFunc("/api/client/disconnect", s.requireRole(auth.ScopeClient, true, s.handleClientDisconnect))
 	s.mux.HandleFunc("/api/client/traffic", s.requireRole(auth.ScopeClient, true, s.handleClientTraffic))
@@ -99,6 +105,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/client/wallet/recover", s.requireRole(auth.ScopeClient, true, s.handleClientRecover))
 	s.mux.HandleFunc("/api/client/refunds/claim", s.requireRole(auth.ScopeClient, true, s.handleClientRefunds))
 	s.mux.HandleFunc("/api/client/events", s.requireRole(auth.ScopeClient, false, s.handleRoleEvents))
+
+	// Destination / Bob Peer Client UI API (strictly auth.ScopeDest).
+	s.mux.HandleFunc("/api/dest/session", s.requireRole(auth.ScopeDest, false, s.handleSessionInfo))
+	s.mux.HandleFunc("/api/dest/state", s.requireRole(auth.ScopeDest, false, s.handleDestState))
+	s.mux.HandleFunc("/api/dest/reply", s.requireRole(auth.ScopeDest, true, s.handleDestReply))
+	s.mux.HandleFunc("/api/dest/events", s.requireRole(auth.ScopeDest, false, s.handleRoleEvents))
+
+	// Independent Read-Only Auditor UI API (strictly auth.ScopeAuditor, ZERO write endpoints!).
+	s.mux.HandleFunc("/api/auditor/session", s.requireRole(auth.ScopeAuditor, false, s.handleSessionInfo))
+	s.mux.HandleFunc("/api/auditor/state", s.requireRole(auth.ScopeAuditor, false, s.handleAuditorState))
+	s.mux.HandleFunc("/api/auditor/events", s.requireRole(auth.ScopeAuditor, false, s.handleRoleEvents))
 
 	// Relay UI API (strictly isolated per relay: auth.RelayScope(id)).
 	s.mux.HandleFunc("/api/relay/", s.handleRelayAPI)
@@ -165,6 +182,88 @@ func (s *Server) handleClientAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) handleDestPage(w http.ResponseWriter, r *http.Request) {
+	if !s.mgr.Auth().StrictAuth() {
+		_ = s.mgr.Auth().IssueRoleCookie(w, auth.ScopeDest)
+	}
+	serveEmbedFile(w, "dest/index.html", "text/html; charset=utf-8")
+}
+
+func (s *Server) handleDestAsset(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/dest/")
+	if rel == "" || rel == "index.html" {
+		s.handleDestPage(w, r)
+		return
+	}
+	if rel == "dest.js" {
+		serveEmbedFile(w, "dest/dest.js", "application/javascript; charset=utf-8")
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) handleDestState(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	s.recordPerf("GET /api/dest/state", w, func(cw http.ResponseWriter) {
+		writeAPIJSON(cw, http.StatusOK, s.mgr.DestStateView(r.Context()))
+	})
+}
+
+func (s *Server) handleDestReply(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	if r.Method != http.MethodPost {
+		writeAPIError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		RunID string `json:"run_id"`
+		Reply string `json:"reply"`
+		Clear bool   `json:"clear"`
+	}
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	res, err := s.mgr.DestUpdatePeerConfig(r.Context(), req.RunID, req.Reply, req.Clear)
+	if err != nil {
+		writeStructuredLabErr(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAuditorPage(w http.ResponseWriter, r *http.Request) {
+	if !s.mgr.Auth().StrictAuth() {
+		_ = s.mgr.Auth().IssueRoleCookie(w, auth.ScopeAuditor)
+	}
+	serveEmbedFile(w, "auditor/index.html", "text/html; charset=utf-8")
+}
+
+func (s *Server) handleAuditorAsset(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/auditor/")
+	if rel == "" || rel == "index.html" {
+		s.handleAuditorPage(w, r)
+		return
+	}
+	if rel == "auditor.js" {
+		serveEmbedFile(w, "auditor/auditor.js", "application/javascript; charset=utf-8")
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) handleAuditorState(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	s.recordPerf("GET /api/auditor/state", w, func(cw http.ResponseWriter) {
+		writeAPIJSON(cw, http.StatusOK, s.mgr.AuditorStateView(r.Context()))
+	})
 }
 
 func (s *Server) handleRelayRoute(w http.ResponseWriter, r *http.Request) {
@@ -494,6 +593,48 @@ func (s *Server) handleClientState(w http.ResponseWriter, r *http.Request, _ *au
 	})
 }
 
+func (s *Server) handleClientCreateUser(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	if r.Method != http.MethodPost {
+		writeAPIError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		RunID string `json:"run_id"`
+		Name  string `json:"name"`
+	}
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	u, err := s.mgr.ClientCreateUser(r.Context(), req.RunID, req.Name)
+	if err != nil {
+		writeStructuredLabErr(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusCreated, map[string]any{"ok": true, "user": u})
+}
+
+func (s *Server) handleClientSelectUser(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	if r.Method != http.MethodPost {
+		writeAPIError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		RunID  string `json:"run_id"`
+		UserID string `json:"user_id"`
+	}
+	if err := decodeAPIJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	u, err := s.mgr.ClientSelectUser(r.Context(), req.RunID, req.UserID)
+	if err != nil {
+		writeStructuredLabErr(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "user": u})
+}
+
 func (s *Server) handleClientConnect(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
 	if r.Method != http.MethodPost {
 		writeAPIError(w, http.StatusMethodNotAllowed, "POST required")
@@ -503,12 +644,13 @@ func (s *Server) handleClientConnect(w http.ResponseWriter, r *http.Request, _ *
 		RunID        string `json:"run_id"`
 		GrantTTLSec  int    `json:"grant_ttl_sec"`
 		RefreshRoute bool   `json:"refresh_route"`
+		GrantBytes   uint64 `json:"grant_bytes"`
 	}
 	if err := decodeAPIJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	resp, err := s.mgr.ClientConnect(r.Context(), req.RunID, req.GrantTTLSec, req.RefreshRoute)
+	resp, err := s.mgr.ClientConnectWithCap(r.Context(), req.RunID, req.GrantTTLSec, req.RefreshRoute, req.GrantBytes)
 	if err != nil {
 		writeStructuredLabErr(w, err)
 		return
@@ -543,12 +685,24 @@ func (s *Server) handleClientTraffic(w http.ResponseWriter, r *http.Request, _ *
 	var req struct {
 		RunID        string `json:"run_id"`
 		PayloadBytes int    `json:"payload_bytes"`
+		Target       string `json:"target"`
+		Message      string `json:"message"`
+		To           string `json:"to"`
+		FromLabel    string `json:"from_label"`
+		AppEncrypt   bool   `json:"app_encrypt"`
 	}
 	if err := decodeAPIJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	resp, err := s.mgr.ClientSendTraffic(r.Context(), req.RunID, req.PayloadBytes)
+	resp, err := s.mgr.ClientSendTargetTraffic(r.Context(), req.RunID, DPTrafficReq{
+		PayloadBytes: req.PayloadBytes,
+		Target:       req.Target,
+		Message:      req.Message,
+		To:           req.To,
+		FromLabel:    req.FromLabel,
+		AppEncrypt:   req.AppEncrypt,
+	})
 	if err != nil {
 		writeStructuredLabErr(w, err)
 		return
@@ -565,6 +719,7 @@ func (s *Server) handleClientBuyVouchers(w http.ResponseWriter, r *http.Request,
 		RunID     string `json:"run_id"`
 		RequestID string `json:"request_id"`
 		Count     uint32 `json:"count"`
+		Source    string `json:"source"`
 	}
 	if err := decodeAPIJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
@@ -576,7 +731,7 @@ func (s *Server) handleClientBuyVouchers(w http.ResponseWriter, r *http.Request,
 	if req.Count == 0 {
 		req.Count = 5
 	}
-	res, err := s.mgr.ClientBuyVouchers(r.Context(), req.RunID, req.RequestID, req.Count)
+	res, err := s.mgr.ClientBuyVouchersFrom(r.Context(), req.RunID, req.RequestID, req.Count, req.Source)
 	if err != nil {
 		writeStructuredLabErr(w, err)
 		return

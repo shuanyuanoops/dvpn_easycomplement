@@ -283,6 +283,18 @@ func BuyVoucherBatchEVM(ctx context.Context, cfg BuyerBatchConfig) (*BuyerBatchR
 		if ks == nil {
 			return nil, fmt.Errorf("%w: no matching ACTIVE issuer keyset", ErrKeySetNotFound)
 		}
+		// Pre-check account balance BEFORE persisting a new batch journal so
+		// deterministic insufficient-balance failures leave zero orphan journals.
+		if ks.Denomination > 0 {
+			bal, berr := escrowCLI.AccountBalance(ctx, buyerAddr.Hex())
+			if berr != nil {
+				return nil, fmt.Errorf("escrow/evm-buyer: check account balance: %w", berr)
+			}
+			if bal/ks.Denomination < uint64(cfg.Count) {
+				return nil, fmt.Errorf("%w: account %s has %d, need %d for %d vouchers (none purchased)",
+					ErrInsufficientBalance, buyerAddr.Hex(), bal, uint64(cfg.Count)*ks.Denomination, cfg.Count)
+			}
+		}
 		j, perr := blindvoucher.PrepareVoucherBatch(ks, buyerAddr.Hex(), cfg.Count)
 		if perr != nil {
 			return nil, fmt.Errorf("escrow/evm-buyer: prepare batch: %w", perr)

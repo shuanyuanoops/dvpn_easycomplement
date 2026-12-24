@@ -112,7 +112,9 @@ type circuitHop struct {
 	downFwdSend    *onionmeter.SenderMeter
 	downFwdQ       chan []byte
 	downRevRecv    *onionmeter.ReceiverMeter
-	pendingDownFwd *onionmeter.LinkGrant // Scheme A: paired Escrow-backed grants before CmdLinkHello v3
+	exitFwdCircID  CircID                  // independent hop-local CircID for optional 6th Exit FORWARD Grant
+	exitFwdSend    *onionmeter.SenderMeter // response-coupled Exit FORWARD meter (only active when client funds voucherSubExitFwd)
+	pendingDownFwd *onionmeter.LinkGrant   // Scheme A: paired Escrow-backed grants before CmdLinkHello v3
 	pendingDownRev *onionmeter.LinkGrant
 	downInstallMu  sync.Mutex
 	installAckCh   chan []byte
@@ -176,6 +178,12 @@ type RelayNode struct {
 	done             chan struct{}
 	closeOnce        sync.Once
 	observedRoleMask atomic.Uint32
+
+	obsMu       sync.Mutex
+	obsRing     [wireObsRingSize]rawWireCapture
+	obsCount    uint64
+	obsLastNano int64
+	obsLastDir  string
 }
 
 // NewRelayNode starts a multi-circuit onion relay listening on listenAddr.
@@ -251,8 +259,48 @@ func (r *RelayNode) getReceiptBatcher() *receiptBatcher {
 		log.Printf("onion relay %s: open receipt WAL %q failed: %v", r.Label, r.Meter.ReceiptWALPath, err)
 		return nil
 	}
+	if b.WAL() != nil {
+		if existing, aerr := b.WAL().AllReceipts(); aerr == nil && len(existing) > 0 {
+			r.receiptsMu.Lock()
+			for _, rcpt := range existing {
+				if rcpt == nil {
+					continue
+				}
+				key := rcpt.LinkKey()
+				if cur, ok := r.receipts[key]; !ok || rcpt.Seq >= cur.Seq {
+					r.receipts[key] = rcpt.Clone()
+				}
+			}
+			r.receiptsMu.Unlock()
+		}
+	}
 	r.batcher = b
 	return b
+}
+
+// InitReceiptWAL eagerly opens the configured ReceiptWAL (if any) and hydrates
+// previously durable dual-signed LinkReceipts into memory so a relay restart
+// never overwrites receipts.json with an empty array on SIGUSR1 or shutdown.
+func (r *RelayNode) InitReceiptWAL() {
+	_ = r.getReceiptBatcher()
+}
+
+// LoadArchivedGrants hydrates previously persisted LinkGrants into memory
+// (used on relay restart so grants.json and UI summaries remain intact).
+func (r *RelayNode) LoadArchivedGrants(grants []*onionmeter.LinkGrant) {
+	if len(grants) == 0 {
+		return
+	}
+	r.grantsMu.Lock()
+	defer r.grantsMu.Unlock()
+	for _, g := range grants {
+		if g == nil || g.GrantHash == "" {
+			continue
+		}
+		if _, ok := r.grants[g.GrantHash]; !ok {
+			r.grants[g.GrantHash] = g.Clone()
+		}
+	}
 }
 
 func (r *RelayNode) flushReceiptBatch() {
@@ -340,8 +388,11 @@ func (r *RelayNode) storeArchivedReceiptMemory(rcpt *onionmeter.LinkReceipt) {
 		return
 	}
 	cp := rcpt.Clone()
+	key := cp.LinkKey()
 	r.receiptsMu.Lock()
-	r.receipts[cp.LinkKey()] = cp
+	if cur, ok := r.receipts[key]; !ok || cp.Seq >= cur.Seq {
+		r.receipts[key] = cp
+	}
 	r.receiptsMu.Unlock()
 	r.Stats.ReceiptsSigned.Add(1)
 	if r.Meter != nil && r.Meter.OnReceipt != nil {
@@ -741,6 +792,7 @@ func (r *RelayNode) SendReverse(upCircID CircID, ipPayload []byte, cellSize int)
 	if r.Observer != nil {
 		r.Observer(r.Label, st.hop, "reverse", wire)
 	}
+	r.recordWireObservation("REVERSE", st.hop, nil, &st.upCircID, nil, wire, ipPayload)
 	write := func() error { return r.writeUDP(wire, st.upAddr) }
 	if revSender != nil {
 		err = revSender.WriteReserved(res, write)
@@ -822,6 +874,8 @@ func (r *RelayNode) handlePacket(raw []byte, remote *net.UDPAddr) {
 		r.handleGrantInstallAck(raw)
 	case CmdMeterAckConfirm:
 		r.handleMeterAckConfirm(raw)
+	case CmdExitFwdAck:
+		r.handleExitFwdAck(raw)
 	}
 }
 
@@ -861,22 +915,29 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 	if len(raw) > WireHeaderSize+2+len(sealedInit) {
 		ctrlPadLen = len(raw)
 	}
+	var exitFwdCID CircID
+	if ticket.Hop == privroute.HopExit {
+		if cid, cerr := NewCircID(); cerr == nil {
+			exitFwdCID = cid
+		}
+	}
 	stCtx, stCancel := context.WithCancel(context.Background())
 	st := &circuitHop{
-		streaming:    r.Meter != nil && r.Meter.StreamPolicy != "",
-		upCircID:     upCircID,
-		upAddr:       copyUDPAddr(remote),
-		downAddr:     downAddr,
-		hop:          ticket.Hop,
-		epoch:        ticket.Epoch,
-		expiresAt:    ticket.ExpiresAt,
-		nextPub:      append([]byte(nil), ticket.NextPub...),
-		ctrlPadLen:   ctrlPadLen,
-		keys:         keys,
-		fwdReplay:    &ReplayWindow{},
-		ctx:          stCtx,
-		cancel:       stCancel,
-		installAckCh: make(chan []byte, 16),
+		streaming:     r.Meter != nil && r.Meter.StreamPolicy != "",
+		upCircID:      upCircID,
+		upAddr:        copyUDPAddr(remote),
+		downAddr:      downAddr,
+		hop:           ticket.Hop,
+		epoch:         ticket.Epoch,
+		expiresAt:     ticket.ExpiresAt,
+		nextPub:       append([]byte(nil), ticket.NextPub...),
+		ctrlPadLen:    ctrlPadLen,
+		keys:          keys,
+		fwdReplay:     &ReplayWindow{},
+		exitFwdCircID: exitFwdCID,
+		ctx:           stCtx,
+		cancel:        stCancel,
+		installAckCh:  make(chan []byte, 16),
 	}
 	st.lastActive.Store(now.UnixNano())
 	r.mu.Lock()
@@ -1065,8 +1126,6 @@ func (r *RelayNode) handleData(cid CircID, raw []byte) {
 			return
 		}
 		stFwd.lastActive.Store(now.UnixNano())
-		r.Stats.FwdFrames.Add(1)
-		r.Stats.FwdBytes.Add(uint64(len(raw)))
 
 		stFwd.meterMu.RLock()
 		upRecv := stFwd.upFwdRecv
@@ -1096,12 +1155,24 @@ func (r *RelayNode) handleData(cid CircID, raw []byte) {
 				r.sendMeterAck(stFwd.upAddr, stFwd.upCircID, ack, stFwd.ctrlPadLen)
 			}
 		}
+		r.Stats.FwdFrames.Add(1)
+		r.Stats.FwdBytes.Add(uint64(len(raw)))
 		if stFwd.hop == privroute.HopExit {
+			stFwd.meterMu.RLock()
+			exitSender := stFwd.exitFwdSend
+			stFwd.meterMu.RUnlock()
+			if exitSender != nil {
+				if res, rerr := exitSender.TryReserve(uint64(len(raw))); rerr == nil {
+					_ = exitSender.MarkSent(res)
+				}
+			}
+			r.recordWireObservation("FORWARD", stFwd.hop, &stFwd.upCircID, nil, raw, nil, exitPayload)
 			if r.OnExitPacket != nil {
 				r.OnExitPacket(stFwd.upCircID, exitPayload)
 			}
 			return
 		}
+		r.recordWireObservation("FORWARD", stFwd.hop, &stFwd.upCircID, &stFwd.downCircID, raw, nextWire, nil)
 		if downQ != nil {
 			// Watermark-aware enqueue into per-link async backpressure worker
 			// (emits CmdBackpressure upstream at soft watermark and RED early
@@ -1156,6 +1227,7 @@ func (r *RelayNode) handleData(cid CircID, raw []byte) {
 			return
 		}
 		stRev.lastActive.Store(now.UnixNano())
+		r.recordWireObservation("REVERSE", stRev.hop, &stRev.downCircID, &stRev.upCircID, raw, wrapped, nil)
 		if upQ != nil {
 			r.enqueueWithThreshold(stRev, upQ, wrapped, dirReverse, stRev.downAddr, stRev.downCircID, 0)
 			return
@@ -1565,8 +1637,15 @@ type ClientCircuit struct {
 	meterCfg          *MeterConfig
 	receiptPriv       ed25519.PrivateKey
 	receiptPub        ed25519.PublicKey
+	exitAckPriv       ed25519.PrivateKey // independent ephemeral key for Exit FORWARD response-coupled receipts (unlinkable to Entry's receiptPub)
+	exitAckPub        ed25519.PublicKey
 	fwdSend           *onionmeter.SenderMeter
 	revRecv           *onionmeter.ReceiverMeter
+	exitFwdMu         sync.Mutex
+	exitFwdRecv       *onionmeter.ReceiverMeter
+	exitFwdPending    []pendingExitCell
+	exitFwdLastRevAt  time.Time
+	exitFwdTrailing   int
 	BackpressureRecv  atomic.Uint64
 	receiptsMu        sync.Mutex
 	receipts          map[string]*onionmeter.LinkReceipt
@@ -1579,6 +1658,7 @@ type ClientCircuit struct {
 	spareVouchers     []*blindvoucher.WalletEntry
 	revRenewing       atomic.Bool
 	lastRevRenewHash  string
+	lastRenewErr      string
 	journal           *blindvoucher.RedemptionJournal
 	receiptBatcher    *receiptBatcher
 	voucherAckCh      chan []byte
@@ -1795,6 +1875,16 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 		}
 		cc.receiptPriv = priv
 		cc.receiptPub = priv.Public().(ed25519.PublicKey)
+		if exitPub, exitPriv, eerr := ed25519.GenerateKey(rand.Reader); eerr == nil {
+			cc.exitAckPriv = exitPriv
+			cc.exitAckPub = exitPub
+		} else {
+			if cc.receiptBatcher != nil {
+				_ = cc.receiptBatcher.Close()
+			}
+			ccCancel()
+			return nil, eerr
+		}
 
 		if meter.escrowEnabled() {
 			// Scheme A: fund all 5 paid relay links via onion-encrypted blind
@@ -2031,6 +2121,7 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 	}
 	c.FwdFrames.Add(1)
 	c.FwdBytes.Add(uint64(len(wire)))
+	c.recordExitFwdSent(uint64(len(wire)))
 	if c.stream != nil {
 		c.stream.observe(false, uint64(len(wire)))
 	}
@@ -2134,6 +2225,7 @@ func (c *ClientCircuit) RecvPacket() ([]byte, error) {
 		}
 		c.RevFrames.Add(1)
 		c.RevBytes.Add(uint64(len(raw)))
+		c.onExitResponseObserved()
 		return plain, nil
 	}
 }
@@ -2228,6 +2320,7 @@ func (c *ClientCircuit) FlushReceipts() {
 			}
 		}
 	}
+	c.flushExitFwdAcks()
 	if cell, err := EncodeControlCell(CmdMeterFlush, c.CircID, nil, c.FixedCellSize); err == nil {
 		_ = c.writeFrame(cell)
 	}

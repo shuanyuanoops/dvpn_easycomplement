@@ -5,7 +5,9 @@
   let lastProcsSig = "";
   let lastKeysetsSig = "";
   let lastRunsSig = "";
+  let lastAccountsSig = "";
   let lastLoadedReportKey = "";
+  const errState = { lastText: "", dismissedText: "" };
 
   const statusScheduler = U.createRefreshScheduler({
     fetchFn: async function () {
@@ -24,7 +26,7 @@
     },
     minIntervalMs: 1200,
     onError: function (e) {
-      U.showToast("拉取状态失败: " + e.message, "err");
+      U.showToast("刷新失败：" + e.message, "err");
     },
   });
 
@@ -41,6 +43,11 @@
     const active = running || st.state === "CREATED";
     const admin = running && st.escrow_reachable === "VERIFIED";
     const prediction = document.getElementById("sel-transfer").value === "stream";
+    const isDemoMode = document.getElementById("sel-transfer").value === "demo";
+    document.getElementById("sel-billing-tier").disabled = busy || !isDemoMode;
+    document.getElementById("sel-auto-settle").disabled = busy || !isDemoMode;
+    const exitFwdEl = document.getElementById("use-exit-fwd");
+    if (exitFwdEl) exitFwdEl.disabled = busy || !isDemoMode;
     document.getElementById("sel-reverse-cap").disabled = busy || !prediction;
     document.getElementById("use-buffer").disabled = busy || !prediction;
     document.getElementById("btn-stop").disabled = busy || !active;
@@ -50,66 +57,63 @@
     document.getElementById("btn-toggle-pause").disabled = busy || !admin;
   }
 
-  function formatPerfHint(st) {
-    const parts = [];
-    const bs = st.bus_stats;
-    if (bs && typeof bs === "object") {
-      parts.push("SSE 订阅 " + (bs.subscribers || 0) + "/丢弃 " + (bs.dropped_slow || 0));
-    }
-    const pm = st.perf_metrics && st.perf_metrics["GET /api/lab/status"];
-    if (pm && pm.count > 0) {
-      parts.push("API P95 " + pm.p95_ms + "ms");
-    }
-    return parts.length ? (" · " + parts.join(" · ")) : "";
+  function ledgerFriendlyLabel(mode) {
+    if (mode === "evm-anvil-31337") return "本地链 31337";
+    if (mode === "local-go-json") return "轻量账本";
+    if (mode === "onion-local") return "本地收据";
+    return "未启用";
+  }
+
+  function updateConservationBar(c) {
+    const total = Number(c.total_deposited || 0);
+    const pct = (v) => total > 0 ? Math.max(0, Math.min(100, (Number(v || 0) / total) * 100)).toFixed(2) + "%" : "0%";
+    document.getElementById("seg-acct").style.width = pct(c.accounts_total);
+    document.getElementById("seg-res").style.width = pct(c.issuer_reserve);
+    document.getElementById("seg-lock").style.width = pct(c.grant_locked_total);
+    document.getElementById("seg-relay").style.width = pct(c.relay_balance_total);
   }
 
   function renderStatus(st) {
     if (lastStatus && st.run_id !== lastStatus.run_id) {
       lastLoadedReportKey = "";
-      setTextIfChanged("rep-meta", "本次运行尚无报告");
-      document.getElementById("tbl-report").replaceChildren();
+      errState.dismissedText = "";
+      setTextIfChanged("rep-meta", "无");
+      document.getElementById("tbl-report").innerHTML = '<tr><td colspan="6" class="muted">暂无</td></tr>';
     }
     lastStatus = st;
     U.setActiveRunID(st.run_id || "");
 
-    const errBox = document.getElementById("lab-error-box");
-    if (st.last_error) {
-      errBox.style.display = "block";
-      errBox.textContent = "最近错误：" + st.last_error;
-    } else {
-      errBox.style.display = "none";
-    }
-
-    const envBadge = document.getElementById("lab-env-badge");
-    if (st.evm && st.evm.enabled) {
-      envBadge.textContent = st.evm.network_label || "Local Anvil 31337 · Test Only";
-    } else {
-      envBadge.textContent = (st.environment || "本地模拟 / Test Only") + " · " + (st.ledger_mode || "none");
-    }
-
-    setTextIfChanged(
-      "lab-updated",
-      "来源：" + (st.source || "lab-supervisor") + " · " + U.fmtTime(st.updated_at) + formatPerfHint(st)
-    );
+    U.renderErrorBox("lab-error-box", st.last_error || "", errState);
+    setTextIfChanged("lab-env-badge", (st.evm && st.evm.enabled) ? "本地链 31337" : "本地模拟");
+    setTextIfChanged("lab-updated", U.fmtTime(st.updated_at));
     setTextIfChanged("kpi-run-id", st.run_id || "-");
     setTextIfChanged("kpi-run-dir", st.run_dir || "-");
     document.getElementById("kpi-run-state").innerHTML = U.statePill(st.state || "IDLE");
-    setTextIfChanged("kpi-profile", (st.profile || "-") + (st.padding_mode ? " / " + st.padding_mode : ""));
+    setTextIfChanged("kpi-profile", st.profile || "未启动");
+
+    const accounts = st.accounts || [];
+    const acctSig = JSON.stringify(accounts);
+    if (acctSig !== lastAccountsSig) {
+      lastAccountsSig = acctSig;
+      const selUser = document.getElementById("sel-credit-user");
+      if (selUser) {
+        const prevVal = selUser.value;
+        selUser.innerHTML = accounts.length
+          ? accounts.map((a) => '<option value="' + U.esc(a.account) + '">' + U.esc(String(a.name || "Alice").replace(/\s*\(默认用户\)\s*$/, "")) + "</option>").join("")
+          : '<option value="">Alice</option>';
+        if (prevVal && Array.from(selUser.options).some((o) => o.value === prevVal)) {
+          selUser.value = prevVal;
+        }
+      }
+    }
+
     const t = st.transfer || {};
     const bg = st.background || {};
-    const policy = t.mode === "stream"
-      ? (t.double_buffer ? " 双缓冲" : " 单缓冲") + (t.reverse_cap === "half" ? " · 反向上限 1/2" : " · 反向上限 1/3")
-      : "";
-    const options = (t.double_buffer ? " --double-buffer" : "") + (t.reverse_cap === "half" ? " --reverse-cap half" : "");
     const streaming = t.mode === "stream" || t.mode === "control";
-    setTextIfChanged("kpi-ledger", (st.ledger_mode || "none") + " · " + (t.mode || "demo"));
-    setTextIfChanged("transfer-live", streaming
-      ? t.mode + policy + " · 预算 " + t.budget + " · 票面 " + t.denomination + " · 授权 " + t.grant_bytes +
-        " B · 未确认上限 " + t.window_bytes + " B · TTL " + t.ttl_sec + " s · 宽限 " + t.grace_sec +
-        " s · 本连接后台实付 " + (bg.paid || 0) + " · 异常 " + (bg.errors || 0) + " · 过期未付 " + (bg.unpaid_bytes || 0) + " B"
-      : "小额演示使用手动结算");
-    document.getElementById("kpi-escrow-reach").innerHTML =
-      "Escrow: " + U.statePill(st.escrow_reachable || "N/A");
+    const autoSettle = !!st.auto_settle || streaming;
+    setTextIfChanged("kpi-ledger", ledgerFriendlyLabel(st.ledger_mode));
+    document.getElementById("kpi-escrow-reach").innerHTML = U.statePill(st.escrow_reachable || "N/A");
+    setTextIfChanged("transfer-live", autoSettle ? ("自动已付 " + U.fmtCredits(bg.paid || 0)) : "手动结算");
 
     if (st.has_report) {
       document.getElementById("kpi-report-state").innerHTML = U.statePill(st.report_passed ? "PASS" : "FAIL");
@@ -118,19 +122,27 @@
     }
 
     setBusy(busy);
-    setTextIfChanged("scenario-hint", st.scenario_ready
-      ? "完整验收会使用本次新运行，失败时回收本次进程。"
-      : "完整验收需要全新运行。保留当前演示可另开终端执行 bash scripts/run_lab_e2e.sh --profile " +
-        (st.profile || "scheme-a-evm-local") + (streaming ? " --mode " + t.mode + options : "") + " --run-once");
 
-    // Processes table (incremental: skip DOM rebuild when unchanged)
     const procs = st.processes || [];
+    const runningCount = procs.filter((p) => p.state === "RUNNING").length;
+    const failedCount = procs.filter((p) => p.state === "FAILED").length;
+    if (procs.length === 0) {
+      setTextIfChanged("kpi-procs-summary", "未启动");
+      setTextIfChanged("procs-drawer-meta", "0");
+    } else if (failedCount > 0) {
+      document.getElementById("kpi-procs-summary").innerHTML = U.statePill("FAILED") + " " + runningCount + "/" + procs.length;
+      setTextIfChanged("procs-drawer-meta", runningCount + "/" + procs.length);
+    } else {
+      setTextIfChanged("kpi-procs-summary", runningCount + " / " + procs.length + " 正常");
+      setTextIfChanged("procs-drawer-meta", runningCount + "/" + procs.length);
+    }
+
     const procsSig = JSON.stringify(procs);
     if (procsSig !== lastProcsSig) {
       lastProcsSig = procsSig;
       const tbody = document.getElementById("tbl-processes");
       if (procs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="muted">当前无托管子进程。</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">无</td></tr>';
       } else {
         tbody.innerHTML = procs.map((p) =>
           "<tr>" +
@@ -146,99 +158,79 @@
       }
     }
 
-    // EVM Manifest banner
     const evmBox = document.getElementById("evm-info-box");
     if (st.evm && st.evm.enabled) {
       evmBox.style.display = "block";
       evmBox.className = "notice " + (st.evm.verified ? "ok" : "warn");
-      evmBox.innerHTML =
-        "<strong>" + U.esc(st.evm.network_label) + "</strong> · ChainID=<span class=\"mono\">" + U.esc(st.evm.chain_id) +
-        "</span> · Treasury=<span class=\"mono\">" + U.esc(st.evm.contract_address) +
-        "</span> · DeployBlock=<span class=\"mono\">" + U.esc(st.evm.deploy_block) +
-        "</span> · CodeHash=<span class=\"mono\">" + U.esc(U.shortHex(st.evm.runtime_code_hash, 12)) +
-        "</span> · ManifestHash=<span class=\"mono\">" + U.esc(U.shortHex(st.evm.manifest_hash, 12)) + "</span>";
+      evmBox.innerHTML = "合约 <span class=\"mono\">" + U.esc(st.evm.contract_address) + "</span> · 块 #" + U.esc(st.evm.deploy_block);
     } else {
       evmBox.style.display = "none";
     }
 
-    // Treasury conservation & keysets
     const escSt = st.escrow_status;
     const consBanner = document.getElementById("cons-banner");
     const ksBody = document.getElementById("tbl-keysets");
+    const isStale = st.escrow_reachable !== "VERIFIED";
+
     if (!escSt) {
-      consBanner.className = "notice";
-      consBanner.textContent = st.escrow_reachable === "UNVERIFIED"
-        ? "Escrow 状态暂不可核验 (UNVERIFIED)，请检查 escrowd 日志。"
-        : "当前 Profile 未启用 Escrow 账本或尚未启动。";
-      ["c-deposited", "c-accounts", "c-reserve", "c-locked", "c-relays"].forEach((id) => {
-        setTextIfChanged(id, "-");
-      });
+      consBanner.innerHTML = '<span class="muted">未启动</span>';
+      updateConservationBar({});
+      ["c-deposited", "c-accounts", "c-reserve", "c-locked", "c-relays"].forEach((id) => setTextIfChanged(id, "-"));
       if (lastKeysetsSig !== "EMPTY") {
         lastKeysetsSig = "EMPTY";
-        ksBody.innerHTML = '<tr><td colspan="5" class="muted">暂无 KeySet 数据</td></tr>';
+        ksBody.innerHTML = '<tr><td colspan="5" class="muted">无</td></tr>';
       }
     } else {
       const c = escSt.conservation || {};
-      const isStale = st.escrow_reachable !== "VERIFIED";
-      consBanner.className = "notice " + (isStale ? "warn" : (c.conserved ? "ok" : "err"));
+      updateConservationBar(c);
       consBanner.innerHTML =
-        (isStale ? "<strong>缓存快照 (STALE)</strong>（显示最近一次已核验值） · " : "") +
-        "资金守恒核验：<strong>CONSERVED = " + U.esc(String(c.conserved)) + "</strong>" +
-        "（总发行 " + U.esc(c.total_deposited) + " = 账户 " + U.esc(c.accounts_total) +
-        " + 储备 " + U.esc(c.issuer_reserve) + " + Grant锁仓 " + U.esc(c.grant_locked_total) +
-        " + Relay收入 " + U.esc(c.relay_balance_total) + "） · 合约状态：" +
-        U.statePill(escSt.paused ? "PAUSED" : "ACTIVE");
-
-      setTextIfChanged("c-deposited", String(c.total_deposited ?? 0));
-      setTextIfChanged("c-accounts", String(c.accounts_total ?? 0));
-      setTextIfChanged("c-reserve", String(c.issuer_reserve ?? 0));
-      setTextIfChanged("c-locked", String(c.grant_locked_total ?? 0));
-      setTextIfChanged("c-relays", String(c.relay_balance_total ?? 0));
-      setTextIfChanged("btn-toggle-pause", escSt.paused ? "恢复合约 (Unpause)" : "暂停合约 (Pause)");
+        U.statePill(c.conserved ? "TRUE" : "FALSE") + " " +
+        U.statePill(escSt.paused ? "PAUSED" : "ACTIVE") +
+        (isStale ? ' <span class="pill warn">缓存</span>' : "");
+      setTextIfChanged("c-deposited", U.fmtCredits(c.total_deposited ?? 0));
+      setTextIfChanged("c-accounts", U.fmtCredits(c.accounts_total ?? 0));
+      setTextIfChanged("c-reserve", U.fmtCredits(c.issuer_reserve ?? 0));
+      setTextIfChanged("c-locked", U.fmtCredits(c.grant_locked_total ?? 0));
+      setTextIfChanged("c-relays", U.fmtCredits(c.relay_balance_total ?? 0));
+      setTextIfChanged("btn-toggle-pause", escSt.paused ? "恢复账本" : "暂停账本");
 
       const kss = escSt.key_sets || [];
       const ksSig = JSON.stringify(kss);
       if (ksSig !== lastKeysetsSig) {
         lastKeysetsSig = ksSig;
-        if (kss.length === 0) {
-          ksBody.innerHTML = '<tr><td colspan="5" class="muted">无 KeySet</td></tr>';
-        } else {
-          ksBody.innerHTML = kss.map((k) =>
-            "<tr>" +
-            '<td class="mono">' + U.esc(k.key_id) + "</td>" +
-            "<td>" + U.statePill(k.status) + "</td>" +
-            '<td class="mono">' + U.esc(k.denomination) + "</td>" +
-            '<td class="mono">' + new Date(k.not_before * 1000).toLocaleString() + "</td>" +
-            '<td class="mono">' + new Date(k.expires_at * 1000).toLocaleString() + "</td>" +
-            "</tr>"
-          ).join("");
-        }
+        ksBody.innerHTML = kss.length === 0
+          ? '<tr><td colspan="5" class="muted">无</td></tr>'
+          : kss.map((k) =>
+              "<tr>" +
+              '<td class="mono">' + U.esc(k.key_id) + "</td>" +
+              "<td>" + U.statePill(k.status) + "</td>" +
+              '<td class="mono">' + U.fmtNum(k.denomination) + "</td>" +
+              '<td class="mono">' + new Date(k.not_before * 1000).toLocaleString() + "</td>" +
+              '<td class="mono">' + new Date(k.expires_at * 1000).toLocaleString() + "</td>" +
+              "</tr>"
+            ).join("");
       }
     }
   }
 
   function renderReport(rep) {
-    setTextIfChanged(
-      "rep-meta",
-      "Run " + rep.run_id + " · 分类: " + rep.test_category + " · 账本: " + rep.ledger_mode +
-      " · 结论: " + (rep.passed ? "PASS" : "FAIL")
-    );
+    setTextIfChanged("rep-meta", rep.passed ? "全部通过" : "存在失败");
+    const dr = document.getElementById("drawer-report");
+    if (dr) dr.open = true;
     const tbody = document.getElementById("tbl-report");
     const checks = rep.checks || [];
-    if (checks.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted">报告中无检查项</td></tr>';
-      return;
-    }
-    tbody.innerHTML = checks.map((c) =>
-      "<tr>" +
-      '<td class="mono">' + U.esc(c.id) + "</td>" +
-      "<td>" + U.esc(c.name) + "</td>" +
-      '<td class="mono">' + U.esc(c.category) + "</td>" +
-      "<td>" + U.statePill(c.passed ? "PASS" : "FAIL") + "</td>" +
-      '<td class="mono">' + U.esc(c.duration || "-") + "</td>" +
-      '<td class="mono" style="word-break:break-word;">' + U.esc(c.detail || "-") + "</td>" +
-      "</tr>"
-    ).join("");
+    tbody.innerHTML = checks.length === 0
+      ? '<tr><td colspan="6" class="muted">无</td></tr>'
+      : checks.map((c) =>
+          "<tr>" +
+          '<td class="mono">' + U.esc(c.id) + "</td>" +
+          "<td>" + U.esc(c.name) + "</td>" +
+          '<td class="mono">' + U.esc(c.category) + "</td>" +
+          "<td>" + U.statePill(c.passed ? "PASS" : "FAIL") + "</td>" +
+          '<td class="mono">' + U.esc(c.duration || "-") + "</td>" +
+          '<td class="mono" style="word-break:break-word;">' + U.esc(c.detail || "-") + "</td>" +
+          "</tr>"
+        ).join("");
   }
 
   async function refreshRuns() {
@@ -250,7 +242,7 @@
       lastRunsSig = sig;
       const tbody = document.getElementById("tbl-runs");
       if (runs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无历史运行记录</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">无</td></tr>';
         return;
       }
       tbody.innerHTML = runs.map((r) =>
@@ -259,8 +251,8 @@
         '<td class="mono">' + U.esc(r.profile || "-") + "</td>" +
         "<td>" + U.statePill(r.status) + "</td>" +
         '<td class="mono">' + U.esc(r.created_at ? new Date(r.created_at).toLocaleString() : "-") + "</td>" +
-        "<td>" + (r.has_report ? U.statePill(r.passed ? "PASS" : "FAIL") : '<span class="muted">无</span>') + "</td>" +
-        "<td>" + (r.has_report ? '<button type="button" data-view-report="' + U.esc(r.run_id) + '">查看报告</button>' : "-") + "</td>" +
+        "<td>" + (r.has_report ? U.statePill(r.passed ? "PASS" : "FAIL") : "-") + "</td>" +
+        "<td>" + (r.has_report ? '<button type="button" class="subtle" data-view-report="' + U.esc(r.run_id) + '">查看</button>' : "-") + "</td>" +
         "</tr>"
       ).join("");
       tbody.querySelectorAll("[data-view-report]").forEach((btn) => {
@@ -268,14 +260,13 @@
           try {
             const rep = await U.apiGet("/api/lab/runs/" + encodeURIComponent(btn.dataset.viewReport) + "/report");
             renderReport(rep);
-            U.showToast("已加载报告: " + rep.run_id, "ok");
           } catch (e) {
-            U.showToast("读取报告失败: " + e.message, "err");
+            U.showToast("读取失败：" + e.message, "err");
           }
         };
       });
     } catch (e) {
-      U.showToast("刷新历史运行失败: " + e.message, "err");
+      U.showToast("刷新失败：" + e.message, "err");
     }
   }
 
@@ -285,6 +276,7 @@
       document.getElementById("inp-credit-key").value = U.newRequestID("lab-credit");
     };
     document.getElementById("btn-refresh").onclick = () => {
+      U.dismissErrorBox("lab-error-box", errState);
       lastLoadedReportKey = "";
       statusScheduler.requestNow();
       refreshRuns();
@@ -296,41 +288,56 @@
 
     document.getElementById("sel-transfer").onchange = () => setBusy(busy);
     setBusy(busy);
+
     document.getElementById("btn-create-start").onclick = async () => {
+      if (busy) return;
+      U.dismissErrorBox("lab-error-box", errState);
       const profile = document.getElementById("sel-profile").value;
       const paddingMode = document.getElementById("sel-padding").value;
-      const grantTTL = Number(document.getElementById("sel-grant-ttl").value);
+      const grantTTL = Number(document.getElementById("sel-grant-ttl").value) || 86400;
       const mode = document.getElementById("sel-transfer").value;
-      const transfer = mode === "stream" ? {
-        mode, double_buffer: document.getElementById("use-buffer").checked,
-        reverse_cap: document.getElementById("sel-reverse-cap").value,
-      } : { mode };
-      const prediction = mode === "stream"
-        ? (transfer.double_buffer ? " · 提前兑券并锁定积分" : " · 单缓冲") +
-          (transfer.reverse_cap === "half" ? " · 反向上限 1/2" : " · 反向上限 1/3") : "";
+      const tier = document.getElementById("sel-billing-tier").value;
+      const autoSettle = mode !== "demo" || document.getElementById("sel-auto-settle").value === "auto";
+      const payExitFwd = mode === "demo" && (!document.getElementById("use-exit-fwd") || document.getElementById("use-exit-fwd").checked);
+      const demoVouchers = payExitFwd ? 12 : 10;
+      let transfer = { mode, pay_exit_forward: payExitFwd };
+      let seedAlice = 0;
+      if (mode === "stream") {
+        transfer = {
+          mode,
+          double_buffer: document.getElementById("use-buffer").checked,
+          reverse_cap: document.getElementById("sel-reverse-cap").value,
+        };
+      } else if (mode === "demo" && tier === "balanced") {
+        transfer = { mode: "demo", pay_exit_forward: payExitFwd, denomination: 100000, price_per_byte: 1, grant_bytes: 96000, vouchers: demoVouchers };
+        seedAlice = demoVouchers * 100000;
+      } else if (mode === "demo" && tier === "highcap") {
+        transfer = { mode: "demo", pay_exit_forward: payExitFwd, denomination: 1000000, price_per_byte: 1, grant_bytes: 960000, vouchers: demoVouchers };
+        seedAlice = demoVouchers * 1000000;
+      } else if (mode === "demo") {
+        transfer = { mode: "demo", pay_exit_forward: payExitFwd, denomination: 60000, price_per_byte: 3, grant_bytes: 9600, vouchers: demoVouchers };
+        seedAlice = demoVouchers * 60000;
+      }
       if (mode !== "demo" && (!profile.startsWith("scheme-a-") || paddingMode !== "fixed")) {
-        U.showToast("持续与对照需要 Scheme A 和 fixed 填充", "err");
+        U.showToast("持续/对照模式需要三跳账本方案和固定填充", "err");
         return;
       }
-      const ok = await U.confirmAction(
-        "新建隔离运行并启动 Profile",
-        "将创建全新独立运行目录，编译测试二进制到运行目录 bin/，并启动 Profile: " + profile + " · " + mode + prediction + " · " + paddingMode + (mode === "demo" ? "。" : " · 虚拟预算 480 万。")
-      );
-      if (!ok || busy) return;
       setBusy(true);
       try {
+        U.showToast("正在启动环境…", "");
         const created = await U.apiPost("/api/lab/runs", { profile: profile, padding_mode: paddingMode });
-        U.showToast("已创建运行目录 " + created.run_id + "，正在启动服务…", "");
         const st = await U.apiPost("/api/lab/runs/" + encodeURIComponent(created.run_id) + "/start", {
           profile: profile,
           padding_mode: paddingMode,
           grant_ttl_sec: grantTTL,
+          seed_alice: seedAlice,
+          auto_settle: autoSettle,
           transfer,
         });
         lastLoadedReportKey = "";
         renderStatus(st);
         refreshRuns();
-        U.showToast("环境已就绪：" + created.run_id, "ok");
+        U.showToast("环境已就绪", "ok");
       } catch (e) {
         U.showToast("启动失败：" + e.message, "err");
         statusScheduler.requestNow();
@@ -341,18 +348,14 @@
 
     document.getElementById("btn-stop").onclick = async () => {
       const rid = U.getActiveRunID();
-      if (!rid) return;
-      const ok = await U.confirmAction(
-        "停止本次运行",
-        "将按安全顺序停止 Run " + rid + " 所属子进程，不会删除运行目录或报告，也不会影响系统其他进程。"
-      );
-      if (!ok || busy) return;
+      if (!rid || busy) return;
+      U.dismissErrorBox("lab-error-box", errState);
       setBusy(true);
       try {
         const st = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/stop", {});
         renderStatus(st);
         refreshRuns();
-        U.showToast("已停止 Run " + rid, "ok");
+        U.showToast("已停止", "ok");
       } catch (e) {
         U.showToast("停止失败：" + e.message, "err");
       } finally {
@@ -362,24 +365,19 @@
 
     document.getElementById("btn-run-scenario").onclick = async () => {
       const rid = U.getActiveRunID();
-      if (!rid) return;
-      const ok = await U.confirmAction(
-        "运行完整自动化场景",
-        "将在 Run " + rid + " 上执行完整端到端测试（含盲券/3跳流量/双签结算/幂等重放/退款守恒/密钥审计）并写入 report.json。"
-      );
-      if (!ok || busy) return;
+      if (!rid || busy) return;
+      U.dismissErrorBox("lab-error-box", errState);
       setBusy(true);
       try {
-        U.showToast("正在执行自动化场景，包含结算重放和退款等待…", "");
+        U.showToast("正在验收…", "");
         const rep = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/scenario", { name: "full" });
         renderReport(rep);
         lastLoadedReportKey = rid + ":" + String(rep.passed);
-        if (lastStatus && lastStatus.run_id === rid) lastStatus.scenario_ready = false;
+        U.showToast(rep.passed ? "验收全部通过" : "验收存在失败项", rep.passed ? "ok" : "err");
         statusScheduler.requestNow();
-        await refreshRuns();
-        U.showToast("场景完成：" + (rep.passed ? "全部通过" : "存在失败项"), rep.passed ? "ok" : "err");
+        refreshRuns();
       } catch (e) {
-        U.showToast("场景执行失败：" + e.message, "err");
+        U.showToast("验收失败：" + e.message, "err");
       } finally {
         setBusy(false);
       }
@@ -387,26 +385,26 @@
 
     document.getElementById("btn-issue-credit").onclick = async () => {
       const rid = U.getActiveRunID();
-      if (!rid) return;
-      const acct = document.getElementById("inp-credit-acct").value.trim();
-      const amt = parseInt(document.getElementById("inp-credit-amt").value, 10) || 0;
-      const reqID = document.getElementById("inp-credit-key").value.trim() || U.newRequestID("lab-credit");
-      const ok = await U.confirmAction(
-        "发放本地测试积分",
-        "Run=" + rid + "，目标账号=" + (acct || "默认 Alice") + "，金额=" + amt + "，Idempotency-Key=" + reqID + "（重复使用同一 Key 将幂等不重复入账）。"
-      );
-      if (!ok || busy) return;
+      if (!rid || busy) return;
+      U.dismissErrorBox("lab-error-box", errState);
+      const manualAcct = document.getElementById("inp-credit-acct").value.trim();
+      const selEl = document.getElementById("sel-credit-user");
+      const acct = manualAcct || (selEl ? selEl.value.trim() : "");
+      const amt = parseInt(document.getElementById("inp-credit-amt").value, 10) || 600000;
+      const key = document.getElementById("inp-credit-key").value.trim() || U.newRequestID("lab-credit");
+      document.getElementById("inp-credit-key").value = key;
       setBusy(true);
       try {
         const res = await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/credits", {
           account: acct,
           amount: amt,
-          request_id: reqID,
-        }, reqID);
-        U.showToast("入账成功：账号 " + res.account + " 当前余额 = " + res.balance, "ok");
+          request_id: key,
+        }, key);
+        document.getElementById("inp-credit-key").value = U.newRequestID("lab-credit");
+        U.showToast("已发放，余额 " + U.fmtCredits(res.balance), "ok");
         statusScheduler.requestNow();
       } catch (e) {
-        U.showToast("发放积分失败：" + e.message, "err");
+        U.showToast("发放失败：" + e.message, "err");
       } finally {
         setBusy(false);
       }
@@ -414,20 +412,16 @@
 
     document.getElementById("btn-toggle-pause").onclick = async () => {
       const rid = U.getActiveRunID();
-      if (!rid || !lastStatus || !lastStatus.escrow_status) return;
-      const nextPaused = !lastStatus.escrow_status.paused;
-      const ok = await U.confirmAction(
-        nextPaused ? "暂停账本合约" : "恢复账本合约",
-        "目标 Run=" + rid + "，将设置 paused=" + nextPaused + "。"
-      );
-      if (!ok || busy) return;
+      if (!rid || busy) return;
+      U.dismissErrorBox("lab-error-box", errState);
+      const currentlyPaused = !!(lastStatus && lastStatus.escrow_status && lastStatus.escrow_status.paused);
       setBusy(true);
       try {
-        await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/pause", { paused: nextPaused });
-        U.showToast("已设置 paused=" + nextPaused, "ok");
+        await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/pause", { paused: !currentlyPaused });
+        U.showToast(!currentlyPaused ? "已暂停" : "已恢复", "ok");
         statusScheduler.requestNow();
       } catch (e) {
-        U.showToast("切换暂停状态失败：" + e.message, "err");
+        U.showToast("操作失败：" + e.message, "err");
       } finally {
         setBusy(false);
       }
@@ -445,8 +439,11 @@
       }, function (state, isReconnect) {
         const el = document.getElementById("lab-sse-pill");
         el.className = "pill " + (state === "CONNECTED" ? "ok" : "warn");
-        el.textContent = "SSE " + state;
-        if (state === "CONNECTED" && isReconnect) statusScheduler.request();
+        el.textContent = state === "CONNECTED" ? "在线" : "重连中";
+        if (state === "CONNECTED" && isReconnect) {
+          statusScheduler.request();
+          refreshRuns();
+        }
       });
     });
   }

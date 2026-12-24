@@ -1,3 +1,109 @@
+## [Unreleased] - 2026-12-24
+
+### Added
+- **Independent Read-Only Auditor role & UI (`/auditor`, `auth.ScopeAuditor`)**:
+  added zero-privilege read-only oversight (`internal/escrow/evm_audit.go`,
+  `internal/lab/scenario/auditor.go`, `web/auditor/*`) that queries
+  `DVPNVoucherTreasury` directly via read-only JSON-RPC (`conservationStatus()`,
+  `admin()`, `vva()`, `paused()`, and `eth_getLogs`) plus an append-only admin
+  action log to alert on extra credit minting, ledger pauses, conservation diffs,
+  3-hop payout inequality, or relay receipt/balance mismatches without exposing
+  user secrets or plaintext traffic.
+- **Fair Exit Forward Payment (6th blind voucher + response-coupled dual-sign)**:
+  added `PayExitForward` (`voucherSubExitFwd = 0x06`, `CmdExitFwdAck = 0x12`)
+  using an independent ephemeral Ed25519 key so Entry, Middle, and Exit earn
+  identical forward+reverse payouts on honest bidirectional traffic while a
+  blackhole Exit earns 0 on forward traffic.
+- **Real Alice ↔ Bob HTTPS (TLS 1.3) vs plain HTTP toggle & Peer Chat UI**:
+  dual-stack target listener (`10.97.0.1:18981` HTTP + `:18982` TLS 1.3 with
+  ephemeral local CA), live relay ciphertext inspector (`wire_observe.go`), and
+  peer chat windows on `/client` (Alice) and `/dest` (Bob, with `POST /api/dest/reply`
+  strictly scoped to `auth.ScopeDest`).
+
+### Changed & Fixed
+- **Non-expiring 24h interactive demo defaults**: raised default interactive demo
+  Grant TTL, directory/ticket TTL, DHT `subc:` TTL, and gateway/relay idle timeouts
+  to `24h` (`86400s`) and Escrow KeySet TTL to `72h` (while retaining `30s` option
+  for refund demos and fast `--run-once` acceptance).
+- **Minimalist UI & auto-clearing error banners**: stripped verbose prose,
+  steppers, mailbox/inbox wording, and redundant confirmation modals across all
+  pages; added dismissible `×` error banners and automatic error clearing on
+  subsequent successful actions.
+- **Transport/UI reliability fixes**: fixed Client `error: EOF`, browser HTTP/1.1
+  6-connection SSE deadlock (`BroadcastChannel` + polling), DHT dead-peer
+  poisoning on reconnect, and post-send button grey-out race.
+
+## [Unreleased] - 2026-12-23
+
+### Added
+- **5-node AS-diverse relay pool (`relay-1..5`, `AS1..AS5`)**: expanded the local
+  Scheme A data-plane pool from 3 to 5 isolated relays so every circuit performs
+  genuine 3-of-5 AS-diverse private selection, with unselected relays verified to
+  observe 0 bytes and 0 receipts across both interactive UI and `--run-once` E2E.
+- **Real 3-hop exit-side multi-user inbox & selectable targets**: added selectable
+  exit-side local services (`/site/inbox/send`, `/site/echo`, `/site/api`,
+  `/site/news`, plus existing `/` exact byte probe) and a live Client UI Inbox so
+  user Alice can send custom plaintext messages through TLS 1.3 + ECH and 3-layer
+  onion encryption directly to Bob's inbox, visibly proving Src -> ciphertext -> Dest
+  delivery and exit-side buyer unlinkability.
+- **Multi-user local demo accounts & spendable refund account**: added Client UI
+  user creation/switching (`POST /api/client/users`, `POST /api/client/users/select`,
+  up to 4 Anvil dev account pairs or 20 local JSON users) and `source: "buyer" | "refund"`
+  on voucher purchases so post-expiry refunds in the independent refund account can
+  be spent anonymously to buy new blind vouchers. All 10 Anvil dev keys (`#0..#9`)
+  are included in zero-secret-leakage audits.
+- **Interactive auto-settlement & human-scale credit tiers**: added optional
+  `auto_settle` on interactive `StartOptions` (default ON in Lab Web UI with
+  600s TTL; default OFF in Go zero-struct so existing `--run-once` and unit tests
+  stay unchanged), dual-unit `CR` / `μCR` display (`1 CR = 1,000,000 μCR`), higher
+  voucher purchase cap (`1..200`), and selectable demo billing tiers (`0.10 CR` /
+  `100 KB` recommended, `1.00 CR` / `1 MB` high-capacity, `0.06 CR` / `20 KB` classic).
+- **Course experiment report draft**: added `docs/EXPERIMENT_REPORT_DRAFT.md` and
+  updated `docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md` & `README.md`.
+
+### Fixed (10 Invisible Core & Concurrency Bugs)
+- **Relay restart WAL receipt wipe**: `RelayNode.InitReceiptWAL()` and
+  `LoadArchivedGrants()` now hydrate historical dual-signed receipts and grants on
+  relay startup so `SIGUSR1` / shutdown never overwrites `receipts.json` with `[]`;
+  guarded memory archiving against lower-`Seq` regression.
+- **Idle Anvil frozen `block.timestamp`**: `readBook()` now evaluates deadlines
+  against `max(blockTs, wallNow)` (preserving `evm_increaseTime` while keeping idle
+  refund/window expiry live) and skips not-yet-expired grants cleanly with remaining
+  seconds instead of submitting doomed reverting Anvil transactions.
+- **Orphan EVM batch journal & sticky browser `request_id`**: `BuyVoucherBatchEVM`
+  now pre-checks account balance before writing fresh batch journals, and Client UI
+  clears `sessionStorage` request IDs on deterministic HTTP 400/409 errors.
+- **Auto-renew failure lock & silent exhaustion**: cleared `lastRevRenewHash` on
+  hop-0 reverse renewal failure, exposed clear `LastRenewError()` diagnostics when
+  spare vouchers run out, and cleared sticky client `lastErrStr` once packets succeed.
+- **Lab Console per-account balance privacy leak**: stripped `AccountBalances` and
+  `RelayBalances` maps from `LabStatusView` so Lab Console strictly observes aggregate
+  conservation totals and keysets.
+- **Forward counter inflation on meter drops**: moved `RelayNode` `FwdFrames` /
+  `FwdBytes` increments after `RequireEscrowBacked` and `RecordReceived` succeed.
+- **Block-tick race wiping Grant balances to `UNVERIFIED`**: added 3-attempt atomic
+  snapshot retry in `readBook()` and cached last verified grant-book figures as
+  `STALE` on transient RPC failure.
+- **Lab Console SSE missing client purchases/refunds**: published identity-free
+  `conservation_updated` events to `ScopeLab` whenever aggregate conservation changes.
+- **Multi-user local buy & relay settlement aggregation**: parameterized `buyLocal`
+  buyer account and aggregated confirmed grants across all demo users for manual
+  and background relay settlement.
+- **False disconnect crash banner race**: cleared `clientSnap.LastError` on clean
+  user-initiated disconnect and user switching so background polling during shutdown
+  cannot leave a stale crash notice on Client UI.
+
+### Verified
+- `node --check` on all 4 JS files; `git diff --check`; `go vet ./...`; `go build ./...`.
+- `go test -race -count=1` across `internal/lab/...`, `internal/onioncircuit/...`,
+  `internal/onionmeter/...`, `internal/escrow/...`, `internal/runtimeview/...`,
+  `cmd/matrixlab/...` (including new regression tests for all fixes above).
+- `(cd contracts && forge test)`: 11/11 passed (64 invariant runs / 2,048 calls).
+- Live 5-node EVM E2E (`scheme-a-evm-local --run-once` demo 9/9 PASS & `--mode stream --double-buffer` 10/10 PASS, verifying unselected relays observed 0 traffic).
+- Real browser end-to-end verification across `/`, `/lab`, `/client`, `/relay/relay-1..5`:
+  0 console/page errors, 0 overflow, verified Alice -> Bob 3-hop encrypted inbox
+  delivery, automatic relay settlement without manual clicks, and global conservation.
+
 ## [Unreleased] - 2026-12-19
 
 ### Added

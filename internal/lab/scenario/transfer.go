@@ -9,18 +9,34 @@ import (
 // TransferConfig contains only public local experiment settings. A zero
 // configuration selects the original demo, including its manual settlement.
 type TransferConfig struct {
-	DoubleBuffer bool   `json:"double_buffer"`
-	ReverseCap   string `json:"reverse_cap,omitempty"`
-	Mode         string `json:"mode"`
-	Vouchers     int    `json:"vouchers"`
-	Denomination uint64 `json:"denomination"`
-	Budget       uint64 `json:"budget"`
-	Grant        uint64 `json:"grant_bytes"`
-	Window       uint64 `json:"window_bytes"`
-	Payload      int    `json:"payload_bytes"`
-	PaceMS       int    `json:"pace_ms"`
-	TTL          int    `json:"ttl_sec"`
-	Grace        uint64 `json:"grace_sec"`
+	DoubleBuffer   bool   `json:"double_buffer"`
+	ReverseCap     string `json:"reverse_cap,omitempty"`
+	PayExitForward bool   `json:"pay_exit_forward,omitempty"`
+	Mode           string `json:"mode"`
+	Vouchers       int    `json:"vouchers"`
+	Denomination   uint64 `json:"denomination"`
+	PricePerByte   uint64 `json:"price_per_byte,omitempty"`
+	Budget         uint64 `json:"budget"`
+	Grant          uint64 `json:"grant_bytes"`
+	Window         uint64 `json:"window_bytes"`
+	Payload        int    `json:"payload_bytes"`
+	PaceMS         int    `json:"pace_ms"`
+	TTL            int    `json:"ttl_sec"`
+	Grace          uint64 `json:"grace_sec"`
+}
+
+func (t TransferConfig) minVouchers() int {
+	if t.PayExitForward {
+		return 6
+	}
+	return 5
+}
+
+func (t TransferConfig) effectivePrice() uint64 {
+	if t.PricePerByte == 0 {
+		return 3
+	}
+	return t.PricePerByte
 }
 
 // TransferSettings contains normalized settings only, never wallet contents.
@@ -57,13 +73,73 @@ func (o *StartOptions) configureTransfer(profile, pad string) error {
 		return errors.New("双缓冲和反向提前量上限只适用于 stream")
 	}
 	if t.Mode == "" || t.Mode == "demo" {
-		*t = TransferConfig{Mode: "demo", Vouchers: 10, Denomination: defaultVoucherDen, Grant: demoGrantBytes, Payload: 6400}
+		payExit := t.PayExitForward
+		minV := 5
+		if payExit {
+			minV = 6
+		}
+		if t.Denomination == 0 && t.PricePerByte == 0 && t.Grant == 0 {
+			defV := 10
+			if payExit {
+				defV = 12
+			}
+			*t = TransferConfig{Mode: "demo", PayExitForward: payExit, Vouchers: defV, Denomination: defaultVoucherDen, PricePerByte: 3, Grant: demoGrantBytes, Payload: 6400}
+			if payExit && o.SeedAlice == 0 {
+				o.SeedAlice = uint64(defV) * defaultVoucherDen
+			}
+		} else {
+			denom := t.Denomination
+			if denom == 0 {
+				denom = defaultVoucherDen
+			}
+			price := t.PricePerByte
+			if price == 0 {
+				price = 3
+			}
+			if price < 1 || price > 10 || denom < 60000 || denom > 10000000 {
+				return errors.New("演示模式计费参数无效（单价须为 1..10，单券面额须为 60,000..10,000,000）")
+			}
+			grant := t.Grant
+			if grant == 0 {
+				maxCap := (denom / price / 1200) * 1200
+				if maxCap > 960000 {
+					maxCap = 960000
+				}
+				grant = maxCap
+			}
+			if grant < 2400 || grant%1200 != 0 || grant > denom/price {
+				return errors.New("演示模式单份授权容量无效（须为 1200 B 整数倍且不超过单券可覆盖流量）")
+			}
+			vouchers := t.Vouchers
+			if vouchers == 0 {
+				vouchers = 10
+				if payExit {
+					vouchers = 12
+				}
+			}
+			if vouchers < minV || vouchers > 200 {
+				return errors.New("演示模式默认张数须在建链最低张数到 200 之间")
+			}
+			*t = TransferConfig{Mode: "demo", PayExitForward: payExit, Vouchers: vouchers, Denomination: denom, PricePerByte: price, Grant: grant, Payload: 6400}
+			if o.SeedAlice == 0 {
+				o.SeedAlice = uint64(vouchers) * denom
+			}
+		}
 		if o.GrantTTLSec == 0 {
-			o.GrantTTLSec = 120
+			o.GrantTTLSec = 86400
 		}
 	} else {
+		if t.PayExitForward {
+			return errors.New("stream/control 基准模式暂不与出口上行 6 券计费混用")
+		}
 		if !t.streaming() || (profile != ProfileSchemeALocal && profile != ProfileSchemeAEVMLocal) || pad != "fixed" {
 			return errors.New("stream/control 仅支持两种 Scheme A 本地三跳与固定填充")
+		}
+		if t.PricePerByte == 0 {
+			t.PricePerByte = 3
+		}
+		if t.PricePerByte != 3 {
+			return errors.New("stream/control 基准模式单价固定为 3")
 		}
 		if t.Vouchers == 0 {
 			t.Vouchers = 40

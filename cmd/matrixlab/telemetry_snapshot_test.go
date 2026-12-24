@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,5 +118,17 @@ func TestTelemetryDetailTrackerExpiryTransitionAndUntruncatedTotals(t *testing.T
 	r5 := tracker.Evaluate(grants, receipts, expSoon.Add(5*time.Second), false)
 	if r5.IncludeDetails || r5.Version != 2 || len(r5.Grants) != 0 || len(r5.Receipts) != 0 {
 		t.Fatalf("ordinary post-expiry tick must return to MetricsOnly: %+v", r5)
+	}
+}
+
+func TestFormatClientRecvErrorTranslatesRawEOF(t *testing.T) {
+	for _, raw := range []error{io.EOF, io.ErrUnexpectedEOF, fmt.Errorf("read tls: %w", io.EOF)} {
+		got := formatClientRecvError(raw)
+		if got == "EOF" || !strings.Contains(got, "断开连接") {
+			t.Fatalf("formatClientRecvError(%v) = %q, want clear Chinese disconnect guidance", raw, got)
+		}
+	}
+	if got := formatClientRecvError(net.ErrClosed); !strings.Contains(got, "断开连接") {
+		t.Fatalf("formatClientRecvError(net.ErrClosed) = %q", got)
 	}
 }

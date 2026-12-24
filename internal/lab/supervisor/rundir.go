@@ -194,7 +194,9 @@ func CreateRunDir(root, profile, paddingMode string) (*RunDir, error) {
 
 	for _, sub := range []string{
 		rd.BinDir, rd.KeysDir, rd.IPCDir, rd.ClientDir,
-		rd.RelaysDir, rd.RelayDir("relay-1"), rd.RelayDir("relay-2"), rd.RelayDir("relay-3"),
+		rd.RelaysDir,
+		rd.RelayDir("relay-1"), rd.RelayDir("relay-2"), rd.RelayDir("relay-3"),
+		rd.RelayDir("relay-4"), rd.RelayDir("relay-5"),
 		rd.EscrowDir, rd.LogsDir, rd.ArtifactsDir, rd.WorkDir,
 	} {
 		if err := os.MkdirAll(sub, 0o700); err != nil {

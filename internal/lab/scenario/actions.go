@@ -81,6 +81,10 @@ func (m *Manager) AdminSetPaused(ctx context.Context, runID string, paused bool)
 }
 
 func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, count uint32) (map[string]any, error) {
+	return m.ClientBuyVouchersFrom(ctx, runID, reqID, count, "buyer")
+}
+
+func (m *Manager) ClientBuyVouchersFrom(ctx context.Context, runID, reqID string, count uint32, source string) (map[string]any, error) {
 	if !m.op.TryLock() {
 		return nil, errBusy
 	}
@@ -88,7 +92,7 @@ func (m *Manager) ClientBuyVouchers(ctx context.Context, runID, reqID string, co
 	if err := m.beginAction(runID, false); err != nil {
 		return nil, err
 	}
-	return m.clientBuyVouchers(ctx, runID, reqID, count)
+	return m.clientBuyVouchers(ctx, runID, reqID, count, source)
 }
 
 func (m *Manager) ClientRecoverWallet(ctx context.Context, runID string) (map[string]any, error) {
@@ -114,6 +118,10 @@ func (m *Manager) ClientClaimRefunds(ctx context.Context, runID string) (*Refund
 }
 
 func (m *Manager) ClientConnect(ctx context.Context, runID string, grantTTLSec int, forceRefresh bool) (*DPConnectClientResp, error) {
+	return m.ClientConnectWithCap(ctx, runID, grantTTLSec, forceRefresh, 0)
+}
+
+func (m *Manager) ClientConnectWithCap(ctx context.Context, runID string, grantTTLSec int, forceRefresh bool, capBytes uint64) (*DPConnectClientResp, error) {
 	if !m.op.TryLock() {
 		return nil, errBusy
 	}
@@ -121,7 +129,7 @@ func (m *Manager) ClientConnect(ctx context.Context, runID string, grantTTLSec i
 	if err := m.beginAction(runID, false); err != nil {
 		return nil, err
 	}
-	return m.clientConnect(ctx, runID, grantTTLSec, forceRefresh, demoGrantBytes)
+	return m.clientConnect(ctx, runID, grantTTLSec, forceRefresh, capBytes)
 }
 
 func (m *Manager) ClientDisconnect(ctx context.Context, runID string) error {
@@ -136,6 +144,10 @@ func (m *Manager) ClientDisconnect(ctx context.Context, runID string) error {
 }
 
 func (m *Manager) ClientSendTraffic(ctx context.Context, runID string, payloadBytes int) (*DPTrafficResp, error) {
+	return m.ClientSendTargetTraffic(ctx, runID, DPTrafficReq{PayloadBytes: payloadBytes, Target: "probe"})
+}
+
+func (m *Manager) ClientSendTargetTraffic(ctx context.Context, runID string, req DPTrafficReq) (*DPTrafficResp, error) {
 	if !m.op.TryLock() {
 		return nil, errBusy
 	}
@@ -143,7 +155,7 @@ func (m *Manager) ClientSendTraffic(ctx context.Context, runID string, payloadBy
 	if err := m.beginAction(runID, false); err != nil {
 		return nil, err
 	}
-	return m.clientSendTraffic(ctx, runID, payloadBytes)
+	return m.clientSendTrafficReq(ctx, runID, req)
 }
 
 func (m *Manager) RelaySettle(ctx context.Context, runID, relayID string) (*SettlementOpResult, error) {

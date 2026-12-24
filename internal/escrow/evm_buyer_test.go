@@ -334,3 +334,37 @@ func TestEVMBuyer_BatchPurchaseIdempotencyRecoveryAndRelayBalance(t *testing.T) 
 
 	assertEVMConserved(t, be)
 }
+
+func TestEVMBuyer_InsufficientBalanceLeavesNoOrphanJournal(t *testing.T) {
+	rpcURL, manifestPath, srv, _, adminTok, userTok := setupEVMBuyerTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	httpCLI := NewHTTPClient(srv.URL)
+	httpCLI.AdminToken = adminTok
+	httpCLI.AuthToken = userTok
+	if _, err := httpCLI.AdminIssueCreditWithKey(ctx, "seed-short-1", anvilAliceAddr, 60_000); err != nil {
+		t.Fatal(err)
+	}
+
+	buyerDir := filepath.Join(t.TempDir(), "buyer-short")
+	walletPath := filepath.Join(buyerDir, "wallet.json")
+	_, err := BuyVoucherBatchEVM(ctx, BuyerBatchConfig{
+		RPCURL:       rpcURL,
+		ManifestPath: manifestPath,
+		EscrowURL:    srv.URL,
+		UserToken:    userTok,
+		BuyerKeyHex:  anvilAliceKeyHex,
+		Count:        5, // needs 300,000, Alice only has 60,000
+		RequestID:    "short-balance-req-1",
+		BuyerDir:     buyerDir,
+		WalletPath:   walletPath,
+	})
+	if !errors.Is(err, ErrInsufficientBalance) {
+		t.Fatalf("expected ErrInsufficientBalance, got: %v", err)
+	}
+	entries, rerr := os.ReadDir(filepath.Join(buyerDir, "batches"))
+	if rerr == nil && len(entries) != 0 {
+		t.Fatalf("Bug #3 regression: insufficient balance left %d orphan batch journal(s) on disk", len(entries))
+	}
+}

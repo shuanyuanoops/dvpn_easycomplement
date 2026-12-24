@@ -109,33 +109,57 @@ func (m *Manager) readBook(ctx context.Context, grants []*onionmeter.LinkGrant) 
 		if _, err := cli.VerifyChainID(ctx, escrow.LocalAnvilChainID); err != nil {
 			return nil, errUnverified
 		}
-		start, err := cli.BlockNumber(ctx)
-		if err != nil {
-			return nil, errUnverified
-		}
-		paused, err := cli.TreasuryPaused(ctx, addr)
-		if err != nil {
-			return nil, errUnverified
-		}
-		ts, err := cli.BlockTimestamp(ctx)
-		if err != nil {
-			return nil, errUnverified
-		}
-		b.now = time.Unix(int64(ts), 0)
-		for h, v := range b.rows {
-			r, err := cli.ReadGrant(ctx, addr, h)
-			g := v.grant
-			if err != nil || !r.Exists || !bytes.Equal(r.NodePub[:], g.NodePub) || r.PricePerByte != g.PricePerByte || r.MaxBytes != g.MaxBytes || r.FundedAmount != g.FundedAmount || r.ExpiresAt != uint64(g.ExpiresAt) || hex.EncodeToString(r.Nullifier[:]) != g.VoucherNullifier {
+		// Retry up to 3 times if Anvil mines a block mid-snapshot (end != start)
+		// so transient concurrent writes do not falsely wipe verified balances.
+		const maxAttempts = 3
+		snapshotOK := false
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			start, err := cli.BlockNumber(ctx)
+			if err != nil {
 				return nil, errUnverified
 			}
-			v.blocked = paused
-			v.paidPackets, v.lastDigest = r.PaidPackets, hex.EncodeToString(r.LastDigest[:])
-			v.locked, v.paidBytes, v.lastSeq = r.LockedBalance, r.PaidBytes, r.LastSeq
-			v.refunded, v.refundedAmount, v.dest = r.Refunded, r.RefundedAmount, r.RefundedTo.Hex()
-			v.deadline = time.Unix(int64(r.ExpiresAt+r.SettlementGrace), 0)
-			b.rows[h] = v
+			paused, err := cli.TreasuryPaused(ctx, addr)
+			if err != nil {
+				return nil, errUnverified
+			}
+			ts, err := cli.BlockTimestamp(ctx)
+			if err != nil {
+				return nil, errUnverified
+			}
+			// On idle local Anvil, block.timestamp freezes at the last mined tx
+			// while the next mined tx will evaluate at max(lastBlockTs+1, wallNow).
+			// Taking max(blockTs, wallNow) preserves evm_increaseTime (blockTs > wallNow)
+			// while keeping real-time expiry/refund eligibility accurate when idle.
+			nowUnix := time.Now().UTC().Unix()
+			if int64(ts) > nowUnix {
+				nowUnix = int64(ts)
+			}
+			b.now = time.Unix(nowUnix, 0)
+			rowsOK := true
+			for h, v := range b.rows {
+				r, err := cli.ReadGrant(ctx, addr, h)
+				g := v.grant
+				if err != nil || !r.Exists || !bytes.Equal(r.NodePub[:], g.NodePub) || r.PricePerByte != g.PricePerByte || r.MaxBytes != g.MaxBytes || r.FundedAmount != g.FundedAmount || r.ExpiresAt != uint64(g.ExpiresAt) || hex.EncodeToString(r.Nullifier[:]) != g.VoucherNullifier {
+					rowsOK = false
+					break
+				}
+				v.blocked = paused
+				v.paidPackets, v.lastDigest = r.PaidPackets, hex.EncodeToString(r.LastDigest[:])
+				v.locked, v.paidBytes, v.lastSeq = r.LockedBalance, r.PaidBytes, r.LastSeq
+				v.refunded, v.refundedAmount, v.dest = r.Refunded, r.RefundedAmount, r.RefundedTo.Hex()
+				v.deadline = time.Unix(int64(r.ExpiresAt+r.SettlementGrace), 0)
+				b.rows[h] = v
+			}
+			end, err := cli.BlockNumber(ctx)
+			if err == nil && end == start && rowsOK {
+				snapshotOK = true
+				break
+			}
+			if err != nil || (!rowsOK && end == start) {
+				return nil, errUnverified
+			}
 		}
-		if end, err := cli.BlockNumber(ctx); err != nil || end != start {
+		if !snapshotOK {
 			return nil, errUnverified
 		}
 	default:

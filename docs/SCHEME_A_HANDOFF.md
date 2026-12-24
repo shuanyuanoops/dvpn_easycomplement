@@ -1,6 +1,8 @@
-# dVPN-Sim 阶段交接文档（Scheme A + EVM-2 完成 → 准备收口 EVM-3 并部署 Base Sepolia）
+# dVPN-Sim 阶段交接文档（Scheme A + EVM-2 历史基线）
 
-- **更新日期**：2026-12-19
+> **最新入口提示（2026-12-23）**：本文件记录 2026-12-19 的 Scheme A / EVM-2 底层协议与合约交接背景。关于最新的 **五节点 5 选 3 演示台、多用户端到端收件箱、默认自动结算、独立退款再消费、10 个底层漏洞修复以及实验报告初稿**，请直接阅读最新交接文档：[EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md](EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md)。
+
+- **更新日期**：2026-12-19（2026-12-23 增补最新入口指引）
 - **仓库路径**：`/home/520zyp/Downloads/network_project/dvpn-sim`
 - **Git 状态**：分支 `main`，HEAD `705a812`（工作树含本轮及历史未提交改动；**禁止未经用户批准执行 commit / push / reset / clean / checkout**）
 - **定位说明**：本文件是当前最新主线交接入口，记录隐私路由（P0–P3）、逐跳计量（P4 / Stage A–C）、Scheme A（盲签代金券 + 托管 Escrow/VVA + D-1 ~ D-9.1）以及链上账本原型（EVM-1 / EVM-1.1 / EVM-2）的真实落地状态与 EVM-3 下一步路线。`docs/HANDOFF.md`、`docs/AUDIT_INVENTORY.md`、`docs/STAGE4B_STAGE5_HANDOFF.md` 等属于早期旧阶段资料，不得覆盖本文件与当前源码事实；`AGENTS.md` 与 `README.md` 尚未同步到 Scheme A 主线，阅读时以本文件及当前源码为准。

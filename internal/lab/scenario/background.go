@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"dvpn-sim/internal/blindvoucher"
 	"dvpn-sim/internal/escrow"
 	"dvpn-sim/internal/onionmeter"
 	"dvpn-sim/internal/runtimeview"
@@ -79,7 +78,10 @@ func (s *backgroundSettlement) measure(tr *DPTrafficResp) paymentStats {
 	return out
 }
 func (m *Manager) startSettler() {
-	if !m.transfer.streaming() {
+	m.mu.RLock()
+	enabled := m.transfer.streaming() || (m.autoSettle && (m.profile == ProfileSchemeALocal || m.profile == ProfileSchemeAEVMLocal))
+	m.mu.RUnlock()
+	if !enabled {
 		return
 	}
 	s := &backgroundSettlement{stop: make(chan struct{}), done: make(chan struct{}), offsets: map[string]int64{}, queue: map[string]*payable{}}
@@ -210,13 +212,9 @@ func (m *Manager) payPass(ctx context.Context, s *backgroundSettlement, final bo
 	if len(s.queue) == 0 {
 		return failure
 	}
-	j, err := blindvoucher.OpenRedemptionJournal(filepath.Join(rd.ClientDir, "journal.json"))
-	if err != nil {
+	grants, err := m.allConfirmedGrants(rd)
+	if err != nil || len(grants) == 0 {
 		return errUnverified
-	}
-	grants, err := journalGrants(j)
-	if err != nil {
-		return err
 	}
 	var order []*onionmeter.LinkGrant
 	for _, g := range grants {

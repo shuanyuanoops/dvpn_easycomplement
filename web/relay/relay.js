@@ -2,31 +2,36 @@
   "use strict";
   const U = window.DVPN;
 
-  // Derive isolated relay ID strictly from URL path /relay/<relay-id>.
   const parts = window.location.pathname.split("/").filter(Boolean);
   const relayID = parts[1] || "relay-1";
   const apiBase = "/api/relay/" + encodeURIComponent(relayID);
   const scopeName = "relay:" + relayID;
 
-  document.title = relayID + " · dVPN-sim 中继节点";
-  document.getElementById("r-brand").textContent = "dVPN-sim Relay · " + relayID;
-  document.getElementById("r-role-tag").textContent = "角色：" + scopeName + "（单节点隔离）";
+  const relayNum = relayID.replace("relay-", "");
+  document.title = "节点 " + relayNum + " · dVPN-sim";
+  document.getElementById("r-brand").innerHTML = '<span class="brand-dot"></span>中继节点 ' + U.esc(relayNum);
 
+  let busy = false;
+  let lastRunID = "";
+  let lastData = null;
   let lastProcState = "";
   let lastRolesSig = "";
   let lastReceiptsSig = "";
   let lastGrantsSig = "";
+  let lastObservedSig = "";
+  let lastObservedSeq = 0;
   let lastDetailsVersion = -1;
   let lastSnapApplyMs = 0;
+  const errState = { lastText: "", dismissedText: "" };
 
   const scheduler = U.createRefreshScheduler({
     fetchFn: async function () {
       const data = await U.apiGet(apiBase + "/state");
       render(data);
     },
-    minIntervalMs: 1000,
+    minIntervalMs: 900,
     onError: function (e) {
-      U.showToast("刷新节点状态失败：" + e.message, "err");
+      U.showToast("刷新失败：" + e.message, "err");
     },
   });
 
@@ -35,21 +40,25 @@
     if (el && el.textContent !== txt) el.textContent = txt;
   }
 
+  function applyButtons(data) {
+    const r = (data && data.relay) || {};
+    const runActive = !!(data && data.run_state === "RUNNING");
+    const hasDP = !!(data && (data.profile === "onion-local" || data.profile === "scheme-a-local" || data.profile === "scheme-a-evm-local"));
+    const alive = r.process_state === "RUNNING";
+    document.getElementById("btn-r-start").disabled = busy || !runActive || !hasDP || alive;
+    document.getElementById("btn-r-stop").disabled = busy || !runActive || !hasDP || !alive;
+    document.getElementById("btn-r-restart").disabled = busy || !runActive || !hasDP;
+    document.getElementById("btn-r-settle").disabled = busy || !runActive || !hasDP;
+  }
+
   function applyRelayCounters(r) {
-    setTextIfChanged(
-      "f-circs",
-      (r.active_circuits || 0) + " / " + (r.circuits_created || 0) + " / " + (r.circuits_reaped || 0)
-    );
-    setTextIfChanged("f-fwd", (r.forward_frames || 0) + " 帧 / " + (r.forward_wire_bytes || 0) + " B");
-    setTextIfChanged("f-rev", (r.reverse_frames || 0) + " 帧 / " + (r.reverse_wire_bytes || 0) + " B");
+    setTextIfChanged("f-circs", (r.active_circuits || 0) + " / " + (r.circuits_created || 0));
+    setTextIfChanged("f-fwd", U.fmtBytes(r.forward_wire_bytes));
+    setTextIfChanged("f-rev", U.fmtBytes(r.reverse_wire_bytes));
     setTextIfChanged("f-sec", (r.dropped_auth || 0) + " / " + (r.tickets_rejected || 0));
-    setTextIfChanged("f-drops", (r.meter_dropped || 0) + " / " + (r.grant_dropped || 0));
-    setTextIfChanged(
-      "n-tun",
-      r.exit_tun_active
-        ? ("Exit TUN 已激活：" + (r.exit_tun_name || "dvpn-sa"))
-        : "Exit TUN：未激活（仅承担 Exit 跳时按需开启）"
-    );
+    setTextIfChanged("f-drops", "配额 " + (r.meter_dropped || 0) + " / " + (r.grant_dropped || 0));
+    setTextIfChanged("n-tun", r.exit_tun_active ? ("出口 " + (r.exit_tun_name || "dvpn-sa")) : "非出口");
+    setTextIfChanged("r-gr-meta", (r.receipt_count || 0) + " / " + (r.grant_count || 0));
   }
 
   function renderRoles(roles) {
@@ -58,146 +67,209 @@
     if (sig === lastRolesSig) return;
     lastRolesSig = sig;
     document.getElementById("n-roles").innerHTML = arr.length
-      ? arr.map((x) => '<span class="pill ok" style="margin-right:4px;">' + U.esc(x) + "</span>").join("")
-      : '<span class="muted">待电路分配</span>';
+      ? arr.map((x) => '<span class="pill info" style="margin-left:6px;">' + U.esc(U.roleLabel(x)) + "</span>").join("")
+      : '<span class="pill" style="margin-left:6px;">空闲</span>';
   }
 
   function render(data) {
+    if (lastRunID && lastRunID !== (data.run_id || "")) {
+      errState.dismissedText = "";
+    }
+    lastRunID = data.run_id || "";
+    lastData = data;
     U.setActiveRunID(data.run_id || "");
-    setTextIfChanged("r-run-badge", "Run: " + (data.run_id || "未启动"));
-    const mode = data.transfer_mode;
-    setTextIfChanged("r-chain-badge", (data.chain_badge || "本地模拟 / Test Only") +
-      (mode === "stream" || mode === "control" ? " · " + mode + " · 后台结算" : " · 手动结算"));
+    setTextIfChanged("r-run-badge", data.run_id ? "运行中" : "未启动");
+    const isAutoSettle = !!data.auto_settle || data.transfer_mode === "stream" || data.transfer_mode === "control";
+    const badgeBase = data.chain_badge && data.chain_badge.includes("Anvil") ? "本地链 31337" : "本地模拟";
+    setTextIfChanged("r-chain-badge", badgeBase + (isAutoSettle ? " · 自动结算" : " · 手动结算"));
 
     const r = data.relay || {};
     const ident = data.identity || {};
     const ls = data.last_settlement;
     lastDetailsVersion = Number(r.details_version || 0);
+    lastObservedSeq = Number(r.observed_seq || 0);
 
-    const errBox = document.getElementById("r-err-box");
     const errMsg = r.last_error || (ls && ls.error) || "";
-    if (errMsg) {
-      errBox.style.display = "block";
-      errBox.textContent = "最近错误：" + errMsg;
-    } else {
-      errBox.style.display = "none";
-    }
+    U.renderErrorBox("r-err-box", errMsg, errState);
 
-    setTextIfChanged(
-      "r-updated",
-      "来源：" + (r.source || "onion-relay") + " · " + U.fmtTime(r.updated_at || data.updated_at)
-    );
-    setTextIfChanged("n-id", relayID);
+    setTextIfChanged("r-updated", U.fmtTime(r.updated_at || data.updated_at));
+    setTextIfChanged("n-id", "中继节点 " + relayNum);
     const pState = r.process_state || "STOPPED";
     if (pState !== lastProcState) {
       lastProcState = pState;
-      document.getElementById("n-state").innerHTML = "进程：" + U.statePill(pState);
+      document.getElementById("n-state").innerHTML = U.statePill(pState);
     }
     setTextIfChanged("n-listen", r.listen_addr || ident.listen_addr || "-");
-    setTextIfChanged(
-      "n-as",
-      (ident.as || "-") + " · tier=" + (ident.tier || "-") + " · padding=" + (r.padding_mode || "-")
-    );
+    setTextIfChanged("n-as", (ident.as || "-") + " · " + (r.padding_mode === "fixed" ? "1200 B" : (r.padding_mode || "-")));
     setTextIfChanged("n-pub", U.shortHex(r.node_pub_hex || ident.receipt_pub_hex, 12));
-    setTextIfChanged("n-xpub", "x25519:" + U.shortHex(r.x25519_pub_hex || ident.x25519_pub_hex, 10));
 
     renderRoles(r.observed_roles || []);
-
-    const runActive = data.run_state === "RUNNING";
-    const hasDP = data.profile === "onion-local" || data.profile === "scheme-a-local" || data.profile === "scheme-a-evm-local";
-    const alive = pState === "RUNNING";
-    document.getElementById("btn-r-start").disabled = !runActive || !hasDP || alive;
-    document.getElementById("btn-r-stop").disabled = !runActive || !hasDP || !alive;
-    document.getElementById("btn-r-restart").disabled = !runActive || !hasDP;
-    document.getElementById("btn-r-settle").disabled = !runActive || !hasDP;
-
-    // Forwarding & security
+    applyButtons(data);
     applyRelayCounters(r);
+    renderWireObservations(r);
 
-    // Receipts table (incremental: skip DOM rebuild when unchanged)
+    // Receipts table
     const rcpts = r.receipts || [];
     const rcptsSig = JSON.stringify(rcpts) + "|" + !!r.receipts_truncated + "|" + (r.receipt_count || 0);
     if (rcptsSig !== lastReceiptsSig) {
       lastReceiptsSig = rcptsSig;
       const rBody = document.getElementById("tbl-r-receipts");
       if (rcpts.length === 0) {
-        rBody.innerHTML = '<tr><td colspan="9" class="muted">暂无双签 Receipt（当客户端发起流量并完成批确认后显示）</td></tr>';
+        rBody.innerHTML = '<tr><td colspan="9" class="muted">暂无</td></tr>';
       } else {
-        let rows = rcpts.map((x) =>
+        rBody.innerHTML = rcpts.map((x) =>
           "<tr>" +
           '<td class="mono">' + U.esc(U.shortHex(x.grant_hash, 10)) + "</td>" +
           '<td class="mono">' + U.esc(U.shortHex(x.link_id, 10)) + "</td>" +
-          "<td>" + U.esc(x.direction) + "</td>" +
+          "<td>" + U.esc(x.direction === "FORWARD" ? "上行" : "下行") + "</td>" +
           '<td class="mono">' + U.esc(x.epoch) + "</td>" +
           '<td class="mono">' + U.esc(x.seq) + "</td>" +
-          '<td class="mono">' + U.esc(x.cum_bytes) + " B</td>" +
+          '<td class="mono">' + U.esc(U.fmtBytes(x.cum_bytes)) + "</td>" +
           '<td class="mono">' + U.esc(x.price_per_byte || "-") + "</td>" +
-          '<td class="mono">' + U.esc(x.price_per_byte ? (x.estimated_amount || 0) : "未核实") + "</td>" +
+          '<td class="mono">' + U.esc(x.price_per_byte ? U.fmtNum(x.estimated_amount || 0) : "-") + "</td>" +
           "<td>" + U.statePill(x.dual_signed ? "VERIFIED" : "PENDING") + "</td>" +
           "</tr>"
         ).join("");
-        if (r.receipts_truncated) {
-          rows += '<tr><td colspan="9" class="muted">已截断展示：最近 ' + rcpts.length + ' 条（总计 ' + (r.receipt_count || rcpts.length) + ' 条）</td></tr>';
-        }
-        rBody.innerHTML = rows;
       }
     }
 
-    // Grants table (incremental: skip DOM rebuild when unchanged)
+    // Grants table
     const grants = r.grants || [];
     const grantsSig = JSON.stringify(grants) + "|" + !!r.grants_truncated + "|" + (r.grant_count || 0);
     if (grantsSig !== lastGrantsSig) {
       lastGrantsSig = grantsSig;
       const gBody = document.getElementById("tbl-r-grants");
       if (grants.length === 0) {
-        gBody.innerHTML = '<tr><td colspan="7" class="muted">暂无本节点 Grant</td></tr>';
+        gBody.innerHTML = '<tr><td colspan="7" class="muted">暂无</td></tr>';
       } else {
-        let rows = grants.map((g) =>
+        gBody.innerHTML = grants.map((g) =>
           "<tr>" +
-          '<td class="mono">' + U.esc(U.shortHex(g.grant_hash, 12)) + "</td>" +
-          "<td>" + U.esc(g.direction) + "</td>" +
+          '<td class="mono">' + U.esc(U.shortHex(g.grant_hash, 10)) + "</td>" +
+          "<td>" + U.esc(g.direction === "FORWARD" ? "上行" : "下行") + "</td>" +
           '<td class="mono">' + U.esc(g.epoch) + "</td>" +
-          '<td class="mono">' + U.esc(g.max_bytes) + " B</td>" +
+          '<td class="mono">' + U.esc(U.fmtBytes(g.max_bytes)) + "</td>" +
           '<td class="mono">' + U.esc(g.price_per_byte) + "</td>" +
           "<td>" + U.statePill(g.escrow_backed ? "VERIFIED" : "LOCAL") + "</td>" +
           "<td>" + U.statePill(g.expired ? "EXPIRED" : "ACTIVE") + "</td>" +
           "</tr>"
         ).join("");
-        if (r.grants_truncated) {
-          rows += '<tr><td colspan="7" class="muted">已截断展示：最近 ' + grants.length + ' 条（总计 ' + (r.grant_count || grants.length) + ' 条）</td></tr>';
-        }
-        gBody.innerHTML = rows;
       }
     }
 
     // Income & settlement
-    setTextIfChanged("inc-bytes", (data.confirmed_wire_bytes || 0) + " B");
-    setTextIfChanged("inc-est", String(data.confirmed_amount ?? "未核实"));
-    setTextIfChanged("inc-pending", String(data.settleable_amount ?? "未核实"));
-    setTextIfChanged("inc-settled", data.settled_balance_status === "VERIFIED" && runActive ? String(data.settled_balance) : "未核实");
-    document.getElementById("inc-status").innerHTML = "状态：" + U.statePill(data.settled_balance_status || "UNKNOWN");
+    const runActive = data.run_state === "RUNNING";
+    setTextIfChanged("inc-bytes", U.fmtBytes(data.confirmed_wire_bytes));
+    setTextIfChanged("inc-est", data.confirmed_amount !== undefined ? U.fmtCreditsDetail(data.confirmed_amount) : "-");
+    setTextIfChanged("inc-pending", data.settleable_amount !== undefined && data.settleable_amount !== null ? U.fmtCredits(data.settleable_amount) : "-");
+
+    let settledTxt = "-";
+    if (data.settled_balance_status === "VERIFIED" && runActive) {
+      settledTxt = U.fmtCreditsDetail(data.settled_balance);
+    } else if (data.settled_balance_status === "STALE") {
+      settledTxt = U.fmtCreditsDetail(data.settled_balance) + " (缓存)";
+    }
+    setTextIfChanged("inc-settled", settledTxt);
 
     if (!ls) {
       setTextIfChanged("inc-delta", "—");
-      setTextIfChanged("inc-idem", "—");
-      setTextIfChanged("s-last-note", "尚未提交结算");
+      setTextIfChanged("s-last-note", "");
     } else {
-      setTextIfChanged("inc-delta", "+" + (ls.delta_amount || 0) + " (新增 " + (ls.receipts_new || 0) + ")");
-      setTextIfChanged("inc-idem", "幂等重放跳过：" + (ls.receipts_idempotent || 0) + " 条 · " + U.fmtTime(ls.timestamp));
-      setTextIfChanged(
-        "s-last-note",
-        "最近结算：提交 " + ls.receipts_submitted + " 条，新增 " + ls.receipts_new +
-        " 条，幂等 " + ls.receipts_idempotent + " 条，已过期或已退款跳过 " + (ls.receipts_closed || 0) + " 条，增量 +" + ls.delta_amount
-      );
+      setTextIfChanged("inc-delta", "+" + U.fmtCredits(ls.delta_amount || 0));
+      setTextIfChanged("s-last-note", "新增 " + (ls.receipts_new || 0) + " · 防重跳过 " + (ls.receipts_idempotent || 0));
     }
   }
 
-  // Zero-GET in-place update for high-frequency relay.metrics_snapshot SSE events.
-  // Triggers a single coalesced GET ONLY when details_version advances or process state changes.
+  function renderWireObservations(r) {
+    const roles = r.observed_roles || [];
+    const frames = r.observed_frames || [];
+    const hasExit = roles.includes("EXIT");
+    const sig = roles.join(",") + "|" + JSON.stringify(frames);
+    if (sig === lastObservedSig) return;
+    lastObservedSig = sig;
+
+    const pillEl = document.getElementById("obs-status-pill");
+    const metaEl = document.getElementById("obs-meta");
+    const tbody = document.getElementById("tbl-r-observed");
+    if (!pillEl || !metaEl || !tbody) return;
+
+    if (frames.length === 0) {
+      metaEl.textContent = "0 帧";
+      if (roles.length === 0) {
+        pillEl.className = "pill ok";
+        pillEl.textContent = "未入选 · 0 流量";
+      } else {
+        pillEl.className = "pill info";
+        pillEl.textContent = "等待流量";
+      }
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无过境帧</td></tr>';
+      return;
+    }
+
+    metaEl.textContent = (r.observed_seq || frames.length) + " 帧";
+    if (!hasExit) {
+      pillEl.className = "pill ok";
+      pillEl.textContent = "✓ 仅见密文";
+    } else {
+      const anyTLS = frames.some((f) => f.exit_boundary && f.exit_encrypted);
+      const anyPlain = frames.some((f) => f.exit_boundary && !f.exit_encrypted && f.exit_plain_preview && f.exit_plain_preview.indexOf("明文") >= 0);
+      if (anyTLS && !anyPlain) {
+        pillEl.className = "pill ok";
+        pillEl.textContent = "🔒 仅见 TLS 1.3 密文";
+      } else if (anyTLS && anyPlain) {
+        pillEl.className = "pill warn";
+        pillEl.textContent = "含密文与明文";
+      } else {
+        pillEl.className = "pill warn";
+        pillEl.textContent = "⚠ 明文 HTTP";
+      }
+    }
+
+    tbody.innerHTML = frames.map((f) => {
+      const dirLabel = f.direction === "FORWARD" ? "上行 →" : "← 下行";
+      const circTxt = f.in_circ_id && f.out_circ_id
+        ? (f.in_circ_id + " → " + f.out_circ_id)
+        : (f.in_circ_id ? (f.in_circ_id + " → 出口") : ("出口 → " + (f.out_circ_id || "-")));
+      const inHexHtml = f.in_cipher_hex
+        ? '<code class="cipher-hex">' + U.esc(f.in_cipher_hex) + "</code>"
+        : '<span class="muted">出口回包</span>';
+      const outHexHtml = f.out_cipher_hex
+        ? '<code class="cipher-hex">' + U.esc(f.out_cipher_hex) + "</code>"
+        : '<span class="muted">出站</span>';
+      const ent = Number(f.entropy_bits || 0).toFixed(2);
+      const entBadge = '<span class="pill ' + (Number(f.entropy_bits || 0) >= 7.0 ? "ok" : "info") + '">熵 ' + ent + "</span>";
+      let contentCell = "";
+      if (f.exit_boundary && f.exit_encrypted && f.exit_plain_preview) {
+        contentCell =
+          '<code class="cipher-ascii" style="background:#ecfdf5;border-color:#a7f3d0;color:#065f46;">' + U.esc(f.exit_plain_preview) + "</code>" +
+          '<div style="margin-top:4px;"><span class="pill ok">🔒 TLS 1.3</span> ' + entBadge + "</div>";
+      } else if (f.exit_boundary && f.exit_plain_preview) {
+        contentCell =
+          '<code class="cipher-ascii" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">' + U.esc(f.exit_plain_preview) + "</code>" +
+          '<div style="margin-top:4px;"><span class="pill warn">明文 HTTP</span> ' + entBadge + "</div>";
+      } else {
+        contentCell =
+          '<code class="cipher-ascii">' + U.esc(f.ascii_preview || "-") + "</code>" +
+          '<div style="margin-top:4px;"><span class="pill ok">密文</span> ' + entBadge + "</div>";
+      }
+      return (
+        "<tr>" +
+        '<td class="mono">#' + U.esc(f.seq) + '<div class="muted">' + U.esc(U.fmtTime(f.timestamp)) + "</div></td>" +
+        '<td>' + U.esc(dirLabel) + ' <span class="pill info">' + U.esc(U.roleLabel(f.hop_role)) + "</span></td>" +
+        '<td class="mono">' + U.esc(circTxt) + "</td>" +
+        '<td class="mono">' + U.esc(U.fmtBytes(f.wire_bytes)) + "</td>" +
+        "<td>" + inHexHtml + "</td>" +
+        "<td>" + outHexHtml + "</td>" +
+        "<td>" + contentCell + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+  }
+
   function handleMetricsSnapshotSSE(p) {
     if (!p || typeof p !== "object") return;
     const detVer = Number(p.details_version || 0);
-    const detailsChanged = detVer > lastDetailsVersion;
+    const obsSeq = Number(p.observed_seq || 0);
+    const detailsChanged = detVer > lastDetailsVersion || obsSeq > lastObservedSeq;
     const stateChanged = !!(p.process_state && p.process_state !== lastProcState);
 
     if (!document.hidden) {
@@ -206,13 +278,10 @@
         lastSnapApplyMs = now;
         applyRelayCounters(p);
         renderRoles(p.observed_roles || []);
-        setTextIfChanged(
-          "r-updated",
-          "来源：" + (p.source || "onion-relay") + " (SSE) · " + U.fmtTime(p.updated_at)
-        );
+        setTextIfChanged("r-updated", U.fmtTime(p.updated_at));
         if (stateChanged) {
           lastProcState = p.process_state;
-          document.getElementById("n-state").innerHTML = "进程：" + U.statePill(p.process_state);
+          document.getElementById("n-state").innerHTML = U.statePill(p.process_state);
         }
       }
     }
@@ -222,47 +291,51 @@
     }
   }
 
-  function bindHandlers() {
-    document.getElementById("btn-r-refresh").onclick = () => scheduler.requestNow();
+  async function withBusy(fn) {
+    if (busy) return;
+    U.dismissErrorBox("r-err-box", errState);
+    busy = true;
+    applyButtons(lastData);
+    try {
+      await fn();
+    } finally {
+      busy = false;
+      applyButtons(lastData);
+    }
+  }
 
+  function bindHandlers() {
+    document.getElementById("btn-r-refresh").onclick = () => {
+      U.dismissErrorBox("r-err-box", errState);
+      scheduler.requestNow();
+    };
+
+    const actNames = { start: "启动", stop: "停止", restart: "重启" };
     ["start", "stop", "restart"].forEach((act) => {
-      document.getElementById("btn-r-" + act).onclick = async () => {
-        const rid = U.getActiveRunID();
-        const ok = await U.confirmAction(
-          "控制本节点：" + act,
-          "目标 Run=" + rid + "，仅操作节点 " + relayID + "，不影响其他 Relay。"
-        );
-        if (!ok) return;
+      document.getElementById("btn-r-" + act).onclick = () => withBusy(async () => {
         try {
-          const view = await U.apiPost(apiBase + "/control", { run_id: rid, action: act });
+          const view = await U.apiPost(apiBase + "/control", { run_id: U.getActiveRunID(), action: act });
           render(view);
-          U.showToast(relayID + " 执行 " + act + " 成功", "ok");
+          U.showToast("已" + actNames[act], "ok");
         } catch (e) {
-          U.showToast("操作失败：" + e.message, "err");
+          U.showToast("失败：" + e.message, "err");
         }
-      };
+      });
     });
 
-    document.getElementById("btn-r-settle").onclick = async () => {
-      const rid = U.getActiveRunID();
-      const ok = await U.confirmAction(
-        "提交本节点 Receipt 结算",
-        "Run=" + rid + "，仅提交 " + relayID + " 的双签 LinkReceipt 至结算后端；重复点击可验证幂等（不重复付款）。"
-      );
-      if (!ok) return;
+    document.getElementById("btn-r-settle").onclick = () => withBusy(async () => {
       try {
-        U.showToast("正在冲刷并提交 " + relayID + " 的双签 Receipt…", "");
-        const res = await U.apiPost(apiBase + "/settle", { run_id: rid });
+        const res = await U.apiPost(apiBase + "/settle", { run_id: U.getActiveRunID() });
         const msg = res.receipts_new > 0
-          ? ("结算成功：新增 +" + res.delta_amount + "（" + res.delta_bytes + " B），当前总收入=" + (res.balance_status === "VERIFIED" ? res.settled_balance : "未核实"))
-          : ("本次新增 0（跳过 " + res.receipts_idempotent + " 条），当前总收入 " + (res.balance_status === "VERIFIED" ? res.settled_balance : "未核实"));
+          ? ("到账 +" + U.fmtCreditsDetail(res.delta_amount))
+          : ("无新增（防重跳过 " + res.receipts_idempotent + " 条）");
         U.showToast(msg, "ok");
         scheduler.requestNow();
       } catch (e) {
         U.showToast("结算失败：" + e.message, "err");
         scheduler.requestNow();
       }
-    };
+    });
   }
 
   function start() {
@@ -279,7 +352,7 @@
       }, function (state, isReconnect) {
         const el = document.getElementById("r-sse-pill");
         el.className = "pill " + (state === "CONNECTED" ? "ok" : "warn");
-        el.textContent = "SSE " + state;
+        el.textContent = state === "CONNECTED" ? "在线" : "重连中";
         if (state === "CONNECTED" && isReconnect) scheduler.request();
       });
     });

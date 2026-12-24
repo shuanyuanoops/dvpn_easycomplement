@@ -42,9 +42,11 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 
 	labTok, _ := mgr.Auth().TokenFor(auth.ScopeLab)
 	cliTok, _ := mgr.Auth().TokenFor(auth.ScopeClient)
+	destTok, _ := mgr.Auth().TokenFor(auth.ScopeDest)
+	audTok, _ := mgr.Auth().TokenFor(auth.ScopeAuditor)
 	r1Tok, _ := mgr.Auth().TokenFor(auth.RelayScope("relay-1"))
 	r2Tok, _ := mgr.Auth().TokenFor(auth.RelayScope("relay-2"))
-	allSecrets := append([]string{anvilAdminKeyHex, anvilVVAKeyHex, anvilAliceKeyHex}, mgr.Auth().AllSecretTokens()...)
+	allSecrets := append(allAnvilDevSecretKeys(), mgr.Auth().AllSecretTokens()...)
 
 	doReq := func(method, path, token string, body any) *http.Response {
 		var rdr io.Reader
@@ -70,7 +72,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	}
 
 	// 1. HTML pages MUST NOT leak any secret tokens, keys, or permissive CORS headers.
-	for _, page := range []string{"/", "/lab", "/client", "/relay/relay-1", "/relay/relay-2", "/relay/relay-3"} {
+	for _, page := range []string{"/", "/lab", "/auditor", "/client", "/dest", "/relay/relay-1", "/relay/relay-2", "/relay/relay-3", "/relay/relay-4", "/relay/relay-5"} {
 		resp := doReq(http.MethodGet, page, "", nil)
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -88,7 +90,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	}
 
 	// 2. Unauthenticated API calls -> 401.
-	for _, ep := range []string{"/api/lab/status", "/api/client/state", "/api/relay/relay-1/state", "/api/events"} {
+	for _, ep := range []string{"/api/lab/status", "/api/auditor/state", "/api/client/state", "/api/dest/state", "/api/relay/relay-1/state", "/api/events"} {
 		resp := doReq(http.MethodGet, ep, "", nil)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
@@ -114,6 +116,24 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 		{"relay-2 reading relay-1", http.MethodGet, "/api/relay/relay-1/state", r2Tok, nil},
 		{"lab token reading client private API", http.MethodGet, "/api/client/state", labTok, nil},
 		{"lab token reading relay-1 private API", http.MethodGet, "/api/relay/relay-1/state", labTok, nil},
+		{"lab token reading dest API", http.MethodGet, "/api/dest/state", labTok, nil},
+		{"client token reading dest API", http.MethodGet, "/api/dest/state", cliTok, nil},
+		{"relay-1 token reading dest API", http.MethodGet, "/api/dest/state", r1Tok, nil},
+		{"dest token reading client API", http.MethodGet, "/api/client/state", destTok, nil},
+		{"dest token reading lab API", http.MethodGet, "/api/lab/status", destTok, nil},
+		{"dest token reading relay-1 API", http.MethodGet, "/api/relay/relay-1/state", destTok, nil},
+		{"client token posting dest reply", http.MethodPost, "/api/dest/reply", cliTok, map[string]any{"reply": "hi"}},
+		{"lab token posting dest reply", http.MethodPost, "/api/dest/reply", labTok, map[string]any{"reply": "hi"}},
+		{"relay-1 token posting dest reply", http.MethodPost, "/api/dest/reply", r1Tok, map[string]any{"reply": "hi"}},
+		{"lab token reading auditor API", http.MethodGet, "/api/auditor/state", labTok, nil},
+		{"client token reading auditor API", http.MethodGet, "/api/auditor/state", cliTok, nil},
+		{"dest token reading auditor API", http.MethodGet, "/api/auditor/state", destTok, nil},
+		{"relay-1 token reading auditor API", http.MethodGet, "/api/auditor/state", r1Tok, nil},
+		{"auditor token reading client API", http.MethodGet, "/api/client/state", audTok, nil},
+		{"auditor token reading lab API", http.MethodGet, "/api/lab/status", audTok, nil},
+		{"auditor token creating lab run", http.MethodPost, "/api/lab/runs", audTok, map[string]any{"profile": "component"}},
+		{"auditor token reading dest API", http.MethodGet, "/api/dest/state", audTok, nil},
+		{"auditor token reading relay-1 API", http.MethodGet, "/api/relay/relay-1/state", audTok, nil},
 	}
 	for _, tc := range crossChecks {
 		resp := doReq(tc.method, tc.path, tc.token, tc.body)
@@ -142,7 +162,9 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 		token string
 	}{
 		{"/api/lab/status", labTok},
+		{"/api/auditor/state", audTok},
 		{"/api/client/state", cliTok},
+		{"/api/dest/state", destTok},
 		{"/api/relay/relay-1/state", r1Tok},
 		{"/api/relay/relay-2/state", r2Tok},
 	} {

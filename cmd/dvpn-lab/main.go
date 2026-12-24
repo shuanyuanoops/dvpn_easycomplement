@@ -48,13 +48,15 @@ func runDPAgentCLI(args []string) {
 
 func runHTTPProbeCLI(args []string) {
 	fs := flag.NewFlagSet("http-probe", flag.ExitOnError)
-	targetURL := fs.String("url", "", "HTTP URL to fetch directly without proxy")
+	targetURL := fs.String("url", "", "HTTP/HTTPS URL to fetch directly without proxy")
+	target := fs.String("target", "probe", "target service mode: probe|news|api|echo|inbox")
+	caPath := fs.String("ca", "", "optional PEM CA file for end-to-end TLS 1.3 HTTPS target verification")
 	timeout := fs.Duration("timeout", 12*time.Second, "HTTP request timeout")
 	fs.Parse(args)
 	if strings.TrimSpace(*targetURL) == "" {
 		log.Fatal("http-probe: -url is required")
 	}
-	if err := scenario.RunHTTPProbe(*targetURL, *timeout); err != nil {
+	if err := scenario.RunHTTPProbeTargetWithCA(*targetURL, *target, *caPath, *timeout); err != nil {
 		os.Exit(1)
 	}
 }
@@ -68,6 +70,7 @@ func runSupervisorCLI(args []string) {
 	paddingMode := fs.String("padding-mode", "fixed", "onion cell padding mode: fixed|probabilistic")
 	var transfer scenario.TransferConfig
 	fs.StringVar(&transfer.Mode, "mode", "demo", "demo | stream | control")
+	fs.BoolVar(&transfer.PayExitForward, "pay-exit-forward", false, "enable 6th blind-voucher grant for response-coupled Exit FORWARD billing")
 	fs.BoolVar(&transfer.DoubleBuffer, "double-buffer", false, "prepare paid Grants before activation (stream only)")
 	fs.StringVar(&transfer.ReverseCap, "reverse-cap", "", "stream reverse prediction limit: third (default) or half")
 	fs.IntVar(&transfer.Vouchers, "stream-vouchers", 0, "stream one-shot vouchers (default 40)")
@@ -256,9 +259,10 @@ func runSupervisorCLI(args []string) {
 	fmt.Printf("  Portal (入口汇总) : %s/\n", baseURL)
 	fmt.Printf("  Lab Console      : %s/lab\n", baseURL)
 	fmt.Printf("  Client UI        : %s/client\n", baseURL)
-	fmt.Printf("  Relay-1 UI       : %s/relay/relay-1\n", baseURL)
-	fmt.Printf("  Relay-2 UI       : %s/relay/relay-2\n", baseURL)
-	fmt.Printf("  Relay-3 UI       : %s/relay/relay-3\n", baseURL)
+	fmt.Printf("  Dest / Bob Inbox : %s/dest\n", baseURL)
+	for _, rid := range scenario.DefaultRelayIDs {
+		fmt.Printf("  %-16s : %s/relay/%s\n", strings.ToUpper(rid[:1])+rid[1:]+" UI", baseURL, rid)
+	}
 	if rid := mgr.ActiveRunID(); rid != "" {
 		fmt.Printf("  Active Run ID    : %s\n", rid)
 		t := mgr.TransferSettings()

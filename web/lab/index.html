@@ -3,252 +3,274 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Lab Console · dVPN-sim 测试与账本控制台</title>
+  <title>总控台 · dVPN-sim</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <span class="brand">dVPN-sim Lab Console</span>
-      <span class="role-tag">角色：Lab / Operator</span>
-      <span id="lab-sse-pill" class="pill warn">SSE 连接中</span>
+      <span class="brand"><span class="brand-dot"></span>总控台</span>
+      <span id="lab-sse-pill" class="pill warn">连接中</span>
     </div>
     <div class="topbar-right">
-      <span id="lab-env-badge" class="env-badge">本地模拟 / Test Only</span>
-      <a href="/client" target="_blank" rel="noopener"><button type="button">打开 Client UI</button></a>
-      <a href="/relay/relay-1" target="_blank" rel="noopener"><button type="button">Relay-1</button></a>
-      <a href="/relay/relay-2" target="_blank" rel="noopener"><button type="button">Relay-2</button></a>
-      <a href="/relay/relay-3" target="_blank" rel="noopener"><button type="button">Relay-3</button></a>
+      <span id="lab-env-badge" class="env-badge">本地链</span>
+      <a class="nav-link-btn" href="/auditor" target="_blank" rel="noopener">监督方</a>
+      <a class="nav-link-btn" href="/client" target="_blank" rel="noopener">Alice</a>
+      <a class="nav-link-btn" href="/dest" target="_blank" rel="noopener">Bob</a>
+      <a class="nav-link-btn" href="/relay/relay-1" target="_blank" rel="noopener">节点 1</a>
+      <a class="nav-link-btn" href="/relay/relay-2" target="_blank" rel="noopener">节点 2</a>
+      <a class="nav-link-btn" href="/relay/relay-3" target="_blank" rel="noopener">节点 3</a>
+      <a class="nav-link-btn" href="/relay/relay-4" target="_blank" rel="noopener">节点 4</a>
+      <a class="nav-link-btn" href="/relay/relay-5" target="_blank" rel="noopener">节点 5</a>
     </div>
   </header>
 
-  <nav class="subnav">
-    <a href="#sec-overview" class="active">运行编排与进程</a>
-    <a href="#sec-treasury">账本守恒与管理</a>
-    <a href="#sec-report">自动化场景与报告</a>
-    <a href="#sec-runs">历史运行记录</a>
-  </nav>
-
   <main class="container">
-    <div id="lab-error-box" class="notice err" style="display:none;"></div>
+    <div id="lab-error-box" class="notice err err-banner" style="display:none;"></div>
 
-    <!-- Section 1: Run Control & Topology -->
     <section id="sec-overview" class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">隔离测试运行控制</h2>
-        <span id="lab-updated" class="panel-meta">来源：Lab Supervisor</span>
+        <h2 class="panel-title">环境控制</h2>
+        <span id="lab-updated" class="panel-meta">待启动</span>
       </div>
       <div class="panel-body">
         <div class="controls">
-          <label class="inline">Profile
+          <label class="inline">方案
             <select id="sel-profile">
-              <option value="scheme-a-evm-local">scheme-a-evm-local（Anvil 31337 + 盲券 + 3跳TUN全闭环）</option>
-              <option value="scheme-a-local">scheme-a-local（本地Go Escrow + 盲券 + 3跳TUN）</option>
-              <option value="onion-local">onion-local（3跳洋葱 + TLS/ECH + 本地结算）</option>
-              <option value="evm-local">evm-local（仅 Anvil 31337 + 合约 + EVM escrowd）</option>
-              <option value="component">component（Go -race 单元测试）</option>
+              <option value="scheme-a-evm-local">本地链 + 三跳</option>
+              <option value="scheme-a-local">轻量账本 + 三跳</option>
+              <option value="onion-local">纯三跳</option>
+              <option value="evm-local">仅本地链</option>
+              <option value="component">组件自检</option>
             </select>
           </label>
-          <label class="inline">Padding
-            <select id="sel-padding">
-              <option value="fixed">fixed (1200B)</option>
-              <option value="probabilistic">probabilistic (可变帧)</option>
+          <label class="inline" id="wrap-billing-tier">面额
+            <select id="sel-billing-tier">
+              <option value="balanced" selected>100 KB / 券</option>
+              <option value="highcap">1 MB / 券</option>
+              <option value="standard">20 KB / 券</option>
             </select>
           </label>
-          <label class="inline">传输方案
-            <select id="sel-transfer">
-              <option value="demo">小额演示 · 手动结算</option>
-              <option value="stream">持续传输 · 预测续期与后台结算</option>
-              <option value="control">等额对照 · 固定阈值与后台结算</option>
+          <label class="inline">结算
+            <select id="sel-auto-settle">
+              <option value="auto" selected>自动结算</option>
+              <option value="manual">手动结算</option>
             </select>
           </label>
-          <label class="inline">stream 反向提前上限
-            <select id="sel-reverse-cap"><option value="third">1/3</option><option value="half">1/2</option></select>
-          </label>
-          <label class="inline"><input type="checkbox" id="use-buffer">stream 双缓冲（提前锁定积分）</label>
-          <label class="inline">Grant TTL
-            <select id="sel-grant-ttl">
-              <option value="0">按模式选择</option>
-              <option value="300">300s (Anvil 持续传输)</option>
-              <option value="120">120s (交互演示推荐)</option>
-              <option value="30">30s (快速退款演示)</option>
-            </select>
-          </label>
-          <button disabled id="btn-create-start" type="button" class="primary">新建隔离运行并启动</button>
-          <button id="btn-stop" type="button" class="danger" disabled>停止本次运行</button>
-          <button id="btn-run-scenario" type="button" disabled>运行完整自动化场景</button>
-          <button id="btn-refresh" type="button">刷新状态</button>
-          <p class="muted" id="transfer-note">持续与对照适用于 Scheme A 固定填充。默认虚拟预算 480 万，40 张券，每张 12 万。每份授权 33600 B，未确认上限 7200 B，结算宽限 4 秒。Go 自动验收会等到最后一份授权过期。</p>
-          <p class="muted" id="transfer-live"></p>
-          <p class="muted" id="scenario-hint">完整验收需要全新运行。</p>
+          <button disabled id="btn-create-start" type="button" class="primary">启动环境</button>
+          <button id="btn-stop" type="button" class="danger" disabled>停止</button>
+          <button id="btn-run-scenario" type="button" disabled>全自动验收</button>
+          <button id="btn-refresh" type="button" class="subtle">刷新</button>
         </div>
 
-        <div class="kpi-strip">
+        <div class="kpi-strip" style="margin-top:12px;">
           <div class="kpi">
-            <div class="kpi-label">当前 Run ID</div>
-            <div id="kpi-run-id" class="kpi-val">-</div>
-            <div id="kpi-run-dir" class="kpi-sub">-</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">运行状态</div>
+            <div class="kpi-label">状态</div>
             <div id="kpi-run-state" class="kpi-val">-</div>
             <div id="kpi-profile" class="kpi-sub">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">账本模式</div>
-            <div id="kpi-ledger" class="kpi-val">-</div>
+            <div class="kpi-label">账本</div>
+            <div id="kpi-ledger" class="kpi-val" style="font-size:15px;">-</div>
             <div id="kpi-escrow-reach" class="kpi-sub">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">测试报告状态</div>
+            <div class="kpi-label">后台服务</div>
+            <div id="kpi-procs-summary" class="kpi-val" style="font-size:16px;">未启动</div>
+            <div id="transfer-live" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">验收</div>
             <div id="kpi-report-state" class="kpi-val">-</div>
-            <div class="kpi-sub">仅反映本轮已执行场景</div>
           </div>
         </div>
 
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>进程名</th>
-                <th>角色</th>
-                <th>状态</th>
-                <th>PID</th>
-                <th>监听/地址</th>
-                <th>日志文件</th>
-                <th>最近错误</th>
-              </tr>
-            </thead>
-            <tbody id="tbl-processes">
-              <tr><td colspan="7" class="muted">尚未启动运行。点击“新建隔离运行并启动”以创建独立运行目录。</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <details class="drawer" style="margin-bottom:0;">
+          <summary>高级参数</summary>
+          <div class="drawer-body">
+            <div class="controls">
+              <label class="inline">模式
+                <select id="sel-transfer">
+                  <option value="demo" selected>交互演示</option>
+                  <option value="stream">持续传输</option>
+                  <option value="control">固定阈值</option>
+                </select>
+              </label>
+              <label class="inline">填充
+                <select id="sel-padding">
+                  <option value="fixed">固定 1200 B</option>
+                  <option value="probabilistic">概率可变</option>
+                </select>
+              </label>
+              <label class="inline">授权时长
+                <select id="sel-grant-ttl">
+                  <option value="86400" selected>不过期 (24h)</option>
+                  <option value="600">10 分钟</option>
+                  <option value="30">30 秒（测退款）</option>
+                </select>
+              </label>
+              <label class="inline">反向续期
+                <select id="sel-reverse-cap">
+                  <option value="third">1/3</option>
+                  <option value="half">1/2</option>
+                </select>
+              </label>
+              <label class="inline"><input type="checkbox" id="use-exit-fwd" checked> 出口上行计费 (6券)</label>
+              <label class="inline"><input type="checkbox" id="use-buffer"> 双缓冲</label>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 
-    <!-- Section 2: Treasury, EVM Manifest & Conservation -->
     <section id="sec-treasury" class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">账本守恒、合约身份与 Admin 操作（Operator 视角）</h2>
-        <span class="panel-meta">隐私边界：本页只展示汇总账目。此单机实验没有验证对抗流量关联的匿名性。</span>
+        <h2 class="panel-title">资金守恒</h2>
+        <span id="cons-banner" class="panel-meta">等待启动</span>
       </div>
       <div class="panel-body">
-        <div id="evm-info-box" class="notice" style="display:none;"></div>
-
-        <div id="cons-banner" class="notice">等待账本启动…</div>
+        <div class="cons-bar-wrap">
+          <div class="cons-bar">
+            <div id="seg-acct" class="cons-seg seg-acct" style="width:0%;"></div>
+            <div id="seg-res" class="cons-seg seg-res" style="width:0%;"></div>
+            <div id="seg-lock" class="cons-seg seg-lock" style="width:0%;"></div>
+            <div id="seg-relay" class="cons-seg seg-relay" style="width:0%;"></div>
+          </div>
+          <div class="cons-legend">
+            <span><i class="dot-blue"></i>用户余额</span>
+            <span><i class="dot-violet"></i>盲券储备</span>
+            <span><i class="dot-amber"></i>服务锁仓</span>
+            <span><i class="dot-emerald"></i>节点收益</span>
+          </div>
+        </div>
 
         <div class="kpi-strip">
-          <div class="kpi">
-            <div class="kpi-label">总发行量 (Total Deposited)</div>
-            <div id="c-deposited" class="kpi-val">-</div>
+          <div class="kpi highlight">
+            <div class="kpi-label">总发行</div>
+            <div id="c-deposited" class="kpi-val" style="font-size:15px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">用户账户余额合计</div>
-            <div id="c-accounts" class="kpi-val">-</div>
+            <div class="kpi-label"><i class="dot-blue"></i>用户余额</div>
+            <div id="c-accounts" class="kpi-val" style="font-size:15px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">未用盲券储备 (Reserve)</div>
-            <div id="c-reserve" class="kpi-val">-</div>
+            <div class="kpi-label"><i class="dot-violet"></i>盲券储备</div>
+            <div id="c-reserve" class="kpi-val" style="font-size:15px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">Grant 锁仓 (Locked)</div>
-            <div id="c-locked" class="kpi-val">-</div>
+            <div class="kpi-label"><i class="dot-amber"></i>服务锁仓</div>
+            <div id="c-locked" class="kpi-val" style="font-size:15px;">-</div>
           </div>
-          <div class="kpi">
-            <div class="kpi-label">Relay 已结算总收入</div>
-            <div id="c-relays" class="kpi-val">-</div>
+          <div class="kpi highlight-ok">
+            <div class="kpi-label"><i class="dot-emerald"></i>节点收益</div>
+            <div id="c-relays" class="kpi-val" style="font-size:15px;">-</div>
           </div>
         </div>
 
         <div class="controls">
-          <label class="inline">目标账号
-            <input id="inp-credit-acct" type="text" value="" placeholder="留空默认 Alice" style="width:280px;" />
+          <label class="inline">用户
+            <select id="sel-credit-user">
+              <option value="">Alice</option>
+            </select>
           </label>
-          <label class="inline">发放测试积分
-            <input id="inp-credit-amt" type="number" value="180000" min="1" step="60000" style="width:120px;" />
+          <label class="inline">积分 (μCR)
+            <input id="inp-credit-amt" type="number" value="600000" min="1" step="60000" style="width:120px;" />
           </label>
-          <label class="inline">Idempotency-Key
-            <input id="inp-credit-key" type="text" value="" placeholder="可重复提交演示幂等" style="width:190px;" />
-          </label>
-          <button id="btn-issue-credit" type="button" class="primary" disabled>发放测试积分</button>
-          <button id="btn-new-credit-key" type="button">换新 Key</button>
-          <button id="btn-toggle-pause" type="button" disabled>暂停 / 恢复账本</button>
-        </div>
-
-        <h3 style="font-size:14px;margin:14px 0 8px;">RSA 盲签 KeySet 列表</h3>
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>KeyID</th>
-                <th>状态</th>
-                <th>单张面额</th>
-                <th>生效时间</th>
-                <th>过期时间</th>
-              </tr>
-            </thead>
-            <tbody id="tbl-keysets">
-              <tr><td colspan="5" class="muted">暂无 KeySet 数据</td></tr>
-            </tbody>
-          </table>
+          <button id="btn-issue-credit" type="button" class="primary" disabled>发放积分</button>
+          <button id="btn-toggle-pause" type="button" disabled>暂停账本</button>
         </div>
       </div>
     </section>
 
-    <!-- Section 3: Automated Scenario Report -->
-    <section id="sec-report" class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">测试场景检查报告（区分测试类型）</h2>
-        <span id="rep-meta" class="panel-meta">尚未生成报告</span>
-      </div>
-      <div class="panel-body">
+    <details id="drawer-report" class="drawer">
+      <summary>
+        <span>验收报告</span>
+        <span id="rep-meta" class="muted" style="font-weight:400;">无</span>
+      </summary>
+      <div class="drawer-body">
         <div class="scroll-x">
           <table>
             <thead>
-              <tr>
-                <th>ID</th>
-                <th>检查项</th>
-                <th>测试分类</th>
-                <th>结论</th>
-                <th>耗时</th>
-                <th>实测详情</th>
-              </tr>
+              <tr><th>编号</th><th>项目</th><th>类型</th><th>结论</th><th>耗时</th><th>详情</th></tr>
             </thead>
             <tbody id="tbl-report">
-              <tr><td colspan="6" class="muted">点击“运行完整自动化场景”以执行端到端断言并写入 report.json。</td></tr>
+              <tr><td colspan="6" class="muted">暂无</td></tr>
             </tbody>
           </table>
         </div>
       </div>
-    </section>
+    </details>
 
-    <!-- Section 4: Historical Preserved Runs -->
-    <section id="sec-runs" class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">本机已保留的历史运行目录（默认不自动删除）</h2>
-        <button id="btn-refresh-runs" type="button">刷新列表</button>
-      </div>
-      <div class="panel-body">
+    <details id="drawer-procs" class="drawer">
+      <summary>
+        <span>后台进程</span>
+        <span id="procs-drawer-meta" class="muted" style="font-weight:400;">0</span>
+      </summary>
+      <div class="drawer-body">
         <div class="scroll-x">
           <table>
             <thead>
-              <tr>
-                <th>Run ID</th>
-                <th>Profile</th>
-                <th>状态</th>
-                <th>创建时间</th>
-                <th>报告</th>
-                <th>操作</th>
-              </tr>
+              <tr><th>名称</th><th>角色</th><th>状态</th><th>PID</th><th>地址</th><th>日志</th><th>异常</th></tr>
             </thead>
-            <tbody id="tbl-runs">
-              <tr><td colspan="6" class="muted">加载中…</td></tr>
+            <tbody id="tbl-processes">
+              <tr><td colspan="7" class="muted">无</td></tr>
             </tbody>
           </table>
         </div>
       </div>
-    </section>
+    </details>
+
+    <details id="drawer-contract" class="drawer">
+      <summary><span>合约与密钥</span></summary>
+      <div class="drawer-body">
+        <div id="evm-info-box" class="notice" style="display:none;"></div>
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">Run ID</div>
+            <div id="kpi-run-id" class="kpi-val" style="font-size:13px;">-</div>
+            <div id="kpi-run-dir" class="kpi-sub mono">-</div>
+          </div>
+        </div>
+        <div class="controls" style="margin-bottom:12px;">
+          <label class="inline">指定账号
+            <input id="inp-credit-acct" type="text" value="" placeholder="留空按所选用户" style="width:220px;" />
+          </label>
+          <label class="inline">单号
+            <input id="inp-credit-key" type="text" value="" style="width:170px;" />
+          </label>
+          <button id="btn-new-credit-key" type="button" class="subtle">换单号</button>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr><th>密钥 ID</th><th>状态</th><th>面额</th><th>生效</th><th>过期</th></tr>
+            </thead>
+            <tbody id="tbl-keysets">
+              <tr><td colspan="5" class="muted">无</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    <details id="drawer-runs" class="drawer">
+      <summary><span>历史运行</span></summary>
+      <div class="drawer-body">
+        <div class="controls">
+          <button id="btn-refresh-runs" type="button" class="subtle">刷新</button>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr><th>Run ID</th><th>方案</th><th>状态</th><th>时间</th><th>验收</th><th>操作</th></tr>
+            </thead>
+            <tbody id="tbl-runs">
+              <tr><td colspan="6" class="muted">无</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
   </main>
 
   <script src="/static/app.js"></script>

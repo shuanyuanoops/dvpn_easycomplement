@@ -500,6 +500,140 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		}
 
 		r.sendVoucherAckUpstream(st, grant, phase)
+
+	case voucherSubExitFwd:
+		// Terminal at Exit (hop 2): redeem client's 6th blind voucher for
+		// response-coupled Exit FORWARD billing (NodePub=Exit, PeerPub=Client exitAckPub).
+		if st.hop != privroute.HopExit || r.Meter.EscrowRedeemer == nil || len(plain) < 2+blindvoucher.OrderBinarySize {
+			r.Stats.DroppedAuth.Add(1)
+			return
+		}
+		renew := (plain[1] & voucherFlagRenew) != 0
+		order, err := blindvoucher.UnmarshalFundedVoucherOrderBinary(plain[2:])
+		if err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			return
+		}
+		selfPub := r.Meter.ReceiptPriv.Public().(ed25519.PublicKey)
+		if order.Auth.Epoch != st.epoch || order.Auth.Direction != onionmeter.DirectionForward ||
+			!bytes.Equal(order.Auth.NodePub, selfPub) || bytes.Equal(order.Auth.PeerPub, selfPub) {
+			r.Stats.DroppedAuth.Add(1)
+			return
+		}
+		cidHex := hex.EncodeToString(st.exitFwdCircID[:])
+		grant, err := r.voucherGrant(st, 0, 0, "", order, cidHex)
+		if err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			log.Printf("onion relay %s: exit-forward voucher redeem failed: %v", r.Label, err)
+			return
+		}
+		r.archiveGrant(grant)
+		r.flushReceiptBatch()
+
+		st.meterMu.Lock()
+		if !renew {
+			if st.exitFwdSend == nil {
+				wcfg := r.Meter.creditWindowFor("")
+				wcfg.MinWindowBytes = grant.MaxBytes
+				wcfg.MaxWindowBytes = grant.MaxBytes
+				if b := r.getReceiptBatcher(); b != nil {
+					wcfg.ArchiveLookup = b.LookupByGrant
+				}
+				if sm, merr := onionmeter.NewSenderMeterForGrant(grant, wcfg, r.Meter.ReceiptPriv); merr == nil {
+					st.exitFwdSend = sm
+				}
+			}
+		} else if st.exitFwdSend != nil {
+			if _, rerr := st.exitFwdSend.RenewGrant(grant, r.Meter.EscrowPub); rerr != nil {
+				st.meterMu.Unlock()
+				log.Printf("onion relay %s: exit-forward RenewGrant rejected: %v", r.Label, rerr)
+				return
+			}
+		}
+		st.meterMu.Unlock()
+		r.sendVoucherAckUpstream(st, grant, 0)
+	}
+}
+
+// handleExitFwdAck forwards or terminates a 3-layer onion-wrapped
+// response-coupled Exit FORWARD LinkReceipt signed by the client.
+// Entry and Middle only see opaque ciphertext; Exit verifies Client's
+// signature and sent-to-TUN upper bound, countersigns, and archives it into
+// the standard receipt WAL/map for settlement.
+func (r *RelayNode) handleExitFwdAck(raw []byte) {
+	if r.Meter == nil || len(r.Meter.ReceiptPriv) != ed25519.PrivateKeySize {
+		return
+	}
+	_, upCircID, encBody, err := DecodeControlCell(raw)
+	if err != nil {
+		return
+	}
+	r.mu.RLock()
+	st, ok := r.byUp[upCircID]
+	var downReady bool
+	var downCircID CircID
+	var downAddr *net.UDPAddr
+	if ok {
+		downReady = st.downReady
+		downCircID = st.downCircID
+		downAddr = st.downAddr
+	}
+	r.mu.RUnlock()
+	if !ok {
+		return
+	}
+	plain, err := openControl(&st.keys.FwdKey, st.hop, dirForward, encBody)
+	if err != nil || len(plain) < 2 {
+		r.Stats.DroppedAuth.Add(1)
+		return
+	}
+	st.lastActive.Store(time.Now().UnixNano())
+	switch plain[0] {
+	case exitFwdAckForward:
+		if st.hop >= privroute.HopExit || !downReady || downAddr == nil {
+			return
+		}
+		cell, err := EncodeControlCell(CmdExitFwdAck, downCircID, plain[1:], 0)
+		if err != nil {
+			return
+		}
+		_ = r.writeUDP(cell, downAddr)
+	case exitFwdAckHere:
+		if st.hop != privroute.HopExit {
+			return
+		}
+		var ack onionmeter.LinkReceipt
+		if err := json.Unmarshal(plain[1:], &ack); err != nil {
+			return
+		}
+		st.meterMu.RLock()
+		sender := st.exitFwdSend
+		st.meterMu.RUnlock()
+		if sender == nil {
+			return
+		}
+		dual, err := sender.AcceptReceiverAck(&ack)
+		if err != nil {
+			if strings.Contains(err.Error(), "signature") {
+				r.Stats.DroppedAuth.Add(1)
+			}
+			return
+		}
+		if b := r.getReceiptBatcher(); b != nil {
+			b.Enqueue(pendingReceiptItem{
+				receipt: dual.Clone(),
+				onCommitted: func(committed *onionmeter.LinkReceipt) {
+					r.storeArchivedReceiptMemory(committed)
+					sender.MarkReceiptArchived(committed)
+				},
+			})
+			return
+		}
+		if err := r.archiveReceipt(dual); err != nil {
+			log.Printf("onion relay %s: archive exit-forward receipt failed: %v", r.Label, err)
+			return
+		}
+		sender.MarkReceiptArchived(dual)
 	}
 }
 
@@ -751,14 +885,20 @@ func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry)
 			avail = append(avail, e)
 		}
 	}
-	// Exact 5 relay-forwarding directed links need Escrow-backed blind vouchers:
+	// Paid relay-forwarding directed links requiring Escrow-backed blind vouchers:
 	//   [0] Link 0 REVERSE  (Entry  -> Client, Entry earns)
 	//   [1] Link 1 FORWARD  (Entry  -> Middle, Entry earns)
 	//   [2] Link 1 REVERSE  (Middle -> Entry,  Middle earns)
 	//   [3] Link 2 FORWARD  (Middle -> Exit,   Middle earns)
 	//   [4] Link 2 REVERSE  (Exit   -> Middle, Exit earns)
-	if len(avail) < 5 {
-		return fmt.Errorf("onioncircuit: Scheme A requires at least 5 unspent blind vouchers (one per paid relay link), got %d", len(avail))
+	//   [5] Link 3 FORWARD  (Exit   -> Dest,   Exit earns — optional when PayExitForward is true,
+	//                        response-coupled so blackhole Exit earns 0!)
+	needVouchers := 5
+	if c.meterCfg != nil && c.meterCfg.PayExitForward {
+		needVouchers = 6
+	}
+	if len(avail) < needVouchers {
+		return fmt.Errorf("onioncircuit: Scheme A requires at least %d unspent blind vouchers (one per paid relay link), got %d", needVouchers, len(avail))
 	}
 
 	// 1. Fund Link 0 REVERSE (Entry -> Client) via Escrow.
@@ -780,6 +920,20 @@ func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry)
 	}
 	if _, err := c.fundLinkOrder(2, onionmeter.DirectionReverse, avail[4], false); err != nil {
 		return fmt.Errorf("onioncircuit: fund link 2 REVERSE: %w", err)
+	}
+	// 3b. Optional 6th link: Exit FORWARD (3-layer onion to Exit; response-coupled receipts!).
+	if c.meterCfg != nil && c.meterCfg.PayExitForward {
+		exitFwdGrant, err := c.fundLinkOrder(3, onionmeter.DirectionForward, avail[5], false)
+		if err != nil {
+			return fmt.Errorf("onioncircuit: fund exit FORWARD: %w", err)
+		}
+		rm, err := c.meterCfg.newReceiverMeter(exitFwdGrant, c.exitAckPriv)
+		if err != nil {
+			return err
+		}
+		c.exitFwdMu.Lock()
+		c.exitFwdRecv = rm
+		c.exitFwdMu.Unlock()
 	}
 
 	// 4. Create Link 0 FORWARD local flow-control Grant mirroring fwd1's cap
@@ -819,12 +973,149 @@ func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry)
 	c.grantsMu.Unlock()
 
 	// Retain remaining unspent vouchers for seamless proactive AutoRenew.
-	if len(avail) > 5 {
+	if len(avail) > needVouchers {
 		c.spareMu.Lock()
-		c.spareVouchers = append(c.spareVouchers, avail[5:]...)
+		c.spareVouchers = append(c.spareVouchers, avail[needVouchers:]...)
 		c.spareMu.Unlock()
 	}
 	return nil
+}
+
+type pendingExitCell struct {
+	grantHash string
+	bytes     uint64
+	sentAt    time.Time
+}
+
+const (
+	maxPendingExitCells       = 2048
+	exitTrailingTeardownLimit = 2
+	exitTrailingTeardownWin   = 500 * time.Millisecond
+)
+
+func (c *ClientCircuit) recordExitFwdSent(cellBytes uint64) {
+	c.exitFwdMu.Lock()
+	defer c.exitFwdMu.Unlock()
+	if c.exitFwdRecv == nil || cellBytes == 0 {
+		return
+	}
+	g := c.exitFwdRecv.Grant()
+	if g == nil {
+		return
+	}
+	if len(c.exitFwdPending) >= maxPendingExitCells {
+		c.exitFwdPending = c.exitFwdPending[1:]
+	}
+	c.exitFwdPending = append(c.exitFwdPending, pendingExitCell{
+		grantHash: g.GrantHash,
+		bytes:     cellBytes,
+		sentAt:    time.Now(),
+	})
+}
+
+func (c *ClientCircuit) drainEligibleExitCellsLocked(trailingOnly bool) *onionmeter.LinkReceipt {
+	if c.exitFwdRecv == nil || len(c.exitFwdPending) == 0 {
+		return nil
+	}
+	g := c.exitFwdRecv.Grant()
+	if g == nil {
+		return nil
+	}
+	var latestAck *onionmeter.LinkReceipt
+	rem := c.exitFwdPending[:0]
+	for _, cell := range c.exitFwdPending {
+		if cell.grantHash != g.GrantHash {
+			// Belongs to a retired Grant; drop without confirming.
+			continue
+		}
+		if trailingOnly {
+			// Only confirm up to 2 trailing teardown cells (e.g. final TCP ACK/FIN)
+			// sent immediately after a genuine reverse packet from Exit.
+			// If Exit blackholed the request (lastRevAt is zero or > 1.5s earlier),
+			// keep cells unconfirmed so a blackhole Exit earns 0!
+			if c.exitFwdLastRevAt.IsZero() || c.exitFwdTrailing >= exitTrailingTeardownLimit ||
+				cell.sentAt.Sub(c.exitFwdLastRevAt) > exitTrailingTeardownWin {
+				rem = append(rem, cell)
+				continue
+			}
+			c.exitFwdTrailing++
+		}
+		ack, err := c.exitFwdRecv.RecordReceived(cell.bytes)
+		if err != nil {
+			// Grant full or expired; keep cell unconfirmed until renewal or drop.
+			continue
+		}
+		if ack != nil {
+			latestAck = ack
+		}
+	}
+	c.exitFwdPending = rem
+	return latestAck
+}
+
+func (c *ClientCircuit) onExitResponseObserved() {
+	c.exitFwdMu.Lock()
+	if c.exitFwdRecv == nil {
+		c.exitFwdMu.Unlock()
+		return
+	}
+	c.exitFwdLastRevAt = time.Now()
+	c.exitFwdTrailing = 0
+	ack := c.drainEligibleExitCellsLocked(false)
+	c.exitFwdMu.Unlock()
+	if ack != nil {
+		c.sendExitFwdAck(ack)
+	}
+}
+
+func (c *ClientCircuit) flushExitFwdAcks() {
+	c.exitFwdMu.Lock()
+	if c.exitFwdRecv == nil {
+		c.exitFwdMu.Unlock()
+		return
+	}
+	_ = c.drainEligibleExitCellsLocked(true)
+	acks, _ := c.exitFwdRecv.FlushAllAcks()
+	c.exitFwdMu.Unlock()
+	for _, ack := range acks {
+		c.sendExitFwdAck(ack)
+	}
+}
+
+func (c *ClientCircuit) sendExitFwdAck(ack *onionmeter.LinkReceipt) {
+	if ack == nil || (c.meterCfg != nil && c.meterCfg.DisableAcks) {
+		return
+	}
+	raw, err := json.Marshal(ack)
+	if err != nil {
+		return
+	}
+	inner2 := make([]byte, 1+len(raw))
+	inner2[0] = exitFwdAckHere
+	copy(inner2[1:], raw)
+	enc2, err := sealControl(&c.Keys[2].FwdKey, 2, dirForward, inner2)
+	if err != nil {
+		return
+	}
+	inner1 := make([]byte, 1+len(enc2))
+	inner1[0] = exitFwdAckForward
+	copy(inner1[1:], enc2)
+	enc1, err := sealControl(&c.Keys[1].FwdKey, 1, dirForward, inner1)
+	if err != nil {
+		return
+	}
+	inner0 := make([]byte, 1+len(enc1))
+	inner0[0] = exitFwdAckForward
+	copy(inner0[1:], enc1)
+	enc0, err := sealControl(&c.Keys[0].FwdKey, 0, dirForward, inner0)
+	if err != nil {
+		return
+	}
+	cell, err := EncodeControlCell(CmdExitFwdAck, c.CircID, enc0, c.FixedCellSize)
+	if err != nil {
+		return
+	}
+	_ = c.writeFrame(cell)
 }
 
 func (c *ClientCircuit) popSpareVouchers(n int) []*blindvoucher.WalletEntry {
@@ -872,9 +1163,37 @@ func (c *ClientCircuit) returnSpareVouchers(entries []*blindvoucher.WalletEntry)
 	c.spareMu.Unlock()
 }
 
-// maybeAutoRenewForward proactively renews Link 2 -> Link 1 (+ Link 0) FORWARD
+// SpareVoucherCount returns the number of unused spare blind vouchers currently
+// retained by this circuit for mid-stream auto-renewal.
+func (c *ClientCircuit) SpareVoucherCount() int {
+	c.spareMu.Lock()
+	defer c.spareMu.Unlock()
+	n := 0
+	for _, e := range c.spareVouchers {
+		if e != nil && !e.Spent && !e.Pending && e.Voucher != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// LastRenewError returns the most recent non-empty auto-renewal diagnostic
+// (e.g. spare blind vouchers exhausted), cleared once a renewal succeeds.
+func (c *ClientCircuit) LastRenewError() string {
+	c.spareMu.Lock()
+	defer c.spareMu.Unlock()
+	return c.lastRenewErr
+}
+
+func (c *ClientCircuit) setRenewErr(msg string) {
+	c.spareMu.Lock()
+	c.lastRenewErr = msg
+	c.spareMu.Unlock()
+}
+
+// maybeAutoRenewForward proactively renews (Link 3 ->) Link 2 -> Link 1 (+ Link 0) FORWARD
 // Grants when active forward capacity cannot fit the next cell and AutoRenew
-// has >= 2 spare blind vouchers.
+// has enough spare blind vouchers (2 in 5-link mode, 3 when PayExitForward is enabled).
 func (c *ClientCircuit) maybeAutoRenewForward(needBytes uint64) bool {
 	if c.meterCfg == nil || !c.meterCfg.AutoRenew || !c.meterCfg.escrowEnabled() || c.fwdSend == nil || !c.recvStarted.Load() {
 		return false
@@ -883,18 +1202,30 @@ func (c *ClientCircuit) maybeAutoRenewForward(needBytes uint64) bool {
 	if qs.AvailableBytes >= needBytes {
 		return false
 	}
-	spares := c.popSpareVouchers(2)
-	if len(spares) < 2 {
+	c.exitFwdMu.Lock()
+	hasExitFwd := c.meterCfg.PayExitForward && c.exitFwdRecv != nil
+	c.exitFwdMu.Unlock()
+
+	needSpares := 2
+	hops := []int{2, 1}
+	if hasExitFwd {
+		needSpares = 3
+		hops = []int{3, 2, 1}
+	}
+	spares := c.popSpareVouchers(needSpares)
+	if len(spares) < needSpares {
+		rem := c.SpareVoucherCount()
+		c.setRenewErr(fmt.Sprintf("可用备用盲券不足（剩余 %d 张，上行自动续期需 %d 张），当前授权额度耗尽后传输将暂停；请先断开连接并补购盲券，或选择更大单券授权额度", rem, needSpares))
 		return false
 	}
-	if _, err := c.RenewLinkGrant(2, onionmeter.DirectionForward, spares[0]); err != nil {
-		c.returnSpareVouchers(spares)
-		return false
+	for i, hop := range hops {
+		if _, err := c.RenewLinkGrant(hop, onionmeter.DirectionForward, spares[i]); err != nil {
+			c.returnSpareVouchers(spares[i:])
+			c.setRenewErr("上行自动续期失败：" + err.Error())
+			return false
+		}
 	}
-	if _, err := c.RenewLinkGrant(1, onionmeter.DirectionForward, spares[1]); err != nil {
-		c.returnSpareVouchers(spares[1:])
-		return false
-	}
+	c.setRenewErr("")
 	return true
 }
 
@@ -921,6 +1252,8 @@ func (c *ClientCircuit) maybeAutoRenewReverse() {
 	}
 	spares := c.popSpareVouchers(3)
 	if len(spares) < 3 {
+		rem := c.SpareVoucherCount()
+		c.setRenewErr(fmt.Sprintf("可用备用盲券不足（剩余 %d 张，下行自动续期需 3 张），下行授权额度耗尽后将暂停传输；请先断开连接并补购盲券", rem))
 		c.revRenewing.Store(false)
 		return
 	}
@@ -931,17 +1264,28 @@ func (c *ClientCircuit) maybeAutoRenewReverse() {
 	go func() {
 		defer c.revRenewing.Store(false)
 		if _, err := c.RenewLinkGrant(0, onionmeter.DirectionReverse, spares[0]); err != nil {
+			// Clear lastRevRenewHash before returning spares so a transient failure
+			// does not permanently suppress retries for this Grant.
+			c.spareMu.Lock()
+			if c.lastRevRenewHash == gh {
+				c.lastRevRenewHash = ""
+			}
+			c.lastRenewErr = "下行自动续期失败：" + err.Error()
+			c.spareMu.Unlock()
 			c.returnSpareVouchers(spares)
 			return
 		}
 		if _, err := c.RenewLinkGrant(1, onionmeter.DirectionReverse, spares[1]); err != nil {
+			c.setRenewErr("下行自动续期失败：" + err.Error())
 			c.returnSpareVouchers(spares[1:])
 			return
 		}
 		if _, err := c.RenewLinkGrant(2, onionmeter.DirectionReverse, spares[2]); err != nil {
+			c.setRenewErr("下行自动续期失败：" + err.Error())
 			c.returnSpareVouchers(spares[2:])
 			return
 		}
+		c.setRenewErr("")
 	}()
 }
 
@@ -1048,11 +1392,14 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 	if staged != nil && (!renew || !c.meterCfg.DoubleBuffer || len(staged.parent) != parentSize) {
 		return nil, errStandby
 	}
-	if hop < 0 || hop > 2 {
-		return nil, fmt.Errorf("onioncircuit: invalid link hop %d (want 0..2)", hop)
+	if hop < 0 || hop > 3 {
+		return nil, fmt.Errorf("onioncircuit: invalid link hop %d (want 0..3)", hop)
 	}
 	if dir != onionmeter.DirectionForward && dir != onionmeter.DirectionReverse {
 		return nil, fmt.Errorf("onioncircuit: invalid direction %q", dir)
+	}
+	if hop == 3 && dir != onionmeter.DirectionForward {
+		return nil, errors.New("onioncircuit: hop 3 only supports FORWARD exit link")
 	}
 	redeemPriv, err := entry.PrivateKey()
 	if err != nil {
@@ -1079,6 +1426,8 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 		} else {
 			nodePub, peerPub = ed25519.PublicKey(c.bundle.Hops[2].ReceiptPub), ed25519.PublicKey(c.bundle.Hops[1].ReceiptPub)
 		}
+	case 3:
+		nodePub, peerPub = ed25519.PublicKey(c.bundle.Hops[2].ReceiptPub), c.exitAckPub
 	}
 
 	price := c.meterCfg.grantPricePerByte()
@@ -1196,6 +1545,22 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 				c.sendMeterAck(closingAck)
 			}
 		}
+	} else if hop == 3 && renew {
+		c.exitFwdMu.Lock()
+		var closingAck *onionmeter.LinkReceipt
+		var rerr error
+		if c.exitFwdRecv != nil {
+			_ = c.drainEligibleExitCellsLocked(true)
+			closingAck, rerr = c.exitFwdRecv.RenewGrant(grant, c.meterCfg.EscrowPub)
+			c.exitFwdPending = nil
+		}
+		c.exitFwdMu.Unlock()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if closingAck != nil {
+			c.sendExitFwdAck(closingAck)
+		}
 	}
 	return grant, nil
 }
@@ -1240,6 +1605,26 @@ func (c *ClientCircuit) exchangeVoucher(hop int, dir string, renew bool, phase b
 			outerPlain[0] = voucherSubForward
 			copy(outerPlain[1:], innerEnc)
 			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, outerPlain)
+		case 3:
+			leafPlain := make([]byte, 2+len(orderBin))
+			leafPlain[0] = voucherSubExitFwd
+			leafPlain[1] = flags
+			copy(leafPlain[2:], orderBin)
+			enc2, serr := sealControl(&c.Keys[2].FwdKey, 2, dirForward, leafPlain)
+			if serr != nil {
+				return nil, serr
+			}
+			midPlain := make([]byte, 1+len(enc2))
+			midPlain[0] = voucherSubForward
+			copy(midPlain[1:], enc2)
+			enc1, serr := sealControl(&c.Keys[1].FwdKey, 1, dirForward, midPlain)
+			if serr != nil {
+				return nil, serr
+			}
+			outerPlain := make([]byte, 1+len(enc1))
+			outerPlain[0] = voucherSubForward
+			copy(outerPlain[1:], enc1)
+			encOuter, err = sealControl(&c.Keys[0].FwdKey, 0, dirForward, outerPlain)
 		}
 		if err != nil {
 			return nil, err
@@ -1259,6 +1644,16 @@ func (c *ClientCircuit) exchangeVoucher(hop int, dir string, renew bool, phase b
 				return nil, e1
 			}
 			grantBin, oerr = openControl(&c.Keys[1].RevKey, 1, dirReverse, mid)
+		case 3:
+			mid1, e1 := openControl(&c.Keys[0].RevKey, 0, dirReverse, ackPayload)
+			if e1 != nil {
+				return nil, e1
+			}
+			mid2, e2 := openControl(&c.Keys[1].RevKey, 1, dirReverse, mid1)
+			if e2 != nil {
+				return nil, e2
+			}
+			grantBin, oerr = openControl(&c.Keys[2].RevKey, 2, dirReverse, mid2)
 		}
 		if oerr != nil {
 			return nil, oerr

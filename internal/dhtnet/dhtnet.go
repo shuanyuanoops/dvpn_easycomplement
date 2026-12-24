@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -328,13 +329,29 @@ func (n *Node) Join(bootstrap string) error {
 	return nil
 }
 
+// Discover queries a bootstrap node for its peer list WITHOUT registering
+// this node's ephemeral listen address in the bootstrap's peer table.
+// Short-lived CLI put/get callers MUST use Discover so dead ephemeral ports
+// never accumulate in persistent DHT nodes.
+func (n *Node) Discover(bootstrap string) error {
+	r, ok := rpc(bootstrap, message{Op: "join"}, 500*time.Millisecond)
+	if !ok {
+		return errors.New("dhtnet: discover failed")
+	}
+	n.mu.Lock()
+	n.addPeersLocked(r.Peers)
+	n.mu.Unlock()
+	return nil
+}
+
 // PutReliable writes locally and waits for at least one peer to acknowledge.
 func (n *Node) PutReliable(key string, val []byte, k int) error {
 	return n.PutReliableWithTTL(key, val, k, n.defaultTTL())
 }
 
-// PutReliableWithTTL writes locally with an explicit record TTL and waits for
-// at least one peer to acknowledge.
+// PutReliableWithTTL writes locally with an explicit record TTL and replicates
+// concurrently to all known peers so updates never stall behind dead peers or
+// leave stale values on sibling replicas.
 func (n *Node) PutReliableWithTTL(key string, val []byte, k int, ttl time.Duration) error {
 	if ttl <= 0 {
 		ttl = n.defaultTTL()
@@ -347,29 +364,34 @@ func (n *Node) PutReliableWithTTL(key string, val []byte, k int, ttl time.Durati
 	if expSec <= 0 {
 		expSec = 1
 	}
-	acks := 0
-	var last error
+	var (
+		wg      sync.WaitGroup
+		acks    atomic.Int32
+		targets int
+	)
 	for _, p := range peers {
 		if p == n.Addr {
 			continue
 		}
-		if _, ok := rpc(p, message{
-			Op:        "put",
-			Key:       key,
-			Val:       val,
-			TTL:       0,
-			ExpireSec: expSec,
-			K:         k,
-		}, 500*time.Millisecond); ok {
-			acks++
-		} else {
-			last = errors.New("dhtnet: peer ack failed")
-		}
+		targets++
+		peer := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, ok := rpc(peer, message{
+				Op:        "put",
+				Key:       key,
+				Val:       val,
+				TTL:       0,
+				ExpireSec: expSec,
+				K:         k,
+			}, 500*time.Millisecond); ok {
+				acks.Add(1)
+			}
+		}()
 	}
-	if acks == 0 && len(peers) > 0 {
-		if last != nil {
-			return last
-		}
+	wg.Wait()
+	if targets > 0 && acks.Load() == 0 {
 		return errors.New("dhtnet: no peer acknowledged")
 	}
 	return nil

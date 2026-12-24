@@ -324,6 +324,9 @@ func handle(c net.Conn, cfg gateConfig) {
 			}
 			frame, err := cfg.framing.readFrame(c, buf)
 			if err != nil {
+				if err != io.EOF {
+					log.Printf("matrixgate tls read closed client=%s: %v", c.RemoteAddr(), err)
+				}
 				closeBoth()
 				return
 			}
@@ -331,6 +334,7 @@ func handle(c net.Conn, cfg gateConfig) {
 				_ = u.SetWriteDeadline(time.Now().Add(cfg.idleTimeout))
 			}
 			if _, err := u.Write(frame); err != nil {
+				log.Printf("matrixgate udp write closed client=%s: %v", c.RemoteAddr(), err)
 				closeBoth()
 				return
 			}
@@ -345,6 +349,7 @@ func handle(c net.Conn, cfg gateConfig) {
 		}
 		n, err := u.Read(buf)
 		if err != nil {
+			log.Printf("matrixgate udp read closed client=%s: %v", c.RemoteAddr(), err)
 			closeBoth()
 			return
 		}

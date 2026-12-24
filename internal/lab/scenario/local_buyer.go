@@ -16,7 +16,10 @@ import (
 
 // The request journal precedes any debit. If an HTTP reply or a write is lost,
 // retry the same blinded item. A completed item may still need a wallet merge.
-func buyLocal(ctx context.Context, url, token, walletPath, reqID string, count uint32) (*blindvoucher.Wallet, *blindvoucher.PublicKeySet, error) {
+func buyLocal(ctx context.Context, url, token, buyerAccount, walletPath, reqID string, count uint32) (*blindvoucher.Wallet, *blindvoucher.PublicKeySet, error) {
+	if buyerAccount == "" {
+		buyerAccount = "alice"
+	}
 	lock, err := blindvoucher.LockWallet(walletPath)
 	if err != nil {
 		return nil, nil, err
@@ -45,7 +48,7 @@ func buyLocal(ctx context.Context, url, token, walletPath, reqID string, count u
 		if err != nil {
 			return nil, nil, err
 		}
-		if j.Buyer != "alice" || j.Count != count || len(j.Items) != int(count) {
+		if j.Buyer != buyerAccount || j.Count != count || len(j.Items) != int(count) {
 			return nil, nil, escrow.ErrIdempotencyConflict
 		}
 	}
@@ -60,14 +63,14 @@ func buyLocal(ctx context.Context, url, token, walletPath, reqID string, count u
 		return nil, nil, errors.New("missing issuer keyset")
 	}
 	if fresh {
-		bal, err := cli.AccountBalance(ctx, "alice")
+		bal, err := cli.AccountBalance(ctx, buyerAccount)
 		if err != nil {
 			return nil, nil, err
 		}
 		if bal/ks.Denomination < uint64(count) {
 			return nil, nil, fmt.Errorf("%w: %d vouchers requested, none purchased", escrow.ErrInsufficientBalance, count)
 		}
-		j, err = blindvoucher.PrepareLocalMint(ks, "alice", count)
+		j, err = blindvoucher.PrepareLocalMint(ks, buyerAccount, count)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -87,7 +90,7 @@ func buyLocal(ctx context.Context, url, token, walletPath, reqID string, count u
 			return nil, nil, errors.New("invalid purchase journal")
 		}
 		if !it.Completed {
-			sig, err := cli.MintBlindVoucher(ctx, "alice", ks.KeyID, it.BlindedMsg)
+			sig, err := cli.MintBlindVoucher(ctx, buyerAccount, ks.KeyID, it.BlindedMsg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("购券中断，已保存 %d/%d 张，请沿用原请求重试: %w", i, count, err)
 			}

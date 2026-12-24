@@ -48,13 +48,16 @@ const (
 	EventGrantStateChanged          = "grant.state_changed"
 	EventReceiptBatchClosed         = "receipt.batch_closed"
 	EventSettlementCompleted        = "settlement.completed"
+	EventDestInboxUpdated           = "dest.inbox_updated"
 	EventRuntimeError               = "runtime.error"
 )
 
 // Event scopes enforcing role isolation across SSE streams.
 const (
-	ScopeLab    = "lab"
-	ScopeClient = "client"
+	ScopeLab     = "lab"
+	ScopeClient  = "client"
+	ScopeDest    = "dest"
+	ScopeAuditor = "auditor"
 )
 
 // RelayScope returns the isolated event/auth scope for a single relay ID.
@@ -65,6 +68,7 @@ func RelayScope(relayID string) string {
 // HopSummary is the sanitized view of one hop in the client's established route.
 type HopSummary struct {
 	Index         int    `json:"index"`
+	RelayID       string `json:"relay_id,omitempty"`
 	Role          string `json:"role"`
 	AS            string `json:"as"`
 	Addr          string `json:"addr"`
@@ -147,6 +151,26 @@ type ClientSnapshot struct {
 	LastError         string           `json:"last_error,omitempty"`
 }
 
+// ObservedFrameSummary mirrors onioncircuit.ObservedWireFrame in relay telemetry
+// so each Relay UI can visibly prove that Entry/Middle relays observe only
+// high-entropy fixed-size ciphertext (never plaintext or buyer identity).
+type ObservedFrameSummary struct {
+	Seq          uint64    `json:"seq"`
+	Timestamp    time.Time `json:"timestamp"`
+	Direction    string    `json:"direction"`
+	HopRole      string    `json:"hop_role"`
+	WireBytes    int       `json:"wire_bytes"`
+	InCircID     string    `json:"in_circ_id,omitempty"`
+	OutCircID    string    `json:"out_circ_id,omitempty"`
+	InCipherHex  string    `json:"in_cipher_hex,omitempty"`
+	OutCipherHex string    `json:"out_cipher_hex,omitempty"`
+	ASCIIPreview     string    `json:"ascii_preview"`
+	EntropyBits      float64   `json:"entropy_bits"`
+	ExitBoundary     bool      `json:"exit_boundary,omitempty"`
+	ExitEncrypted    bool      `json:"exit_encrypted,omitempty"`
+	ExitPlainPreview string    `json:"exit_plain_preview,omitempty"`
+}
+
 // RelaySnapshot represents live telemetry reported by one isolated onion-relay process.
 type RelaySnapshot struct {
 	RunID                      string           `json:"run_id"`
@@ -189,11 +213,13 @@ type RelaySnapshot struct {
 	TotalPendingEstimateAmount uint64           `json:"total_confirmed_amount"`
 	MetricsOnly                bool             `json:"metrics_only,omitempty"`
 	DetailsVersion             uint64           `json:"details_version"`
-	GrantsTruncated            bool             `json:"grants_truncated,omitempty"`
-	ReceiptsTruncated          bool             `json:"receipts_truncated,omitempty"`
-	Grants                     []GrantSummary   `json:"grants,omitempty"`
-	Receipts                   []ReceiptSummary `json:"receipts,omitempty"`
-	LastError                  string           `json:"last_error,omitempty"`
+	GrantsTruncated            bool                   `json:"grants_truncated,omitempty"`
+	ReceiptsTruncated          bool                   `json:"receipts_truncated,omitempty"`
+	Grants                     []GrantSummary         `json:"grants,omitempty"`
+	Receipts                   []ReceiptSummary       `json:"receipts,omitempty"`
+	ObservedSeq                uint64                 `json:"observed_seq,omitempty"`
+	ObservedFrames             []ObservedFrameSummary `json:"observed_frames,omitempty"`
+	LastError                  string                 `json:"last_error,omitempty"`
 }
 
 // ReceiptTotals holds full, untruncated aggregate confirmed bytes and estimated

@@ -48,6 +48,10 @@ func (m *Manager) counters() flowBaseline {
 	return b
 }
 func (b flowBaseline) advanced(prev flowBaseline) bool {
+	return b.advancedFor(prev, DefaultRelayIDs)
+}
+
+func (b flowBaseline) advancedFor(prev flowBaseline, activeIDs []string) bool {
 	if b.circ == "" || b.circ != prev.circ {
 		return false
 	}
@@ -57,21 +61,61 @@ func (b flowBaseline) advanced(prev flowBaseline) bool {
 	if !both(b.client, prev.client) {
 		return false
 	}
-	for _, id := range DefaultRelayIDs {
+	activeSet := make(map[string]bool, len(activeIDs))
+	for _, id := range activeIDs {
+		activeSet[id] = true
 		old, ok := prev.relays[id]
 		if !ok || !both(b.relays[id], old) {
+			return false
+		}
+	}
+	// Verify unselected pool relays saw ZERO traffic and ZERO auth drops (route privacy!).
+	for id, old := range prev.relays {
+		if activeSet[id] {
+			continue
+		}
+		cur := b.relays[id]
+		if cur.fwd != old.fwd || cur.rev != old.rev || cur.auth != old.auth {
 			return false
 		}
 	}
 	return true
 }
 
-func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline) (flowBaseline, error) {
+func selectedRelayIDs(hops []runtimeview.HopSummary, idents map[string]DPRelayIdentity) (active, unselected []string) {
+	selectedSet := make(map[string]bool, len(hops))
+	for _, h := range hops {
+		rid := h.RelayID
+		if rid == "" {
+			for id, ident := range idents {
+				if (h.ReceiptPubHex != "" && ident.ReceiptPubHex == h.ReceiptPubHex) || (h.Addr != "" && ident.ListenAddr == h.Addr) {
+					rid = id
+					break
+				}
+			}
+		}
+		if rid != "" && !selectedSet[rid] {
+			selectedSet[rid] = true
+			active = append(active, rid)
+		}
+	}
+	for _, id := range DefaultRelayIDs {
+		if !selectedSet[id] {
+			unselected = append(unselected, id)
+		}
+	}
+	return active, unselected
+}
+
+func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline, activeIDs []string) (flowBaseline, error) {
+	if len(activeIDs) == 0 {
+		activeIDs = DefaultRelayIDs
+	}
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
 	for {
 		b := m.counters()
-		if prev == nil && b.circ != "" && len(b.relays) == 3 {
+		if prev == nil && b.circ != "" && len(b.relays) == len(DefaultRelayIDs) {
 			return b, nil
 		}
 		if prev != nil {
@@ -81,14 +125,14 @@ func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline) (flowBas
 				}
 			}
 		}
-		if prev != nil && b.advanced(*prev) {
+		if prev != nil && b.advancedFor(*prev, activeIDs) {
 			return b, nil
 		}
 		select {
 		case <-ctx.Done():
 			return b, ctx.Err()
 		case <-timer.C:
-			return b, errors.New("missing current circuit or bidirectional frame/byte increments on all hops")
+			return b, errors.New("missing current circuit or bidirectional frame/byte increments on selected hops")
 		case <-time.After(40 * time.Millisecond):
 		}
 	}
@@ -174,14 +218,17 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 	if len(j.PendingEntries()) != 0 || len(b.rows) != len(j.ConfirmedEntries()) {
 		return errors.New("unreconciled redemption journal")
 	}
+	autoPaid := m.autoSettle || m.transfer.streaming()
+	wantDirs := m.transfer.minVouchers()
 	for _, e := range j.ConfirmedEntries() {
 		row, ok := b.rows[e.GrantHash]
 		if !ok || row.refunded || row.blocked || row.disputed ||
-			(!m.transfer.streaming() && (row.paidBytes != 0 || row.locked != row.grant.FundedAmount || b.now.After(row.deadline))) {
+			(!autoPaid && (row.paidBytes != 0 || row.locked != row.grant.FundedAmount || b.now.After(row.deadline))) {
 			return errUnverified
 		}
 		g := row.grant
-		if g.MaxBytes != stats.GrantCap || g.PricePerByte != 3 || g.FundedAmount != m.transfer.Denomination {
+		wantPrice := m.transfer.effectivePrice()
+		if g.MaxBytes != stats.GrantCap || g.PricePerByte != wantPrice || g.FundedAmount != m.transfer.Denomination {
 			return errors.New("unexpected Grant cap, funding or locked price")
 		}
 		i, k := e.Hop, 1
@@ -192,7 +239,7 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 		if i < 0 || i >= 3 || hex.EncodeToString(g.NodePub) != conn.Hops[i].ReceiptPubHex {
 			return errors.New("Grant sender does not match route")
 		}
-		if e.Hop > 0 {
+		if e.Hop > 0 && e.Hop < 3 {
 			peer := e.Hop
 			if k == 1 {
 				peer--
@@ -218,7 +265,7 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 			}
 		}
 	}
-	if len(initial) != 5 || len(b.rows) != 5+stats.Renewals || len(b.rows) > m.transfer.Vouchers || (!m.transfer.streaming() && ((stats.GrantCap == demoGrantBytes && stats.Renewals == 0) || (stats.GrantCap == measurementGrantBytes && stats.Renewals != 0))) {
+	if len(initial) != wantDirs || len(b.rows) != wantDirs+stats.Renewals || len(b.rows) > m.transfer.Vouchers || (!m.transfer.streaming() && ((stats.GrantCap == demoGrantBytes && stats.Renewals == 0) || (stats.GrantCap == measurementGrantBytes && stats.Renewals != 0))) {
 		return errors.New("unexpected initial Grant count, renewal count or voucher usage")
 	}
 	client, err := onionmeter.LoadReceiptsJSON(filepath.Join(rd.ClientDir, "receipts-client.json"))
@@ -235,7 +282,17 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 		stats.FlowControlBytes += r.CumBytes
 	}
 	stats.Relays = make(map[string]relayMeter)
-	for _, id := range DefaultRelayIDs {
+	activeIDs, unselectedIDs := selectedRelayIDs(conn.Hops, ids)
+	if len(activeIDs) != 3 {
+		return fmt.Errorf("expected 3 selected relays on route, got %d", len(activeIDs))
+	}
+	for _, id := range unselectedIDs {
+		snap, start := snapshots[id], before.relays[id]
+		if snap == nil || snap.ProcessState != runtimeview.ProcessRunning || snap.ForwardWireBytes != start.fb || snap.ReverseWireBytes != start.rb || snap.ReceiptCount != 0 {
+			return fmt.Errorf("unselected relay %s unexpectedly observed traffic or receipts", id)
+		}
+	}
+	for _, id := range activeIDs {
 		rs, err := onionmeter.LoadReceiptsJSON(filepath.Join(rd.RelayDir(id), "receipts.json"))
 		if err != nil {
 			return err
@@ -244,7 +301,7 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 			return err
 		}
 		sample, err := b.pendingFor(ids[id].ReceiptPubHex, rs)
-		if err == nil && m.transfer.streaming() {
+		if err == nil && autoPaid {
 			for _, r := range rs {
 				if v := b.rows[r.GrantHash]; v.paidBytes != r.CumBytes || v.lastSeq != r.Seq || v.paidPackets != r.CumPackets {
 					return errors.New("final signed receipt does not match settled grant")
@@ -276,8 +333,8 @@ func (m *Manager) checkEvidence(rd *supervisor.RunDir, conn *DPConnectClientResp
 		stats.PaidBytes += sample.confirmed
 		stats.Paid += sample.amount
 	}
-	if len(dirs) != 5 || stats.Paid != stats.PaidBytes*3 {
-		return errors.New("missing one of five paid directions or price mismatch")
+	if len(dirs) != wantDirs || stats.Paid != stats.PaidBytes*m.transfer.effectivePrice() {
+		return errors.New("missing one of paid directions or price mismatch")
 	}
 	return nil
 }

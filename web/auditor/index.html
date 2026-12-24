@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>监督方 · dVPN-sim 只读审计</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand"><span class="brand-dot"></span>独立监督方</span>
+      <span id="a-sse-pill" class="pill warn">连接中</span>
+      <span class="pill ok">只读 · 零控制权</span>
+    </div>
+    <div class="topbar-right">
+      <span id="a-source-badge" class="env-badge">链上直查</span>
+      <span id="a-block-badge" class="role-tag mono">-</span>
+      <span id="a-run-badge" class="role-tag mono">待启动</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="a-alerts" style="display:none;margin-bottom:14px;"></div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">链上独立对账</h2>
+        <div class="controls" style="margin:0;">
+          <span id="a-overall-pill" class="pill">待启动</span>
+          <span id="a-updated" class="panel-meta">-</span>
+          <button id="btn-a-refresh" type="button" class="subtle">刷新</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-strip">
+          <div class="kpi highlight">
+            <div class="kpi-label">资金守恒</div>
+            <div id="a-cons-ok" class="kpi-val" style="font-size:16px;">-</div>
+            <div id="a-supply" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">管理员监控</div>
+            <div id="a-admin-cnt" class="kpi-val" style="font-size:16px;">-</div>
+            <div id="a-paused" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi highlight-ok">
+            <div class="kpi-label">节点实到 / 收据确认</div>
+            <div id="a-relay-sum" class="kpi-val" style="font-size:15px;">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">三跳公平与隔离</div>
+            <div id="a-fairness" class="kpi-val" style="font-size:15px;">-</div>
+          </div>
+        </div>
+
+        <div class="cons-bar-wrap" style="margin-bottom:8px;">
+          <div class="cons-bar">
+            <div id="a-seg-acct" class="cons-seg seg-acct" style="width:0%;"></div>
+            <div id="a-seg-res" class="cons-seg seg-res" style="width:0%;"></div>
+            <div id="a-seg-lock" class="cons-seg seg-lock" style="width:0%;"></div>
+            <div id="a-seg-relay" class="cons-seg seg-relay" style="width:0%;"></div>
+          </div>
+          <div class="cons-legend">
+            <span><i class="dot-blue"></i>用户余额 <strong id="a-acct">-</strong></span>
+            <span><i class="dot-violet"></i>盲券储备 <strong id="a-res">-</strong></span>
+            <span><i class="dot-amber"></i>服务锁仓 <strong id="a-lock">-</strong></span>
+            <span><i class="dot-emerald"></i>节点收益 <strong id="a-relays">-</strong></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">五节点账实核对</h2>
+        <span id="a-relays-meta" class="panel-meta">-</span>
+      </div>
+      <div class="panel-body">
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>角色</th>
+                <th>节点公钥</th>
+                <th>确认流量</th>
+                <th>收据确认额</th>
+                <th>账本实到</th>
+                <th>核对</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-a-relays">
+              <tr><td colspan="7" class="muted">暂无</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">链上公开事件与管理员审计流水</h2>
+        <span id="a-events-meta" class="panel-meta">0 条</span>
+      </div>
+      <div class="panel-body">
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>块号 / 时间</th>
+                <th>分类</th>
+                <th>事件</th>
+                <th>摘要</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-a-events">
+              <tr><td colspan="4" class="muted">暂无</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <details class="drawer">
+      <summary><span>合约权限地址核验</span></summary>
+      <div class="drawer-body">
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">托管合约</div>
+            <div id="a-contract" class="kpi-val mono" style="font-size:12px;">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Admin 地址（受监督）</div>
+            <div id="a-admin-addr" class="kpi-val mono" style="font-size:12px;">-</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">VVA 验签地址</div>
+            <div id="a-vva-addr" class="kpi-val mono" style="font-size:12px;">-</div>
+          </div>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script src="/static/app.js"></script>
+  <script src="/auditor/auditor.js"></script>
+</body>
+</html>

@@ -3,199 +3,173 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Relay UI · dVPN-sim 中继节点</title>
+  <title>中继节点 · dVPN-sim</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <span id="r-brand" class="brand">dVPN-sim Relay</span>
-      <span id="r-role-tag" class="role-tag">角色：单节点隔离会话</span>
-      <span id="r-sse-pill" class="pill warn">SSE 连接中</span>
+      <span id="r-brand" class="brand"><span class="brand-dot"></span>中继节点</span>
+      <span id="r-sse-pill" class="pill warn">连接中</span>
     </div>
     <div class="topbar-right">
-      <span id="r-chain-badge" class="env-badge">本地模拟 / Test Only</span>
-      <span id="r-run-badge" class="role-tag mono">Run: -</span>
+      <span id="r-chain-badge" class="env-badge">本地链</span>
+      <span id="r-run-badge" class="role-tag mono">待启动</span>
     </div>
   </header>
 
-  <nav class="subnav">
-    <a href="#sec-node" class="active">节点概览</a>
-    <a href="#sec-fwd">转发与安全统计</a>
-    <a href="#sec-gr">配额 Grant 与 Receipt</a>
-    <a href="#sec-income">收益与一键结算</a>
-  </nav>
-
   <main class="container">
-    <div class="notice">
-      <strong>多 Relay 隐私隔离声明：</strong>
-      本页面仅以当前节点独立身份鉴权，无法读取其他 Relay 节点状态，也无法获知买家账户、Client 钱包或客户端完整网络身份。
-      通用洋葱节点的每一跳职责（ENTRY / MIDDLE / EXIT）完全由电路建链时经 AS 门限签名的 HopTicket 动态决定。
-    </div>
-    <div id="r-err-box" class="notice err" style="display:none;"></div>
+    <div id="r-err-box" class="notice err err-banner" style="display:none;"></div>
 
-    <!-- 1. Node Overview -->
-    <section id="sec-node" class="panel">
+    <section id="sec-income" class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">1. 本节点状态与动态角色</h2>
-        <span id="r-updated" class="panel-meta">来源：onion-relay</span>
-      </div>
-      <div class="panel-body">
-        <div class="controls">
-          <button id="btn-r-start" type="button" class="primary">启动本节点</button>
-          <button id="btn-r-restart" type="button">重启本节点</button>
-          <button id="btn-r-stop" type="button" class="danger">停止本节点</button>
-          <button id="btn-r-refresh" type="button">刷新状态</button>
-        </div>
-
-        <div class="kpi-strip">
-          <div class="kpi">
-            <div class="kpi-label">节点 ID / 进程状态</div>
-            <div id="n-id" class="kpi-val">-</div>
-            <div id="n-state" class="kpi-sub">-</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">监听地址 / AS / 等级</div>
-            <div id="n-listen" class="kpi-val" style="font-size:14px;">-</div>
-            <div id="n-as" class="kpi-sub">-</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">收款公钥 (Ed25519 NodePub)</div>
-            <div id="n-pub" class="kpi-val" style="font-size:13px;">-</div>
-            <div id="n-xpub" class="kpi-sub mono">-</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">实际承接电路动态角色</div>
-            <div id="n-roles" class="kpi-val">-</div>
-            <div id="n-tun" class="kpi-sub">Exit TUN：未激活</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 2. Forwarding & Security Counters -->
-    <section id="sec-fwd" class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">2. 转发统计与安全拒收计数</h2>
-        <span class="panel-meta">计量单位：onion_cell_wire_bytes（转发计数 ≠ 已结算收入）</span>
+        <h2 class="panel-title">
+          <span id="n-id">节点</span>
+          <span id="n-roles"></span>
+        </h2>
+        <span id="r-updated" class="panel-meta">-</span>
       </div>
       <div class="panel-body">
         <div class="kpi-strip">
           <div class="kpi">
-            <div class="kpi-label">活动电路 / 累计创建 / 回收</div>
-            <div id="f-circs" class="kpi-val">0 / 0 / 0</div>
+            <div class="kpi-label">确认流量</div>
+            <div id="inc-bytes" class="kpi-val">0 B</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">Forward 帧 / WireBytes</div>
-            <div id="f-fwd" class="kpi-val">0 / 0 B</div>
-            <div class="kpi-sub">onion_cell_wire_bytes</div>
+            <div class="kpi-label">确认收益</div>
+            <div id="inc-est" class="kpi-val" style="font-size:16px;">0</div>
+            <div class="kpi-sub">待领 <strong id="inc-pending">-</strong></div>
+          </div>
+          <div class="kpi highlight-ok">
+            <div class="kpi-label">账本已到账</div>
+            <div id="inc-settled" class="kpi-val" style="font-size:16px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">Reverse 帧 / WireBytes</div>
-            <div id="f-rev" class="kpi-val">0 / 0 B</div>
-            <div class="kpi-sub">onion_cell_wire_bytes</div>
+            <div class="kpi-label">最近结算</div>
+            <div id="inc-delta" class="kpi-val" style="font-size:16px;">—</div>
           </div>
-          <div class="kpi">
-            <div class="kpi-label">认证拒绝 / 票据重放拒绝</div>
-            <div id="f-sec" class="kpi-val">0 / 0</div>
-            <div class="kpi-sub">dropped_auth / tickets_rejected</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">配额丢弃 / Grant 耗尽丢弃</div>
-            <div id="f-drops" class="kpi-val">0 / 0</div>
-            <div class="kpi-sub">meter_dropped / grant_dropped</div>
-          </div>
+        </div>
+
+        <div class="controls" style="margin-bottom:0;">
+          <button id="btn-r-settle" type="button" class="primary">提交收据结算</button>
+          <button id="btn-r-refresh" type="button" class="subtle">刷新</button>
+          <span id="s-last-note" class="muted" style="font-size:12px;"></span>
         </div>
       </div>
     </section>
 
-    <!-- 3. Grants & Dual-signed Receipts -->
-    <section id="sec-gr" class="panel">
+    <section id="sec-wire-obs" class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">3. 本节点 Grant 配额与双签 Receipt 凭证</h2>
-        <span class="panel-meta">严格保留 GrantHash / LinkID / Direction / Epoch / 单价 绑定关系</span>
+        <h2 class="panel-title">过境密文观测</h2>
+        <div class="controls" style="margin:0;">
+          <span id="obs-status-pill" class="pill">待流量</span>
+          <span id="obs-meta" class="panel-meta">0 帧</span>
+        </div>
       </div>
       <div class="panel-body">
-        <h3 style="font-size:14px;margin:0 0 8px;">可核验双签 Receipt（结算凭证）</h3>
         <div class="scroll-x">
           <table>
             <thead>
               <tr>
-                <th>GrantHash</th>
-                <th>LinkID</th>
+                <th>#</th>
                 <th>方向</th>
-                <th>Epoch</th>
-                <th>Seq</th>
-                <th>已确认 WireBytes</th>
-                <th>锁定单价</th>
-                <th>累计确认金额</th>
+                <th>通道</th>
+                <th>帧长</th>
+                <th>入站字节 (前 24 B)</th>
+                <th>出站字节</th>
+                <th>可见内容 / 熵</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-r-observed">
+              <tr><td colspan="7" class="muted">暂无过境帧</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <details class="drawer">
+      <summary>
+        <span>收据与授权</span>
+        <span id="r-gr-meta" class="muted" style="font-weight:400;">0 / 0</span>
+      </summary>
+      <div class="drawer-body">
+        <div class="scroll-x" style="margin-bottom:14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>授权</th>
+                <th>链路</th>
+                <th>方向</th>
+                <th>纪元</th>
+                <th>序号</th>
+                <th>流量</th>
+                <th>单价</th>
+                <th>金额</th>
                 <th>双签</th>
               </tr>
             </thead>
             <tbody id="tbl-r-receipts">
-              <tr><td colspan="9" class="muted">暂无双签 Receipt</td></tr>
+              <tr><td colspan="9" class="muted">暂无</td></tr>
             </tbody>
           </table>
         </div>
 
-        <h3 style="font-size:14px;margin:16px 0 8px;">本节点已安装 Grant（经济上限 ≠ 已收款）</h3>
         <div class="scroll-x">
           <table>
             <thead>
               <tr>
-                <th>GrantHash</th>
+                <th>授权</th>
                 <th>方向</th>
-                <th>Epoch</th>
-                <th>上限 MaxBytes</th>
-                <th>锁定单价</th>
-                <th>Escrow 背书</th>
+                <th>纪元</th>
+                <th>上限</th>
+                <th>单价</th>
+                <th>背书</th>
                 <th>状态</th>
               </tr>
             </thead>
             <tbody id="tbl-r-grants">
-              <tr><td colspan="7" class="muted">暂无 Grant</td></tr>
+              <tr><td colspan="7" class="muted">暂无</td></tr>
             </tbody>
           </table>
         </div>
       </div>
-    </section>
+    </details>
 
-    <!-- 4. Income & Settlement -->
-    <section id="sec-income" class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">4. 收益核验与一键结算（支持二次点击演示幂等）</h2>
-        <span class="panel-meta">严格区分“已确认服务量”、“累计确认金额”与“链上/账本已结算收入”</span>
-      </div>
-      <div class="panel-body">
-        <div class="controls">
-          <button id="btn-r-settle" type="button" class="primary">一键提交本节点 Receipt 结算</button>
-          <span id="s-last-note" class="muted">尚未提交结算</span>
+    <details class="drawer">
+      <summary><span>节点控制与参数</span></summary>
+      <div class="drawer-body">
+        <div class="controls" style="margin-bottom:12px;">
+          <button id="btn-r-start" type="button" class="primary">启动</button>
+          <button id="btn-r-restart" type="button">重启</button>
+          <button id="btn-r-stop" type="button" class="danger">停止</button>
+          <span id="n-state" class="panel-meta">-</span>
         </div>
 
         <div class="kpi-strip">
           <div class="kpi">
-            <div class="kpi-label">已确认双签服务量</div>
-            <div id="inc-bytes" class="kpi-val">0 B</div>
-            <div class="kpi-sub">onion_cell_wire_bytes</div>
+            <div class="kpi-label">通道 / 转发</div>
+            <div id="f-circs" class="kpi-val" style="font-size:14px;">0 / 0</div>
+            <div class="kpi-sub">上行 <span id="f-fwd">0 B</span> · 下行 <span id="f-rev">0 B</span></div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">累计确认金额（按 Grant 锁定单价）</div>
-            <div id="inc-est" class="kpi-val">0</div>
-            <div class="kpi-sub">当前可结算增量 <strong id="inc-pending">未核实</strong></div>
+            <div class="kpi-label">监听 / 区域</div>
+            <div id="n-listen" class="kpi-val mono" style="font-size:13px;">-</div>
+            <div id="n-as" class="kpi-sub">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">链上/账本已结算收入 (relayBalances)</div>
-            <div id="inc-settled" class="kpi-val">未核实</div>
-            <div id="inc-status" class="kpi-sub">-</div>
+            <div class="kpi-label">安全拦截</div>
+            <div id="f-sec" class="kpi-val" style="font-size:14px;">0 / 0</div>
+            <div id="f-drops" class="kpi-sub">配额 0 / 0</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">最近一次结算增量 / 幂等重放</div>
-            <div id="inc-delta" class="kpi-val">-</div>
-            <div id="inc-idem" class="kpi-sub">-</div>
+            <div class="kpi-label">公钥</div>
+            <div id="n-pub" class="kpi-val mono" style="font-size:12px;">-</div>
+            <div id="n-tun" class="kpi-sub">-</div>
           </div>
         </div>
       </div>
-    </section>
+    </details>
   </main>
 
   <script src="/static/app.js"></script>

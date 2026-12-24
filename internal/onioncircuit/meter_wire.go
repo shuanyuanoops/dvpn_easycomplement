@@ -44,10 +44,11 @@ const (
 	defaultSoftWatermarkPct = 50
 	defaultDropWatermarkPct = 75
 
-	// Onion-wrapped CmdVoucherFund subcommands:
+	// Onion-wrapped CmdVoucherFund subcommands (0x04/0x05 reserved by prepareVoucher/activateVoucher in standby.go):
 	voucherSubForward  byte = 0x01 // peel 1 layer and forward CmdVoucherFund to downCircID
 	voucherSubLink0    byte = 0x02 // terminal at Entry: redeem voucher for Link 0 (Client <-> Entry)
 	voucherSubDownLink byte = 0x03 // terminal at Entry/Middle: redeem voucher for downCircID link
+	voucherSubExitFwd  byte = 0x06 // terminal at Exit: redeem 6th voucher for response-coupled Exit FORWARD link
 
 	voucherFlagRenew byte = 0x01 // bit 0: seamless in-flight Grant renewal
 )
@@ -107,8 +108,9 @@ type MeterConfig struct {
 	RequireEscrowBacked  bool                        // when true, relays/clients reject unbacked local Grants and enforce EscrowSig
 	EscrowPub            ed25519.PublicKey           // pinned Escrow Ed25519 public key for Grant attestation verification
 	EscrowRedeemer       escrow.GrantRedeemer        // relay-side Escrow client (HTTPClient or LocalRedeemer) for anonymous voucher redemption
-	Vouchers             []*blindvoucher.WalletEntry // client-side pre-minted blind vouchers (5 for initial 3-hop funding + optional spares for AutoRenew)
+	Vouchers             []*blindvoucher.WalletEntry // client-side pre-minted blind vouchers (5 for initial 3-hop funding, or 6 with PayExitForward + optional spares for AutoRenew)
 	AutoRenew            bool                        // seamlessly auto-renew exhausted/low Grants mid-circuit using spare Vouchers
+	PayExitForward       bool                        // when true, fund a 6th blind-voucher Grant for Exit FORWARD traffic confirmed only upon observed return traffic (anti-blackhole)
 	JournalPath          string                      // D-5: optional write-ahead redemption journal JSON path (0600)
 	WalletPath           string                      // D-5: optional wallet JSON path updated atomically on pending/confirmed
 	WalletRef            *blindvoucher.Wallet        // D-5: optional wallet object saved to WalletPath

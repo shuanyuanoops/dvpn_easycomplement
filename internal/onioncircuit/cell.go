@@ -27,12 +27,17 @@ const (
 	CmdVoucherAck      byte = 0x0d // [1B cmd][16B circID][2B len][Enc(LinkGrantBin)] Escrow-backed Grant confirmation to client
 	CmdGrantInstallAck byte = 0x0e // [1B cmd][16B circID][2B len=131][ver||kind||status||hashA||hashB||sig] downstream install ACK
 	CmdMeterAckConfirm byte = 0x0f // [1B cmd][16B circID][2B len=138][ver||dir||grantHash||seq||ackDigest||sig] sender receipt archive ACK
+	CmdExitFwdAck      byte = 0x12 // [1B cmd][16B circID][2B len][Enc(subCmd || ...)] 3-layer onion response-coupled Exit forward ACK
 
 	// Inner sub-commands encrypted inside CmdExtend / CmdExtended so Entry
 	// cannot distinguish extending to Middle vs Middle extending to Exit except
 	// by its own hop position.
 	extendHere    byte = 0x10 // target relay is the next hop: unwrap & send CmdCreate downstream
 	extendForward byte = 0x11 // forward encrypted inner payload downstream as CmdExtend
+
+	// Inner sub-commands encrypted inside CmdExitFwdAck:
+	exitFwdAckHere    byte = 0x20 // terminal at Exit: verify Client's response-coupled LinkReceipt & countersign
+	exitFwdAckForward byte = 0x21 // peel 1 layer and forward CmdExitFwdAck downstream to downCircID
 
 	// WireHeaderSize is Cmd(1) + CircID(16).
 	WireHeaderSize = 1 + circIDSize
