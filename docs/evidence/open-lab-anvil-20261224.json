@@ -1,8 +1,8 @@
 {
   "chain_id": 31337,
   "contract": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
-  "code_hash": "0x28becd35471ddd5eb52f45d92f9333aa69197ecf39699e3aff0377096b303d35",
-  "observed": "2026-12-24T15:11:19.502593853Z",
+  "code_hash": "0x4ceab1b0e521a4a86102149de41ea278b02467acd7557c40c003dd36a1184af5",
+  "observed": "2026-12-24T15:23:41.220721261Z",
   "tx_count": 40,
   "balances_order": [
     "issued",
@@ -24,7 +24,7 @@
   "selected_transactions": {
     "constructor": {
       "block": 1,
-      "hash": "0x86dbe9f8bb49a25de5f85bb4da0920fc5fe072788ce0f8defff217a40c17749e",
+      "hash": "0xbcc47968abc6af7bc52ae8190d793898b111cf1442249dc10e3c3f5c0fbe83d1",
       "method": "constructor",
       "events": [
         "AdminUpdated",
@@ -60,7 +60,7 @@
     },
     "register": {
       "block": 12,
-      "hash": "0x9e8c555bcde0aad59306a44f95a823a404398be12a99aa660d0cba12b4908ad5",
+      "hash": "0xdf281df28d8c93feb93ef91fbf95295602785947bbbb989d06c237cd2f2bc76e",
       "method": "register",
       "events": [
         "Registered"
@@ -86,7 +86,7 @@
     },
     "stake": {
       "block": 16,
-      "hash": "0xfbe90594068d6f54d4b97ec1189e0027b41a25daad4732628c1731556349b09a",
+      "hash": "0x29d50fc1f85e76c9230352997a618a897830d7431c1747982627c5fe2bd8def6",
       "method": "stake",
       "events": [
         "Staked"
@@ -112,7 +112,7 @@
     },
     "depositCredit": {
       "block": 14,
-      "hash": "0xf0f129bfdcc28f9f7f581f5a075cd1058c5bb610b22e5cdfb22e6d9006c209d9",
+      "hash": "0x6174f8bf9988d23a2b3e91427d3d4a6f966c1411f3590004758a97ac23adba4f",
       "method": "vote",
       "events": [
         "Vote",
@@ -139,13 +139,13 @@
     },
     "buyVoucherBatch": {
       "block": 17,
-      "hash": "0x0223a6bfeb1585af4b64390ddde104343b48c4b4233fa8aabdb9a3714d69eee2",
+      "hash": "0x3c7915813ab5513f8ac9f4e2a66570ef8f3f77fcc61065b666c72c05550b0354",
       "method": "buyVoucherBatch",
       "events": [
         "VoucherBatchPurchased"
       ],
       "status": 1,
-      "gas": 174866,
+      "gas": 174842,
       "before": [
         1212000,
         1200000,
@@ -165,7 +165,7 @@
     },
     "redeemGrant": {
       "block": 23,
-      "hash": "0x21829106ce43c547176e013f18b258ef1194ebcdf44e7b8c6d9f0072516ae0af",
+      "hash": "0x737327a6d343c01b5facfb9d9f65d6f9d8d6de61f68742280498d835a9f276d5",
       "method": "attest",
       "events": [
         "Verified",
@@ -192,7 +192,7 @@
     },
     "exit": {
       "block": 24,
-      "hash": "0x2a0ac7a16e1af46cbbf754c23f0b79bf09a2711ef04590be89d8ba50c70afb7a",
+      "hash": "0x98e1ad73286495f5b699da71fd72126856d0b0e496484573386964442b535cba",
       "method": "exit",
       "events": [
         "ExitRequested"
@@ -218,20 +218,20 @@
     },
     "settleReceipt": {
       "block": 30,
-      "hash": "0xc9e361a0f3d730962320e8f5d6e04c163e3fd396fbfcf0590d176c1a7b68e0c1",
+      "hash": "0xec2a2e1560997a9c25018e5335f5c1dedabdf6169476d3f2a29c73dd22ef59fb",
       "method": "attest",
       "events": [
         "Verified",
         "ReceiptSettled"
       ],
       "status": 1,
-      "gas": 134911,
+      "gas": 134923,
       "before": [
         1212000,
         0,
         600000,
-        520800,
-        79200,
+        517200,
+        82800,
         12000
       ],
       "after": [
@@ -245,7 +245,7 @@
     },
     "setPaused": {
       "block": 32,
-      "hash": "0xb18ff525ef6e50a6f6e09dea7a5c4c691d1ffac3d5299365dc27ec934c159803",
+      "hash": "0xad8e91625b32493284e96660e1cde194b58dd0ef40689198145aa55f27da08b0",
       "method": "vote",
       "events": [
         "Vote",
@@ -272,7 +272,7 @@
     },
     "collect": {
       "block": 33,
-      "hash": "0xac6bd64a0a69493b25dd38c92547c8d9ad893507626d3edca9e19b7fb7b29918",
+      "hash": "0xfbe7e5b028e8fa38c2421c2be8a3dff54872df6fc259a2105b9069bc31eb23f1",
       "method": "collect",
       "events": [
         "Collected"
@@ -298,13 +298,13 @@
     },
     "refundExpired": {
       "block": 40,
-      "hash": "0xb5e3ba66ed3edf2862f775532deea0e6c5bff72977206be7d5fae36c358235ce",
+      "hash": "0x407d034892a2c3c8eed49f8a931bf48ec775006c620e08990ea69363dd327b1f",
       "method": "refundExpired",
       "events": [
         "GrantRefunded"
       ],
       "status": 1,
-      "gas": 61797,
+      "gas": 61821,
       "before": [
         1212000,
         453200,
@@ -324,7 +324,7 @@
     },
     "unlock": {
       "block": 41,
-      "hash": "0xee7e5e720eeb3bd1f9ebb452ace0bd3b7a2cfbf1c872555c2f0ccdcf351b746d",
+      "hash": "0x8483e0fe397e194e8edd07b2ac356723b110510322e62aacccb3740378e7a634",
       "method": "unlock",
       "events": [
         "Released"

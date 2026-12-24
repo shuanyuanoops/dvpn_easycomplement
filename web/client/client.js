@@ -283,11 +283,9 @@
         if (!buy.value) buy.value = "12";
         payload.value = "6400";
       }
-      const defTTL = String(data.grant_ttl_sec || 86400);
-      if (Array.from(ttl.options).some((o) => o.value === defTTL)) {
-        ttl.value = defTTL;
-      } else {
-        ttl.value = "86400";
+      if (!streaming) {
+        const seconds = data.grant_ttl_sec || 86400;
+        select(ttl, seconds, seconds + " 秒");
       }
     }
     ttl.disabled = streaming || busy || data.wallet_in_use;

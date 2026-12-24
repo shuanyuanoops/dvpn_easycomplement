@@ -42,14 +42,18 @@
     const running = st.state === "RUNNING";
     const active = running || st.state === "CREATED";
     const admin = running && st.escrow_reachable === "VERIFIED";
+    const fixed = busy || active || ["STARTING", "STOPPING"].includes(st.state);
+    for (const id of ["sel-profile", "sel-padding", "sel-transfer", "sel-grant-ttl"]) {
+      document.getElementById(id).disabled = fixed;
+    }
     const prediction = document.getElementById("sel-transfer").value === "stream";
     const isDemoMode = document.getElementById("sel-transfer").value === "demo";
-    document.getElementById("sel-billing-tier").disabled = busy || !isDemoMode;
-    document.getElementById("sel-auto-settle").disabled = busy || !isDemoMode;
+    document.getElementById("sel-billing-tier").disabled = fixed || !isDemoMode;
+    document.getElementById("sel-auto-settle").disabled = fixed || !isDemoMode;
     const exitFwdEl = document.getElementById("use-exit-fwd");
-    if (exitFwdEl) exitFwdEl.disabled = busy || !isDemoMode;
-    document.getElementById("sel-reverse-cap").disabled = busy || !prediction;
-    document.getElementById("use-buffer").disabled = busy || !prediction;
+    if (exitFwdEl) exitFwdEl.disabled = fixed || !isDemoMode;
+    document.getElementById("sel-reverse-cap").disabled = fixed || !prediction;
+    document.getElementById("use-buffer").disabled = fixed || !prediction;
     document.getElementById("btn-stop").disabled = busy || !active;
     document.getElementById("btn-run-scenario").disabled = busy || !st.scenario_ready;
     document.getElementById("btn-create-start").disabled = busy || active || ["STARTING", "STOPPING"].includes(st.state);
@@ -173,6 +177,30 @@
       setTextIfChanged("kpi-report-state", "未执行");
     }
 
+    // A run may have been started from another tab or the CLI.
+    const ttl = document.getElementById("sel-grant-ttl");
+    if (st.state === "RUNNING") {
+      const seconds = String(streaming ? t.ttl_sec : st.grant_ttl_sec);
+      if (!Array.from(ttl.options).some(o => o.value === seconds)) {
+        const opt = new Option(seconds + " 秒", seconds);
+        opt.dataset.custom = "1";
+        ttl.add(opt);
+      }
+      ttl.value = seconds;
+      document.getElementById("sel-profile").value = st.profile;
+      document.getElementById("sel-padding").value = st.padding_mode;
+      document.getElementById("sel-transfer").value = t.mode || "demo";
+      document.getElementById("sel-auto-settle").value = autoSettle ? "auto" : "manual";
+      document.getElementById("use-exit-fwd").checked = !!t.pay_exit_forward;
+      document.getElementById("use-buffer").checked = !!t.double_buffer;
+      document.getElementById("sel-reverse-cap").value = t.reverse_cap || "third";
+      document.getElementById("sel-billing-tier").value =
+        ({60000: "standard", 100000: "balanced", 1000000: "highcap"})[t.denomination] || "";
+    } else if (st.state === "STOPPED") {
+      ttl.querySelectorAll("[data-custom]").forEach(o => o.remove());
+      const tier = document.getElementById("sel-billing-tier");
+      if (!tier.value) tier.value = "balanced";
+    }
     setBusy(busy);
     renderPool(st);
 

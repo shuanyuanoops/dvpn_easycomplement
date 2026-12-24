@@ -2551,6 +2551,7 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 	state := m.runState
 	fresh := m.freshLocked()
 	transfer, settler := m.transfer, m.settler
+	grantTTL := m.grantTTLDefault
 	startedAt := m.startedAt
 	lastErr := m.lastError
 	ports := copyIntMap(m.ports)
@@ -2611,6 +2612,7 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 		"pay_exit_forward":  transfer.PayExitForward,
 		"min_vouchers":      transfer.minVouchers(),
 		"transfer":          transfer,
+		"grant_ttl_sec":     grantTTL,
 		"background":        settler.snapshot(),
 		"scenario_ready":    fresh && state == runtimeview.ProcessRunning,
 		"report_passed":     rep != nil && rep.Passed,
