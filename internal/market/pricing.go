@@ -192,3 +192,42 @@ func (e *PricingEngine) AcceptsInFlight(hash [32]byte, startedAt time.Time) bool
 	g, ok := e.grace[hash]
 	return ok && startedAt.Before(g.retiredAt) && now.Before(g.graceUntil) && matches(g.activeQuote)
 }
+
+// ActiveOffer returns the currently active verified offer if installed,
+// monotonic against the engine clock, and still valid at now.
+func (e *PricingEngine) ActiveOffer() (VerifiedOffer, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	now := e.nowFn()
+	if e.current.offer.epoch == 0 || now.Before(e.current.since) || !e.current.offer.validAt(now) {
+		return VerifiedOffer{}, false
+	}
+	return e.current.offer, true
+}
+
+// OfferForHandshake returns the verified offer governing a voucher order on a
+// circuit whose trusted handshake began at startedAt. A retired grace offer is
+// ONLY returned when allowGrace is true (initial funding, never renewals),
+// startedAt falls in [g.since, g.retiredAt), now < g.graceUntil, and the
+// retired offer itself remains valid at now. Otherwise it returns the current
+// active offer (never weakening the current floor).
+func (e *PricingEngine) OfferForHandshake(startedAt time.Time, allowGrace bool) (VerifiedOffer, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	now := e.nowFn()
+	if e.current.offer.epoch == 0 || now.Before(e.current.since) || !e.current.offer.validAt(now) {
+		return VerifiedOffer{}, false
+	}
+	if !startedAt.IsZero() && startedAt.After(now) {
+		return VerifiedOffer{}, false
+	}
+	if allowGrace && !startedAt.IsZero() && startedAt.Before(e.current.since) {
+		for _, g := range e.grace {
+			if !startedAt.Before(g.since) && startedAt.Before(g.retiredAt) &&
+				now.Before(g.graceUntil) && g.offer.validAt(now) {
+				return g.offer, true
+			}
+		}
+	}
+	return e.current.offer, true
+}

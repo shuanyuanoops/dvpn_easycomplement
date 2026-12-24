@@ -93,6 +93,7 @@ type circuitHop struct {
 	hop        uint8
 	epoch      uint64
 	expiresAt  int64
+	createdAt  time.Time
 	nextPub    []byte
 	lastActive atomic.Int64 // unix nanoseconds
 	ctrlPadLen int          // non-zero when upstream uses fixed-size control frames (e.g. 1200B matrixgate)
@@ -885,7 +886,7 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 		r.Stats.TicketsRejected.Add(1)
 		return
 	}
-	now := time.Now().UTC()
+	now := r.meterNow()
 	// Check circuit capacity BEFORE verifying/consuming the ticket so a full
 	// relay neither wastes crypto CPU nor burns a valid client ticket.
 	if r.MaxCircuits > 0 && r.ActiveCircuits() >= r.MaxCircuits {
@@ -930,6 +931,7 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 		hop:           ticket.Hop,
 		epoch:         ticket.Epoch,
 		expiresAt:     ticket.ExpiresAt,
+		createdAt:     now,
 		nextPub:       append([]byte(nil), ticket.NextPub...),
 		ctrlPadLen:    ctrlPadLen,
 		keys:          keys,
@@ -1264,7 +1266,7 @@ func (r *RelayNode) handleLinkHello(raw []byte) {
 	requireFwdEscrow := requireRevEscrow && st.hop > privroute.HopEntry
 	peerPub, fwdGrant, revGrant, err := decodeAndVerifyLinkHelloWithGrants(
 		st.epoch, cid, localPub, r.Meter.GrantIssuerPub,
-		requireFwdEscrow, requireRevEscrow, r.Meter.EscrowPub, payload, time.Now().UTC(),
+		requireFwdEscrow, requireRevEscrow, r.Meter.EscrowPub, payload, r.meterNow(),
 	)
 	if err != nil {
 		r.Stats.DroppedAuth.Add(1)
@@ -1281,6 +1283,16 @@ func (r *RelayNode) handleLinkHello(raw []byte) {
 			return
 		}
 		peerStatus = desc.Status
+	}
+	st.meterMu.RLock()
+	var existingRevHash string
+	if st.upRevSend != nil && st.upRevSend.Grant() != nil {
+		existingRevHash = st.upRevSend.Grant().GrantHash
+	}
+	st.meterMu.RUnlock()
+	if err := r.checkInstalledGrantFloor(st, revGrant, false, existingRevHash); err != nil {
+		r.Stats.DroppedAuth.Add(1)
+		return
 	}
 	fwdRecv, err1 := r.Meter.newReceiverMeter(fwdGrant, r.Meter.ReceiptPriv)
 	revSend, err2 := r.newSenderMeter(revGrant, peerStatus)
@@ -1633,6 +1645,9 @@ type ClientCircuit struct {
 	// Stage P4 optional Link-0 bilateral metering (ephemeral per-circuit Ed25519 key).
 	ctx               context.Context
 	cancel            context.CancelFunc
+	sendCtx           context.Context
+	sendCancel        context.CancelFunc
+	syncRoundCap      uint64
 	bundle            *privroute.ClientRouteBundle
 	meterCfg          *MeterConfig
 	receiptPriv       ed25519.PrivateKey
@@ -1690,6 +1705,9 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 		return nil, errors.New("onioncircuit: nil FrameConn")
 	}
 	if err := bundle.Validate(); err != nil {
+		return nil, err
+	}
+	if err := validateClientMeterConfig(meter); err != nil {
 		return nil, err
 	}
 	if policy == nil {
@@ -1813,6 +1831,7 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 	}
 
 	ccCtx, ccCancel := context.WithCancel(context.Background())
+	sendCtx, sendCancel := context.WithCancel(ccCtx)
 	cc := &ClientCircuit{
 		Conn:          conn,
 		CircID:        circID,
@@ -1822,6 +1841,8 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 		revReplays:    [NumHops]*ReplayWindow{{}, {}, {}},
 		ctx:           ccCtx,
 		cancel:        ccCancel,
+		sendCtx:       sendCtx,
+		sendCancel:    sendCancel,
 		bundle:        bundle,
 		meterCfg:      meter,
 		receipts:      make(map[string]*onionmeter.LinkReceipt),
@@ -1897,7 +1918,7 @@ func DialOnionCircuitWithMeter(conn FrameConn, bundle *privroute.ClientRouteBund
 				return nil, err
 			}
 		} else {
-			fwdGrant, revGrant, err := meter.issueLinkGrants(bundle.Epoch, circID, priv, bundle.Hops[0].ReceiptPub, time.Now().UTC())
+			fwdGrant, revGrant, err := meter.issueLinkGrants(bundle.Epoch, circID, priv, bundle.Hops[0].ReceiptPub, meter.now())
 			if err != nil {
 				if cc.receiptBatcher != nil {
 					_ = cc.receiptBatcher.Close()
@@ -2035,9 +2056,32 @@ func (c *ClientCircuit) sendMeterFlushProbe(grantHash string) {
 	_ = c.writeFrame(cell)
 }
 
+func (c *ClientCircuit) sendOpCtx() context.Context {
+	if c != nil && c.sendCtx != nil {
+		return c.sendCtx
+	}
+	if c != nil && c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+// CancelSendOperations cancels blocked and future data sends and voucher
+// renewals on this circuit WITHOUT canceling c.ctx or tearing down RecvPacket,
+// allowing graceful drain to keep receiving final CmdMeterAck frames.
+func (c *ClientCircuit) CancelSendOperations() {
+	if c != nil && c.sendCancel != nil {
+		c.sendCancel()
+	}
+}
+
 // SendPacket wraps an IP payload in 3 independent AEAD onion layers padded
 // according to c.Policy (fixed or probabilistic) and sends it to Entry.
 func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
+	sendCtx := c.sendOpCtx()
+	if err := sendCtx.Err(); err != nil {
+		return err
+	}
 	minCell := MinDataCellSize + len(ipPayload)
 	cellSize := c.FixedCellSize
 	if cellSize <= 0 {
@@ -2076,9 +2120,9 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 			}
 		}
 		var rerr error
-		res, rerr = c.fwdSend.WaitReserveWithProbe(c.ctx, uint64(cellSize), probeFn)
+		res, rerr = c.fwdSend.WaitReserveWithProbe(sendCtx, uint64(cellSize), probeFn)
 		if c.stream == nil && errors.Is(rerr, onionmeter.ErrGrantExhausted) && c.maybeAutoRenewForward(uint64(cellSize)) {
-			res, rerr = c.fwdSend.WaitReserveWithProbe(c.ctx, uint64(cellSize), probeFn)
+			res, rerr = c.fwdSend.WaitReserveWithProbe(sendCtx, uint64(cellSize), probeFn)
 		}
 		if rerr != nil {
 			if errors.Is(rerr, onionmeter.ErrGrantExhausted) || errors.Is(rerr, onionmeter.ErrGrantExpired) {
@@ -2100,6 +2144,9 @@ func (c *ClientCircuit) SendPacket(ipPayload []byte) error {
 		c.Observer("client", 0, "forward", wire)
 	}
 	write := func() error {
+		if err := sendCtx.Err(); err != nil {
+			return err
+		}
 		if c.stream != nil && !c.stream.forwardValid() {
 			return onionmeter.ErrGrantExpired
 		}
@@ -2331,6 +2378,9 @@ func (c *ClientCircuit) FlushReceipts() {
 func (c *ClientCircuit) Close() error {
 	if c.stream != nil {
 		c.stream.drain()
+	}
+	if c.sendCancel != nil {
+		c.sendCancel()
 	}
 	if c.cancel != nil {
 		c.cancel()

@@ -56,12 +56,20 @@ type VerifiedOffer struct {
 	band     TierBand
 }
 
-func (o VerifiedOffer) Record() RelayRecord { return o.record }
+func (o VerifiedOffer) Record() RelayRecord   { return o.record }
+func (o VerifiedOffer) Epoch() uint64         { return o.epoch }
+func (o VerifiedOffer) ValidFrom() int64      { return o.from }
+func (o VerifiedOffer) MinGrantBytes() uint64 { return o.minGrant }
+func (o VerifiedOffer) Band() TierBand        { return o.band }
+func (o VerifiedOffer) ValidAt(now time.Time) bool {
+	return !now.IsZero() && o.validAt(now)
+}
 
 func (o VerifiedOffer) validAt(now time.Time) bool {
 	r := o.record
+	unix := now.Unix()
 	return o.epoch > 0 && r.Online && (r.Status == StatusNormal || r.Status == StatusWatch) &&
-		now.Unix() >= o.from && uint64(now.Unix()) <= r.QuoteValidUntil
+		unix >= 0 && unix >= o.from && uint64(unix) <= r.QuoteValidUntil
 }
 
 // VerifyOffer additionally enforces the current governance and tier floors.
@@ -168,6 +176,43 @@ func (c *directoryCache) ExportDirectoryDescriptors(now time.Time) []privroute.R
 		d := e.relay
 		d.Pub, d.ReceiptPub = bytes.Clone(d.Pub), bytes.Clone(d.ReceiptPub)
 		out = append(out, d)
+	}
+	return out
+}
+
+// LookupVerifiedOffer returns the verified offer for nodePub from the latest
+// directory snapshot if present and still valid at now.
+func (c *directoryCache) LookupVerifiedOffer(nodePub [32]byte, now time.Time) (VerifiedOffer, bool) {
+	if now.IsZero() {
+		return VerifiedOffer{}, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, e := range c.entries {
+		if e.offer.record.NodePub == nodePub {
+			if !e.offer.validAt(now) {
+				return VerifiedOffer{}, false
+			}
+			return e.offer, true
+		}
+	}
+	return VerifiedOffer{}, false
+}
+
+// ExportVerifiedOffers returns value snapshots of all verified offers from the
+// latest directory snapshot that remain valid at now.
+func (c *directoryCache) ExportVerifiedOffers(now time.Time) []VerifiedOffer {
+	if now.IsZero() {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []VerifiedOffer
+	for _, e := range c.entries {
+		if !e.offer.validAt(now) {
+			continue
+		}
+		out = append(out, e.offer)
 	}
 	return out
 }

@@ -255,3 +255,143 @@ func TestQuoteGraceBound(t *testing.T) {
 		t.Fatal("expired entries retained")
 	}
 }
+
+func TestPricingEngineOfferForHandshakeGraceIsolation(t *testing.T) {
+	start := testNow()
+	now := start
+	p := DefaultPricingPolicy(TierStandard, 3)
+	e, err := NewPricingEngine(p, func() time.Time { return now })
+	mustOK(t, err)
+
+	// No active offer yet -> fail closed.
+	if _, ok := e.ActiveOffer(); ok {
+		t.Fatal("expected no active offer before Activate")
+	}
+	if _, ok := e.OfferForHandshake(start, true); ok {
+		t.Fatal("expected OfferForHandshake false before Activate")
+	}
+
+	offerA := makeOffer(t, 1, TierStandard, 3, 1)
+	offerB := makeOffer(t, 1, TierStandard, 5, 2)
+	offerC := makeOffer(t, 1, TierStandard, 5, 3)
+
+	// Verify VerifiedOffer exported getters as well.
+	if offerA.Epoch() != 7 || offerA.ValidFrom() != genesis || offerA.MinGrantBytes() == 0 ||
+		offerA.Band().MinPrice != 2 || !offerA.ValidAt(start) || offerA.ValidAt(time.Time{}) {
+		t.Fatalf("unexpected VerifiedOffer getters: epoch=%d from=%d minGrant=%d band=%+v",
+			offerA.Epoch(), offerA.ValidFrom(), offerA.MinGrantBytes(), offerA.Band())
+	}
+
+	mustOK(t, e.Activate(offerA))
+	preHike := start.Add(500 * time.Millisecond)
+
+	// Hike A(3) -> B(5) at start+1s; A enters grace [t1, t1+30s).
+	hikeAt := start.Add(time.Second)
+	now = hikeAt
+	mustOK(t, e.Activate(offerB))
+
+	active, ok := e.ActiveOffer()
+	if !ok || active.Record().PricePerByte != 5 || active.Record().QuoteHash != offerB.Record().QuoteHash {
+		t.Fatalf("ActiveOffer = (%+v, %v), want offerB", active, ok)
+	}
+
+	// Within grace (hikeAt + 5s):
+	now = hikeAt.Add(5 * time.Second)
+
+	// 1. Pre-hike initial handshake (allowGrace=true) gets grace offer A (price 3).
+	got, ok := e.OfferForHandshake(preHike, true)
+	if !ok || got.Record().PricePerByte != 3 || got.Record().QuoteHash != offerA.Record().QuoteHash {
+		t.Fatalf("pre-hike handshake should receive grace offer A, got (%+v, %v)", got, ok)
+	}
+	// 2. Renewal on pre-hike circuit (allowGrace=false) MUST get current offer B (price 5), NEVER grace A.
+	got, ok = e.OfferForHandshake(preHike, false)
+	if !ok || got.Record().PricePerByte != 5 || got.Record().QuoteHash != offerB.Record().QuoteHash {
+		t.Fatalf("renewal must receive current offer B, got (%+v, %v)", got, ok)
+	}
+	// 3. Post-hike handshake started at or after hikeAt (allowGrace=true) MUST get current offer B (price 5).
+	for _, postStart := range []time.Time{hikeAt, hikeAt.Add(2 * time.Second)} {
+		got, ok = e.OfferForHandshake(postStart, true)
+		if !ok || got.Record().PricePerByte != 5 || got.Record().QuoteHash != offerB.Record().QuoteHash {
+			t.Fatalf("post-hike handshake at %v must receive offer B, got (%+v, %v)", postStart, got, ok)
+		}
+	}
+	// 4. Future startedAt (> now) fails closed.
+	if _, ok := e.OfferForHandshake(now.Add(time.Millisecond), true); ok {
+		t.Fatal("future startedAt must fail closed")
+	}
+
+	// 5. Same-price refresh B -> C at hikeAt+5s preserves A's grace window.
+	mustOK(t, e.Activate(offerC))
+	now = hikeAt.Add(10 * time.Second)
+	got, ok = e.OfferForHandshake(preHike, true)
+	if !ok || got.Record().PricePerByte != 3 || got.Record().QuoteHash != offerA.Record().QuoteHash {
+		t.Fatalf("same-price refresh must preserve A grace, got (%+v, %v)", got, ok)
+	}
+	// Handshake started during B gets B; handshake started after C gets C.
+	got, ok = e.OfferForHandshake(hikeAt.Add(time.Second), true)
+	if !ok || got.Record().QuoteHash != offerB.Record().QuoteHash {
+		t.Fatalf("handshake during B should resolve B, got (%+v, %v)", got, ok)
+	}
+	got, ok = e.OfferForHandshake(hikeAt.Add(6*time.Second), true)
+	if !ok || got.Record().QuoteHash != offerC.Record().QuoteHash {
+		t.Fatalf("handshake after C should resolve C, got (%+v, %v)", got, ok)
+	}
+
+	// 6. Clock regression before current.since fails closed for both ActiveOffer and OfferForHandshake.
+	now = hikeAt.Add(4 * time.Second)
+	if _, ok := e.ActiveOffer(); ok {
+		t.Fatal("clock regression must fail ActiveOffer")
+	}
+	if _, ok := e.OfferForHandshake(preHike, true); ok {
+		t.Fatal("clock regression must fail OfferForHandshake")
+	}
+
+	// 7. After A's grace deadline elapses (hikeAt + 30s), pre-hike handshake falls back to current C (price 5).
+	now = hikeAt.Add(p.GraceDuration)
+	got, ok = e.OfferForHandshake(preHike, true)
+	if !ok || got.Record().PricePerByte != 5 || got.Record().QuoteHash != offerC.Record().QuoteHash {
+		t.Fatalf("after grace expiry must resolve current C, got (%+v, %v)", got, ok)
+	}
+
+	// 8. When current offer itself expires, both ActiveOffer and OfferForHandshake fail closed.
+	now = time.Unix(genesis+3601, 0)
+	if _, ok := e.ActiveOffer(); ok {
+		t.Fatal("expired current offer must fail ActiveOffer")
+	}
+	if _, ok := e.OfferForHandshake(preHike, true); ok {
+		t.Fatal("expired current offer must fail OfferForHandshake")
+	}
+
+	// 9. Verify directoryCache LookupVerifiedOffer & ExportVerifiedOffers on LocalMarketBackend.
+	dirNow := testNow()
+	b, err := OpenLocalMarketBackend(t.TempDir()+"/market.json", account(1), 1000, Options{NowFn: func() time.Time { return dirNow }})
+	mustOK(t, err)
+	defer b.Close()
+	op := b.AsAccount(account(2))
+	reg, q, key := fixture(1, account(2))
+	reg.ASIDHash = ASIDHash("AS1")
+	reg.VirtualStake = 3000
+	reg.Tier = TierStandard
+	q.Tier, q.PricePerByte = TierStandard, 4
+	sQuote := signed(t, q, key)
+	mustOK(t, op.RegisterRelay(t.Context(), reg))
+	mustOK(t, op.SetRelayOnline(t.Context(), reg.NodePub, true))
+	mustOK(t, op.UpdateQuote(t.Context(), sQuote))
+	mustOK(t, b.Refresh(t.Context(), DirectoryInput{
+		Epoch:     7,
+		Endpoints: map[[32]byte]Endpoint{reg.X25519Pub: {Addr: "127.0.0.1:9001", AS: "AS1"}},
+		Quotes:    map[[32]byte]SignedServiceQuote{reg.NodePub: sQuote},
+	}))
+	if looked, ok := b.LookupVerifiedOffer(reg.NodePub, dirNow); !ok || looked.Record().PricePerByte != 4 || looked.Epoch() != 7 {
+		t.Fatalf("LookupVerifiedOffer = (%+v, %v)", looked, ok)
+	}
+	if exported := b.ExportVerifiedOffers(dirNow); len(exported) != 1 || exported[0].Record().NodePub != reg.NodePub {
+		t.Fatalf("ExportVerifiedOffers = %+v", exported)
+	}
+	if _, ok := b.LookupVerifiedOffer(reg.NodePub, time.Unix(genesis+3601, 0)); ok {
+		t.Fatal("LookupVerifiedOffer must reject expired offer")
+	}
+	if exported := b.ExportVerifiedOffers(time.Unix(genesis+3601, 0)); len(exported) != 0 {
+		t.Fatalf("ExportVerifiedOffers must skip expired offer, got %d", len(exported))
+	}
+}

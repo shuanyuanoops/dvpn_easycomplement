@@ -210,3 +210,95 @@ func TestAnvilRepriceAndEstimate(t *testing.T) {
 		t.Fatal("wrong repriced budget")
 	}
 }
+
+func TestComputeSyncRoundCapWithClientMaxBytes(t *testing.T) {
+	// R3-04 canonical case: 2/3/5 prices, D=60000, ClientMaxBytes=9600, 12000B bidirectional target.
+	path := quotedPath(t)
+	capBytes, err := ComputeSyncRoundCap(SyncRoundCapInput{
+		VoucherDenomination: 60000,
+		CellSize:            1200,
+		ClientMaxBytes:      9600,
+		Hops: []SyncRoundCapHop{
+			{PricePerByte: 2, MaxBytes: 60000, MinGrantBytes: 1200},
+			{PricePerByte: 3, MaxBytes: 60000, MinGrantBytes: 1200},
+			{PricePerByte: 5, MaxBytes: 60000, MinGrantBytes: 1200},
+		},
+	})
+	mustOK(t, err)
+	if capBytes != 9600 {
+		t.Fatalf("ComputeSyncRoundCap = %d, want 9600", capBytes)
+	}
+
+	// Unaligned ClientMaxBytes aligns down to a multiple of CellSize.
+	capUnaligned, err := ComputeSyncRoundCap(SyncRoundCapInput{
+		VoucherDenomination: 60000,
+		ClientMaxBytes:      9599,
+		Hops: []SyncRoundCapHop{
+			{PricePerByte: 2},
+			{PricePerByte: 3},
+			{PricePerByte: 5},
+		},
+	})
+	mustOK(t, err)
+	if capUnaligned != 8400 {
+		t.Fatalf("unaligned ClientMaxBytes = %d, want 8400", capUnaligned)
+	}
+
+	// ClientMaxBytes=0 disables client cap and falls back to bottleneck hop (60000/5=12000).
+	capUnlimited, err := ComputeSyncRoundCap(SyncRoundCapInput{
+		VoucherDenomination: 60000,
+		ClientMaxBytes:      0,
+		Hops: []SyncRoundCapHop{
+			{PricePerByte: 2, MaxBytes: 0, MinGrantBytes: 1200},
+			{PricePerByte: 3, MaxBytes: 0, MinGrantBytes: 1200},
+			{PricePerByte: 5, MaxBytes: 0, MinGrantBytes: 1200},
+		},
+	})
+	mustOK(t, err)
+	if capUnlimited != 12000 {
+		t.Fatalf("unlimited ClientMaxBytes = %d, want 12000", capUnlimited)
+	}
+
+	// Rejections: ClientMaxBytes below CellSize, below MinGrantBytes, zero denom, zero price, empty hops.
+	for _, bad := range []SyncRoundCapInput{
+		{VoucherDenomination: 0, Hops: []SyncRoundCapHop{{PricePerByte: 2}}},
+		{VoucherDenomination: 60000, Hops: nil},
+		{VoucherDenomination: 60000, Hops: []SyncRoundCapHop{{PricePerByte: 0}}},
+		{VoucherDenomination: 60000, ClientMaxBytes: 1199, Hops: []SyncRoundCapHop{{PricePerByte: 2}}},
+		{VoucherDenomination: 60000, ClientMaxBytes: 9600, Hops: []SyncRoundCapHop{{PricePerByte: 2, MinGrantBytes: 10800}}},
+	} {
+		if _, err := ComputeSyncRoundCap(bad); err == nil {
+			t.Fatalf("expected error for %+v", bad)
+		}
+	}
+
+	// EstimatePath must account for ClientMaxBytes=9600: 12000B each way requires 1 renewal per direction -> 12 vouchers!
+	spec := BudgetSpec{
+		TargetForwardBytes:  12000,
+		TargetReverseBytes:  12000,
+		VoucherDenomination: 60000,
+		PayExitForward:      true,
+		CellSize:            1200,
+		ClientMaxBytes:      9600,
+		NowFn:               testNow,
+	}
+	est, err := EstimatePath(path, spec)
+	mustOK(t, err)
+	if est.RoundBytes != 9600 || est.ForwardRenewals != 1 || est.ReverseRenewals != 1 ||
+		est.InitialVouchers != 6 || est.RequiredVouchers != 12 ||
+		est.RequiredVoucherCredits != 720000 || est.EstimatedFeeCredits != 240000 || est.EstimatedRefundCredits != 480000 {
+		t.Fatalf("unexpected ClientMaxBytes estimate: %+v", est)
+	}
+
+	// Tight budget that fits 6 vouchers (360000) when ClientMaxBytes=0 must fail ErrBudget when ClientMaxBytes=9600.
+	spec.MaxTotalCredits = 360000
+	if _, err := EstimatePath(path, spec); !errors.Is(err, ErrBudget) {
+		t.Fatalf("expected ErrBudget with ClientMaxBytes=9600, got %v", err)
+	}
+	spec.ClientMaxBytes = 0
+	estUnlimited, err := EstimatePath(path, spec)
+	mustOK(t, err)
+	if estUnlimited.RoundBytes != 12000 || estUnlimited.RequiredVouchers != 6 {
+		t.Fatalf("unexpected unlimited estimate: %+v", estUnlimited)
+	}
+}
