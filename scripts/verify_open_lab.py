@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run a private, disposable local chain. Never attach to a running demo."""
+import argparse
+import http.client
 import http.cookiejar
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import subprocess as sp
 import tempfile
@@ -33,6 +34,11 @@ def wait_for(fn, timeout=15):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("run without -O so acceptance assertions stay active")
+    options = argparse.ArgumentParser(description=__doc__)
+    options.add_argument("--evidence", type=Path, help="write a new public summary, excluding paths, secrets and circuit IDs")
+    output = options.parse_args().evidence
     work = Path(tempfile.mkdtemp(prefix="dv.", dir="/tmp"))
     os.umask(0o077)
     print("isolated run", work, flush=True)
@@ -41,10 +47,17 @@ def main():
         sp.run(["go", "build", "-o", binary, "./cmd/" + package], check=True)
     wallet, operator = work / "wallet", work / "operator"
     sp.check_output([ctl, "wallet", "-dir", wallet])
-    ui = "127.0.0.1:" + str(port())
+    ui_port = port()
+    ui = "127.0.0.1:" + str(ui_port)
     rpc_port = port()
+    while rpc_port == ui_port:
+        rpc_port = port()
     rpc = "http://127.0.0.1:" + str(rpc_port)
     env = dict(os.environ, DVPN_WALLET_PUBLIC=str(wallet / "public.json"), DVPN_LAB_RPC=rpc)
+    for role in ("owner", "validator"):
+        env["DVPN_LAB_" + role.upper() + "S"] = ",".join(
+            sp.check_output([ctl, "key", "-key", work / f"{role}-{i}.key"], text=True).strip()
+            for i in (1, 2, 3))
     clients = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                          urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     procs = []
@@ -68,7 +81,7 @@ def main():
 
     tokens = {}
 
-    def api(role, path, body=None, reject=False):
+    def api(role, path, body=None, reject=""):
         def request(endpoint, data=None):
             req = urllib.request.Request("http://" + ui + endpoint, data, {
                 "Origin": "http://" + ui, "Content-Type": "application/json",
@@ -82,7 +95,7 @@ def main():
             raw = request("/api/" + role + "/" + path, None if body is None else json.dumps(body).encode())
         except urllib.error.HTTPError as e:
             reason = json.load(e).get("error", "")
-            if reject and "quorum" in str(reason):
+            if reject and reject in str(reason):
                 return
             raise RuntimeError(f"{role} {path}: {str(reason)[:180]}") from None
         assert not reject, "unexpected approval"
@@ -118,14 +131,28 @@ def main():
             return res.stdout.strip()
 
         def vote(i, nonce, action, *extra):
-            return json.loads(cmd("vote", "-key", root / "keys" / f"owner-{i}.key", "-nonce", str(nonce),
+            return json.loads(cmd("vote", "-key", work / f"owner-{i}.key", "-nonce", str(nonce),
                                   "-action", action, *extra))["executed"]
 
-        def member(i):
-            # Only child validators of this script's freshly launched supervisor.
-            pid = next(x["pid"] for x in api("lab", "status")["processes"] if x["name"] == f"validator-{i}")
-            assert int(Path(f"/proc/{pid}/stat").read_text().split()[3]) == platform.pid
-            return pid
+        assert not any((root / "keys").glob("validator-*.key"))
+        assert not any((root / "keys").glob("owner-*.key"))
+
+        def reviewer(i):
+            return start([ctl, "review", "-run", root, "-key", work / f"validator-{i+1}.key", "-index", str(i)])
+
+        def check_review(index, receipt):
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(5)
+                sock.connect(str(root / f"ipc/v{index}.sock"))
+                body = json.dumps(dict(Receipt=receipt)).encode()
+                sock.sendall(b"POST /review HTTP/1.1\r\nHost: member\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\n\r\n" + body)
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    return response.status
+
+        members = [reviewer(i) for i in range(3)]
+        wait_for(lambda: api("lab", "status")["pool"]["reviewers"] == 3)
 
         def relay(action, *args, reject=False):
             return cmd("relay", "-dir", operator, "-id", "relay-6", "-action", action, *args, reject=reject)
@@ -139,6 +166,7 @@ def main():
         wait_for(lambda: sixth("质押不足"))
         credit = ("-amount", "2000", "-to", who)
         assert not vote(1, 0, "credit", *credit)
+        cmd("vote", "-key", work / "owner-1.key", "-nonce", "0", "-action", "credit", *credit, reject=True)
         assert call("totalIssued()") == 1210000
         assert vote(3, 0, "credit", *credit)
         assert call("totalIssued()") == 1212000
@@ -154,7 +182,8 @@ def main():
         # Guarantee one reproducible selection by taking three old relays offline.
         for i in (3, 4, 5):
             api(f"relay/relay-{i}", "control", dict(props, action="stop"))
-        os.kill(member(3), signal.SIGTERM)
+        stop(members[2])
+        wait_for(lambda: api("lab", "status")["pool"]["reviewers"] == 2)
         buy = json.loads(cmd("buy", "-dir", wallet, "-id", "first", "-count", "12"))
         assert buy["total_cost"] == 1200000
         assert call("totalIssuerReserve()") == 1200000
@@ -165,13 +194,22 @@ def main():
         api("client", "disconnect", props)
         assert call("totalGrantLocked()") == 600000
         print("2/3 funded six grants, real TLS response bytes", traffic["body_bytes"], flush=True)
-        os.kill(member(2), signal.SIGTERM)
-        time.sleep(.35)
-        api("relay/relay-6", "settle", props, reject=True)
+        with (root / "relays/relay-6/receipts.wal.jsonl").open() as f:
+            receipt = json.loads(f.readline())
+        for i in (0, 1):
+            assert check_review(i, receipt) == 200
+            assert check_review(i, dict(receipt, cum_bytes=receipt["cum_bytes"]+1)) == 422
+        print("two independent reviewers rejected a changed receipt", flush=True)
+        stop(members[1])
+        wait_for(lambda: api("lab", "status")["pool"]["reviewers"] == 1)
+        api("relay/relay-6", "settle", props, reject="quorum")
         assert call("totalRelayBalance()") == 0
-        restart = start([ctl, "review", "-run", root, "-key", root / "keys/validator-2.key", "-index", "1"])
-        wait_for(lambda: (root / "ipc/v1.sock").exists() and restart.poll() is None)
-        time.sleep(.35)
+        restart = reviewer(1)
+        wait_for(lambda: api("lab", "status")["pool"]["reviewers"] == 2)
+        relay("exit")
+        wait_for(lambda: sixth("退出冷却"))
+        api("client", "connect", dict(props, grant_ttl_sec=60, grant_bytes=96000), reject="不足三台")
+        assert call("totalGrantLocked()") == 600000
         amounts = []
         for i in (6, 1, 2):
             res = api(f"relay/relay-{i}", "settle", props)
@@ -182,27 +220,86 @@ def main():
         print("1/3 rejected, 2/3 paid", amounts, "replay 0", flush=True)
         assert not vote(1, 1, "pause") and call("paused()") == 0
         assert vote(2, 1, "pause") and call("paused()") == 1
-        relay("exit")
-        wait_for(lambda: sixth("退出冷却"))
+        relay("collect")
+        assert call("totalRelayBalance()") == sum(amounts[1:])
+        wait_for(lambda: sixth("退出冷却") and sixth("退出冷却")["balance"] == 0)
+        assert api("auditor", "state")["sum_settled_amount"] == sum(amounts)
         relay("unlock", reject=True)
         assert call("totalStaked()") == 12000
+        api("client", "connect", dict(props, grant_ttl_sec=60, grant_bytes=96000), reject="账本暂停")
         stop(node)
         stop(restart)
+        stop(members[0])
         stop(platform)
         assert call("paused()") == 1
-        early = json.loads(cmd("refund", "-dir", wallet))
+        # No files in the manager directory are needed to claim.
+        offline = work / "unavailable"
+        root.rename(offline)
+
+        def refund():
+            return json.loads(sp.check_output([ctl, "refund", "-dir", wallet], cwd=work, timeout=30))
+
+        early = refund()
         assert early["waiting"] == 6
         eth("evm_increaseTime", 90)
         eth("evm_mine")
-        result = json.loads(cmd("refund", "-dir", wallet))
+        result = refund()
         assert result["refunded"] == 6 and result["amount"] == 600000 - sum(amounts)
-        assert json.loads(cmd("refund", "-dir", wallet))["already"] == 6
+        assert refund()["already"] == 6
+        offline.rename(root)
         relay("unlock")
         relay("unlock", reject=True)
         assert call("totalStaked()") == 10000 and call("totalGrantLocked()") == 0
         totals = [call("total" + k + "()") for k in ("Issued", "AccountsBalance", "IssuerReserve",
                                                       "GrantLocked", "RelayBalance", "Staked")]
         assert totals[0] == sum(totals[1:])
+        assert totals == [1212000, 2000 + amounts[0] + result["amount"], 600000, 0, sum(amounts[1:]), 10000]
+
+        def inspect(*args):
+            # No run directory, network manifest, process token or key.
+            return json.loads(sp.check_output([ctl, "inspect", "-rpc", rpc, "-contract", contract, *args],
+                                              cwd=work, timeout=20))
+
+        page = inspect("-q", buy["tx_hash"])
+        row = page["transactions"][0]
+        assert row["hash"] == buy["tx_hash"] and row["method"] == "buyVoucherBatch"
+        assert row["events"] == ["VoucherBatchPurchased"] and row["before"][1] - row["after"][1] == 1200000
+        assert inspect("-q", str(row["block"]))["transactions"][0] == row
+        assert page["balances"] == totals
+        all_txs = []
+        page = inspect()
+        while True:
+            all_txs.extend(page["transactions"])
+            if not page["earlier"]:
+                break
+            page = inspect("-end", str(page["earlier"]))
+        assert all_txs[-1]["method"] == "constructor"
+        assert sum(t.get("action") == "settleReceipt" for t in all_txs) == 6
+        assert sum("Verified" in t["events"] for t in all_txs) == 12
+        assert sum(t["method"] == "refundExpired" for t in all_txs) == 6
+        assert all(len(t["hash"]) == 66 and t["contract"] == contract and t["gas"] > 0 for t in all_txs)
+        assert sum("Collected" in t["events"] for t in all_txs) == 1
+        assert sum("Released" in t["events"] for t in all_txs) == 1
+        assert all(t["status"] != 0 or t["before"] == t["after"] for t in all_txs)
+        if output:
+            selected = {}
+            for tx in reversed(all_txs):
+                kind = tx.get("action", tx["method"])
+                if tx["status"]:
+                    selected[kind] = {k: tx[k] for k in ("block", "hash", "method", "events", "status", "gas", "before", "after")}
+            report = dict(chain_id=31337, contract=contract, code_hash=page["code_hash"],
+                          observed=page["observed"], tx_count=len(all_txs),
+                          balances_order=["issued", "accounts", "reserve", "locked", "relay", "staked"],
+                          final_balances=totals, unit="microcredits", selected_transactions=selected,
+                          status=dict(hops=len(route["hops"]), joined_selected=True, tls=traffic["encrypted"],
+                                      http=traffic["http_status"], paid_per_hop=amounts, replay_delta=0,
+                                      rejected_modified_receipt=2, paid_with_one_reviewer=0,
+                                      stopped_refund=result["amount"], refunded_grants=result["refunded"],
+                                      repeat_refund=0, released=2000))
+            with output.open("x") as out:
+                json.dump(report, out, indent=2)
+                out.write("\n")
+        print("RPC verified", len(all_txs), "transactions. Example buy", row["hash"], "block", row["block"])
         print("platform stopped, paused, direct refunds", result["amount"], "repeat 0, unlocked 2000, ledger", totals)
     finally:
         for process in reversed(procs):

@@ -81,6 +81,45 @@ contract LabTest is TestBase {
         t.vote(0, a);
     }
 
+    function testSeparateCommitteesAndActionDomains() public {
+        bytes memory op = abi.encodeCall(t.depositCredit, (buyer, 1000));
+        vm.expectRevert(LabTreasury.InvalidVote.selector);
+        vm.prank(g.validators[0]);
+        t.vote(0, op);
+        LabTreasury.Signature[2] memory signatures = proof(op, 0);
+        vm.expectRevert(LabTreasury.InvalidProof.selector);
+        t.attest(op, 0, signatures);
+        assertEq(t.accounts(buyer), 4000, "service cannot mint");
+        g.validators[2] = g.owners[1];
+        vm.expectRevert(LabTreasury.InvalidCommittee.selector);
+        new LabTreasury(g, address(11), address(12), 5);
+    }
+
+    function testPauseAndOperatorOwnership() public {
+        vm.expectRevert(LabTreasury.InvalidRelay.selector);
+        t.exit(node);
+        pass(abi.encodeCall(t.setPaused, (true)));
+        vm.startPrank(buyer);
+        vm.expectRevert(DVPNVoucherTreasury.Paused.selector);
+        t.stake(node, 1);
+        vm.expectRevert(DVPNVoucherTreasury.Paused.selector);
+        t.register(grant, node);
+        vm.expectRevert(DVPNVoucherTreasury.Paused.selector);
+        t.buyVoucherBatch(g.keyId, 1, grant, grant);
+        t.exit(node);
+        vm.warp(1010);
+        vm.expectRevert(LabTreasury.Locked.selector);
+        t.unlock(node);
+        vm.warp(1011);
+        t.unlock(node);
+        vm.stopPrank();
+        pass(abi.encodeCall(t.setPaused, (false)));
+        vm.prank(buyer);
+        vm.expectRevert(LabTreasury.InvalidRelay.selector);
+        t.stake(node, 1000);
+        assertEq(t.totalStaked(), 0, "exit complete");
+    }
+
     function testServiceAndExit() public {
         pass(abi.encodeCall(t.depositCredit, (buyer, 1000)));
         vm.prank(buyer);
@@ -112,6 +151,11 @@ contract LabTest is TestBase {
         vm.expectRevert(LabTreasury.InvalidProof.selector);
         t.attest(a, 0, bad);
         assertEq(t.totalRelayBalance(), 0, "one signer paid");
+        pass(abi.encodeCall(t.setDefaultSettlementGrace, (1)));
+        pass(abi.encodeCall(t.setPaused, (true)));
+        vm.expectRevert(DVPNVoucherTreasury.Paused.selector);
+        t.attest(a, 0, s);
+        pass(abi.encodeCall(t.setPaused, (false)));
         vm.warp(1025);
         t.attest(a, 0, s);
         assertEq(t.totalRelayBalance(), 1200, "settle in grace");

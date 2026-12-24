@@ -1,0 +1,370 @@
+{
+  "chain_id": 31337,
+  "contract": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+  "code_hash": "0x28becd35471ddd5eb52f45d92f9333aa69197ecf39699e3aff0377096b303d35",
+  "observed": "2026-12-24T15:11:19.502593853Z",
+  "tx_count": 40,
+  "balances_order": [
+    "issued",
+    "accounts",
+    "reserve",
+    "locked",
+    "relay",
+    "staked"
+  ],
+  "final_balances": [
+    1212000,
+    537200,
+    600000,
+    0,
+    64800,
+    10000
+  ],
+  "unit": "microcredits",
+  "selected_transactions": {
+    "constructor": {
+      "block": 1,
+      "hash": "0x86dbe9f8bb49a25de5f85bb4da0920fc5fe072788ce0f8defff217a40c17749e",
+      "method": "constructor",
+      "events": [
+        "AdminUpdated",
+        "VvaUpdated",
+        "DefaultSettlementGraceUpdated",
+        "Committee",
+        "KeySetRegistered",
+        "CreditDeposited",
+        "CreditDeposited",
+        "CreditDeposited",
+        "CreditDeposited",
+        "CreditDeposited",
+        "CreditDeposited"
+      ],
+      "status": 1,
+      "gas": 4723847,
+      "before": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "after": [
+        1210000,
+        1210000,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "register": {
+      "block": 12,
+      "hash": "0x9e8c555bcde0aad59306a44f95a823a404398be12a99aa660d0cba12b4908ad5",
+      "method": "register",
+      "events": [
+        "Registered"
+      ],
+      "status": 1,
+      "gas": 73469,
+      "before": [
+        1210000,
+        1200000,
+        0,
+        0,
+        0,
+        10000
+      ],
+      "after": [
+        1210000,
+        1200000,
+        0,
+        0,
+        0,
+        10000
+      ]
+    },
+    "stake": {
+      "block": 16,
+      "hash": "0xfbe90594068d6f54d4b97ec1189e0027b41a25daad4732628c1731556349b09a",
+      "method": "stake",
+      "events": [
+        "Staked"
+      ],
+      "status": 1,
+      "gas": 53343,
+      "before": [
+        1212000,
+        1201001,
+        0,
+        0,
+        0,
+        10999
+      ],
+      "after": [
+        1212000,
+        1200000,
+        0,
+        0,
+        0,
+        12000
+      ]
+    },
+    "depositCredit": {
+      "block": 14,
+      "hash": "0xf0f129bfdcc28f9f7f581f5a075cd1058c5bb610b22e5cdfb22e6d9006c209d9",
+      "method": "vote",
+      "events": [
+        "Vote",
+        "CreditDeposited"
+      ],
+      "status": 1,
+      "gas": 100755,
+      "before": [
+        1210000,
+        1200000,
+        0,
+        0,
+        0,
+        10000
+      ],
+      "after": [
+        1212000,
+        1202000,
+        0,
+        0,
+        0,
+        10000
+      ]
+    },
+    "buyVoucherBatch": {
+      "block": 17,
+      "hash": "0x0223a6bfeb1585af4b64390ddde104343b48c4b4233fa8aabdb9a3714d69eee2",
+      "method": "buyVoucherBatch",
+      "events": [
+        "VoucherBatchPurchased"
+      ],
+      "status": 1,
+      "gas": 174866,
+      "before": [
+        1212000,
+        1200000,
+        0,
+        0,
+        0,
+        12000
+      ],
+      "after": [
+        1212000,
+        0,
+        1200000,
+        0,
+        0,
+        12000
+      ]
+    },
+    "redeemGrant": {
+      "block": 23,
+      "hash": "0x21829106ce43c547176e013f18b258ef1194ebcdf44e7b8c6d9f0072516ae0af",
+      "method": "attest",
+      "events": [
+        "Verified",
+        "GrantFunded"
+      ],
+      "status": 1,
+      "gas": 340636,
+      "before": [
+        1212000,
+        0,
+        700000,
+        500000,
+        0,
+        12000
+      ],
+      "after": [
+        1212000,
+        0,
+        600000,
+        600000,
+        0,
+        12000
+      ]
+    },
+    "exit": {
+      "block": 24,
+      "hash": "0x2a0ac7a16e1af46cbbf754c23f0b79bf09a2711ef04590be89d8ba50c70afb7a",
+      "method": "exit",
+      "events": [
+        "ExitRequested"
+      ],
+      "status": 1,
+      "gas": 31284,
+      "before": [
+        1212000,
+        0,
+        600000,
+        600000,
+        0,
+        12000
+      ],
+      "after": [
+        1212000,
+        0,
+        600000,
+        600000,
+        0,
+        12000
+      ]
+    },
+    "settleReceipt": {
+      "block": 30,
+      "hash": "0xc9e361a0f3d730962320e8f5d6e04c163e3fd396fbfcf0590d176c1a7b68e0c1",
+      "method": "attest",
+      "events": [
+        "Verified",
+        "ReceiptSettled"
+      ],
+      "status": 1,
+      "gas": 134911,
+      "before": [
+        1212000,
+        0,
+        600000,
+        520800,
+        79200,
+        12000
+      ],
+      "after": [
+        1212000,
+        0,
+        600000,
+        502800,
+        97200,
+        12000
+      ]
+    },
+    "setPaused": {
+      "block": 32,
+      "hash": "0xb18ff525ef6e50a6f6e09dea7a5c4c691d1ffac3d5299365dc27ec934c159803",
+      "method": "vote",
+      "events": [
+        "Vote",
+        "PausedUpdated"
+      ],
+      "status": 1,
+      "gas": 43705,
+      "before": [
+        1212000,
+        0,
+        600000,
+        502800,
+        97200,
+        12000
+      ],
+      "after": [
+        1212000,
+        0,
+        600000,
+        502800,
+        97200,
+        12000
+      ]
+    },
+    "collect": {
+      "block": 33,
+      "hash": "0xac6bd64a0a69493b25dd38c92547c8d9ad893507626d3edca9e19b7fb7b29918",
+      "method": "collect",
+      "events": [
+        "Collected"
+      ],
+      "status": 1,
+      "gas": 84469,
+      "before": [
+        1212000,
+        0,
+        600000,
+        502800,
+        97200,
+        12000
+      ],
+      "after": [
+        1212000,
+        32400,
+        600000,
+        502800,
+        64800,
+        12000
+      ]
+    },
+    "refundExpired": {
+      "block": 40,
+      "hash": "0xb5e3ba66ed3edf2862f775532deea0e6c5bff72977206be7d5fae36c358235ce",
+      "method": "refundExpired",
+      "events": [
+        "GrantRefunded"
+      ],
+      "status": 1,
+      "gas": 61797,
+      "before": [
+        1212000,
+        453200,
+        600000,
+        82000,
+        64800,
+        12000
+      ],
+      "after": [
+        1212000,
+        535200,
+        600000,
+        0,
+        64800,
+        12000
+      ]
+    },
+    "unlock": {
+      "block": 41,
+      "hash": "0xee7e5e720eeb3bd1f9ebb452ace0bd3b7a2cfbf1c872555c2f0ccdcf351b746d",
+      "method": "unlock",
+      "events": [
+        "Released"
+      ],
+      "status": 1,
+      "gas": 55532,
+      "before": [
+        1212000,
+        535200,
+        600000,
+        0,
+        64800,
+        12000
+      ],
+      "after": [
+        1212000,
+        537200,
+        600000,
+        0,
+        64800,
+        10000
+      ]
+    }
+  },
+  "status": {
+    "hops": 3,
+    "joined_selected": true,
+    "tls": true,
+    "http": 200,
+    "paid_per_hop": [
+      32400,
+      32400,
+      32400
+    ],
+    "replay_delta": 0,
+    "rejected_modified_receipt": 2,
+    "paid_with_one_reviewer": 0,
+    "stopped_refund": 502800,
+    "refunded_grants": 6,
+    "repeat_refund": 0,
+    "released": 2000
+  }
+}
