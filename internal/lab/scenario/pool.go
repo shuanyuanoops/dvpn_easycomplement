@@ -31,11 +31,13 @@ type PoolRow struct {
 	escrow.Bond
 }
 type Pool struct {
-	Rows     []PoolRow `json:"rows"`
-	Epoch    uint64    `json:"epoch"`
-	Observed time.Time `json:"observed"`
-	Nonce    uint64    `json:"nonce"`
-	Error    string    `json:"error,omitempty"`
+	Paused    bool      `json:"paused"`
+	Reviewers int       `json:"reviewers"`
+	Rows      []PoolRow `json:"rows"`
+	Epoch     uint64    `json:"epoch"`
+	Observed  time.Time `json:"observed"`
+	Nonce     uint64    `json:"nonce"`
+	Error     string    `json:"error,omitempty"`
 }
 type selection struct {
 	Descriptors map[string]privroute.RelayDescriptor
@@ -108,17 +110,18 @@ func (m *Manager) refreshPool(ctx context.Context, connect bool) (err error) {
 	rd, profile, dp, ready, token, tele := m.runDir, m.profile, m.dpClient, m.dpReady, m.dpControlToken, m.telemetrySrv
 	current := m.relayIdentities
 	m.mu.RUnlock()
-	if profile != ProfileSchemeAEVMLocal || !ready || dp == nil {
+	if rd == nil || (profile != ProfileEVMLocal && (profile != ProfileSchemeAEVMLocal || !ready || dp == nil)) {
 		return nil
 	}
 	var snapshot Pool
+	var checked bool
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.runDir != rd {
 			return
 		}
-		if err != nil {
+		if err != nil && !checked {
 			m.pool.Error = "目录核验失败，禁止新建连接"
 			return
 		}
@@ -129,9 +132,23 @@ func (m *Manager) refreshPool(ctx context.Context, connect bool) (err error) {
 	if err != nil {
 		return err
 	}
+	snapshot.Paused, err = l.Client.TreasuryPaused(ctx, l.Contract)
+	if err != nil {
+		return err
+	}
 	snapshot.Nonce, err = l.Nonce(ctx)
 	if err != nil {
 		return err
+	}
+	for i := 0; i < 3; i++ {
+		c, e := net.DialTimeout("unix", filepath.Join(rd.IPCDir, fmt.Sprintf("v%d.sock", i)), 100*time.Millisecond)
+		if e == nil {
+			snapshot.Reviewers++
+			c.Close()
+		}
+	}
+	if profile == ProfileEVMLocal {
+		return nil
 	}
 	ids := append([]string(nil), DefaultRelayIDs...)
 	joins, _ := os.ReadDir(filepath.Join(rd.Path, "joins"))
@@ -145,7 +162,7 @@ func (m *Manager) refreshPool(ctx context.Context, connect bool) (err error) {
 	for name, v := range current {
 		identities[name] = v
 	}
-	req := selection{Descriptors: map[string]privroute.RelayDescriptor{}, Telemetry: map[string]string{}, Publish: connect}
+	req := selection{Descriptors: map[string]privroute.RelayDescriptor{}, Telemetry: map[string]string{}, Publish: connect && !snapshot.Paused}
 	for _, id := range ids {
 		desc, commit, e := descriptor(rd, id)
 		external := !isKnownRelay(id)
@@ -204,12 +221,16 @@ func (m *Manager) refreshPool(ctx context.Context, connect bool) (err error) {
 			eligible++
 		}
 	}
+	checked = true
 	snapshot.Epoch = res.Epoch
 	m.mu.Lock()
 	if m.runDir == rd {
 		m.relayIdentities = identities
 	}
 	m.mu.Unlock()
+	if connect && snapshot.Paused {
+		return errors.New("账本暂停中，暂不能授权新连接")
+	}
 	if connect && eligible < 3 {
 		return errors.New("在线且足额质押的节点不足三台")
 	}

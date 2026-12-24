@@ -50,6 +50,26 @@ func (m *Manager) genesis(ctx context.Context, rd *supervisor.RunDir, budget uin
 	}
 	g := escrow.LabGenesis{Buyer: buyer, Budget: budget, Denomination: m.transfer.Denomination, KeyDir: filepath.Join(rd.EscrowDir, "keys")}
 	for _, role := range []string{"owner-1", "owner-2", "owner-3", "validator-1", "validator-2", "validator-3", "relay-1", "relay-2", "relay-3", "relay-4", "relay-5"} {
+		// An explicitly supplied committee provides addresses only. Those
+		// members create and keep their signing files outside the manager.
+		if len(g.Members) < 6 {
+			env := "DVPN_LAB_OWNERS"
+			if len(g.Members) >= 3 {
+				env = "DVPN_LAB_VALIDATORS"
+			}
+			if override := os.Getenv(env); override != "" {
+				members := strings.Split(override, ",")
+				if len(members) != 3 {
+					return "", nil, fmt.Errorf("%s requires 3 public addresses", env)
+				}
+				_, pub, err := escrow.ParseCanonicalEVMAddress(strings.TrimSpace(members[len(g.Members)%3]))
+				if err != nil {
+					return "", nil, fmt.Errorf("invalid %s member", env)
+				}
+				g.Members = append(g.Members, pub)
+				continue
+			}
+		}
 		path := filepath.Join(rd.KeysDir, role+".key")
 		pub, err := exec.CommandContext(ctx, filepath.Join(rd.BinDir, "dvpnctl"), "key", "-key", path).Output()
 		if err != nil {
@@ -67,6 +87,9 @@ func startReviewers(rd *supervisor.RunDir, sup *supervisor.Supervisor, network e
 	}
 	if err = os.WriteFile(filepath.Join(rd.Path, "network.json"), raw, 0600); err != nil {
 		return err
+	}
+	if os.Getenv("DVPN_LAB_VALIDATORS") != "" {
+		return nil
 	}
 	for i := 0; i < 3; i++ {
 		name := "validator-" + strconv.Itoa(i+1)

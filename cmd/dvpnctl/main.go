@@ -3,8 +3,6 @@ package main
 
 import (
 	"context"
-	"dvpn-sim/internal/escrow"
-	"dvpn-sim/internal/lab/scenario"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"dvpn-sim/internal/escrow"
+	"dvpn-sim/internal/lab/scenario"
 )
 
 func main() {
@@ -22,10 +23,15 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("use key, review, vote, wallet, buy, refund, relay or inspect")
+		return errors.New("use key, review, vote, wallet, buy, refund, relay inspect or explore")
 	}
 	op := os.Args[1]
 	f := flag.NewFlagSet(op, flag.ExitOnError)
+	rpc := f.String("rpc", "", "http://127.0.0.1:PORT")
+	contract := f.String("contract", "", "public LabTreasury address")
+	query := f.String("q", "", "transaction hash or block number")
+	end := f.Uint64("end", 0, "last block of page")
+	listen := f.String("listen", "127.0.0.1:0", "read-only explorer")
 	root := f.String("run", ".", "lab run directory")
 	key := f.String("key", "", "local signer file")
 	dir := f.String("dir", "", "private wallet or operator directory")
@@ -40,6 +46,16 @@ func run() error {
 	f.Parse(os.Args[2:])
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	if op == "explore" {
+		return scenario.ServeExplorer(*listen, *rpc, *contract)
+	}
+	if op == "inspect" {
+		page, err := escrow.Inspect(ctx, *rpc, *contract, *query, *end)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(page)
+	}
 	if op == "key" {
 		pub, err := escrow.CreateLabKey(*key)
 		if err == nil {

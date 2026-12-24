@@ -14,6 +14,7 @@
     </div>
     <div class="topbar-right">
       <span id="lab-env-badge" class="env-badge">本地链</span>
+      <a class="nav-link-btn" href="/auditor/chain" target="_blank" rel="noopener">区块浏览 ↗</a>
       <a class="nav-link-btn" href="/auditor" target="_blank" rel="noopener">监督方</a>
       <a class="nav-link-btn" href="/client" target="_blank" rel="noopener">Alice</a>
       <a class="nav-link-btn" href="/dest" target="_blank" rel="noopener">Bob</a>
@@ -123,21 +124,37 @@
       </div>
     </section>
 
+    <section class="panel pool" id="sec-pool" hidden>
+      <div class="panel-head"><h2 class="panel-title">中继候选池</h2><span id="pool-health" class="panel-meta"></span></div>
+      <div class="panel-body">
+        <div class="scroll-x"><table>
+          <thead><tr><th>中继</th><th>登记账户</th><th>质押 μCR</th><th>下一次选路</th><th>待提收益 μCR</th></tr></thead>
+          <tbody id="pool-rows"></tbody>
+        </table></div>
+        <div class="pool-notes"><span>质押至少 1,000 μCR 并通过在线检查，才能进入下一次签名目录。可选不保证入选。</span>
+        <a href="/auditor/chain" target="_blank" rel="noopener">查链上回执 ↗</a></div>
+        <details><summary>独立节点如何加入</summary>
+          <p>在项目终端设置本次目录。节点自行生成密钥并登记，管理人向登记账户联签发放测试积分后，节点自行质押和启动。</p>
+          <code id="join-guide"></code>
+        </details>
+      </div>
+    </section>
+
     <section id="sec-treasury" class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">资金守恒</h2>
+        <h2 class="panel-title">资金守恒 · 服务快照</h2>
         <span id="cons-banner" class="panel-meta">等待启动</span>
       </div>
       <div class="panel-body">
         <div class="cons-bar-wrap">
           <div class="cons-bar">
-            <div id="seg-acct" class="cons-seg seg-acct" style="width:0%;"></div>
+            <div id="seg-stake" class="cons-seg seg-stake" style="width:0%"></div><div id="seg-acct" class="cons-seg seg-acct" style="width:0%;"></div>
             <div id="seg-res" class="cons-seg seg-res" style="width:0%;"></div>
             <div id="seg-lock" class="cons-seg seg-lock" style="width:0%;"></div>
             <div id="seg-relay" class="cons-seg seg-relay" style="width:0%;"></div>
           </div>
           <div class="cons-legend">
-            <span><i class="dot-blue"></i>用户余额</span>
+            <span><i class="dot-stake"></i>质押 <strong id="c-stake">-</strong></span><span><i class="dot-blue"></i>可用余额</span>
             <span><i class="dot-violet"></i>盲券储备</span>
             <span><i class="dot-amber"></i>服务锁仓</span>
             <span><i class="dot-emerald"></i>节点收益</span>
@@ -150,7 +167,7 @@
             <div id="c-deposited" class="kpi-val" style="font-size:15px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label"><i class="dot-blue"></i>用户余额</div>
+            <div class="kpi-label"><i class="dot-blue"></i>可用余额</div>
             <div id="c-accounts" class="kpi-val" style="font-size:15px;">-</div>
           </div>
           <div class="kpi">
@@ -173,12 +190,17 @@
               <option value="">Alice</option>
             </select>
           </label>
+          <label class="inline">指定账号
+            <input id="inp-credit-acct" type="text" value="" placeholder="留空按所选用户" style="width:220px;" />
+          </label>
           <label class="inline">积分 (μCR)
-            <input id="inp-credit-amt" type="number" value="600000" min="1" step="60000" style="width:120px;" />
+            <input id="inp-credit-amt" type="number" value="600000" min="1" step="1" style="width:120px;" />
           </label>
           <button id="btn-issue-credit" type="button" class="primary" disabled>发放积分</button>
           <button id="btn-toggle-pause" type="button" disabled>暂停账本</button>
         </div>
+        <div id="gov-note" class="muted"></div>
+        <div id="gov-action" class="notice" hidden></div>
       </div>
     </section>
 
@@ -231,10 +253,7 @@
             <div id="kpi-run-dir" class="kpi-sub mono">-</div>
           </div>
         </div>
-        <div class="controls" style="margin-bottom:12px;">
-          <label class="inline">指定账号
-            <input id="inp-credit-acct" type="text" value="" placeholder="留空按所选用户" style="width:220px;" />
-          </label>
+        <div class="controls" id="legacy-keys" style="margin-bottom:12px;">
           <label class="inline">单号
             <input id="inp-credit-key" type="text" value="" style="width:170px;" />
           </label>

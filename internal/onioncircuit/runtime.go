@@ -178,6 +178,7 @@ type RelayNode struct {
 	batcher    *receiptBatcher
 
 	done             chan struct{}
+	startOnce        sync.Once
 	closeOnce        sync.Once
 	observedRoleMask atomic.Uint32
 
@@ -196,6 +197,16 @@ func NewRelayNode(label, listenAddr string, relayPriv []byte, pubDKG *threshold.
 // NewRelayNodeWithGuard starts a multi-circuit onion relay with an optional
 // persistent TicketReplayGuard.
 func NewRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *threshold.PublicDKG, onExit func(CircID, []byte), guard *privroute.TicketReplayGuard) (*RelayNode, error) {
+	r, err := BindRelayNodeWithGuard(label, listenAddr, relayPriv, pubDKG, onExit, guard)
+	if err == nil {
+		r.Start()
+	}
+	return r, err
+}
+
+// BindRelayNodeWithGuard leaves packet processing stopped so the CLI can
+// install the meter, signed directory source and callbacks before any probes.
+func BindRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *threshold.PublicDKG, onExit func(CircID, []byte), guard *privroute.TicketReplayGuard) (*RelayNode, error) {
 	if pubDKG == nil {
 		return nil, errors.New("onioncircuit: nil public DKG")
 	}
@@ -234,9 +245,14 @@ func NewRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *t
 		grants:       make(map[string]*onionmeter.LinkGrant),
 		done:         make(chan struct{}),
 	}
-	go r.serve()
-	go r.gcLoop()
 	return r, nil
+}
+
+func (r *RelayNode) Start() {
+	r.startOnce.Do(func() {
+		go r.serve()
+		go r.gcLoop()
+	})
 }
 
 // Receipts returns a deterministic sorted snapshot of all dual-signed

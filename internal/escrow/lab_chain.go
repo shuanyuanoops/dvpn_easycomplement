@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +37,9 @@ type LabChain struct {
 }
 
 func Anvil(ctx context.Context, rpc string) (*EVMClient, error) {
-	if !strings.HasPrefix(rpc, "http://127.0.0.1:") || !isLocalRPCURL(rpc) {
+	const prefix = "http://127.0.0.1:"
+	port, err := strconv.ParseUint(strings.TrimPrefix(rpc, prefix), 10, 16)
+	if err != nil || port == 0 || rpc != prefix+strconv.FormatUint(port, 10) {
 		return nil, errors.New("expected loopback Anvil URL")
 	}
 	c := NewEVMClient(rpc, 1)

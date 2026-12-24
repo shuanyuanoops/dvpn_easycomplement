@@ -115,8 +115,19 @@ func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline, activeID
 	defer timer.Stop()
 	for {
 		b := m.counters()
-		if prev == nil && b.circ != "" && len(b.relays) >= 3 {
-			return b, nil
+		if prev == nil && b.circ != "" {
+			// A fresh preset run also needs baseline counters on the idle relays.
+			ready := true
+			for _, group := range [][]string{DefaultRelayIDs, activeIDs} {
+				for _, id := range group {
+					if _, ok := b.relays[id]; !ok {
+						ready = false
+					}
+				}
+			}
+			if ready {
+				return b, nil
+			}
 		}
 		if prev != nil {
 			for id, old := range prev.relays {

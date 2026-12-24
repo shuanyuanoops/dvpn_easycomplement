@@ -8,6 +8,9 @@
   const scopeName = "relay:" + relayID;
 
   const relayNum = relayID.replace("relay-", "");
+  if (Number(relayNum) > 5) {
+    for (const act of ["start", "stop", "restart"]) document.getElementById("btn-r-" + act).hidden = true;
+  }
   document.title = "节点 " + relayNum + " · dVPN-sim";
   document.getElementById("r-brand").innerHTML = '<span class="brand-dot"></span>中继节点 ' + U.esc(relayNum);
 
@@ -15,7 +18,7 @@
   let lastRunID = "";
   let lastData = null;
   let lastProcState = "";
-  let lastRolesSig = "";
+  let lastRolesSig = null;
   let lastReceiptsSig = "";
   let lastGrantsSig = "";
   let lastObservedSig = "";

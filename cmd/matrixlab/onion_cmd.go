@@ -234,7 +234,7 @@ func onionRelayCmd(args []string) {
 			log.Fatalf("onion-relay: replay guard %s: %v", *replayLog, err)
 		}
 	}
-	node, err = onioncircuit.NewRelayNodeWithGuard(p.Label, listenAddr, privBytes, pubDKG, onExit, guard)
+	node, err = onioncircuit.BindRelayNodeWithGuard(p.Label, listenAddr, privBytes, pubDKG, onExit, guard)
 	if err != nil {
 		log.Fatalf("onion-relay: %v", err)
 	}
@@ -334,6 +334,7 @@ func onionRelayCmd(args []string) {
 		ipToCircMu.Unlock()
 	}
 
+	node.Start()
 	if *useTUN && *eagerTUN {
 		if _, err := ensureTUN(); err != nil {
 			log.Fatalf("onion-relay: eager TUN: %v", err)

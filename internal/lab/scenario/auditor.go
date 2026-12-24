@@ -80,17 +80,25 @@ func (m *Manager) refreshAuditorOnChain(ctx context.Context) {
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	snap, err := escrow.ReadTreasuryAuditSnapshot(qctx, evm.RPCURL, evm.ContractAddress, evm.DeployBlock)
 	cancel()
-	if err != nil || snap == nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.evmInfo != evm {
 		return
 	}
-	m.mu.Lock()
+	if err != nil || snap == nil {
+		if prev := m.cachedAuditorChain; prev != nil {
+			old := *prev
+			old.Source = "evm-stale"
+			m.cachedAuditorChain = &old
+		}
+		return
+	}
 	m.cachedAuditorChain = snap
-	m.mu.Unlock()
 }
 
 // AuditorStateView builds the strictly read-only, zero-privilege public audit
 // view. It independently checks on-chain conservation, admin governance actions
-// (credit minting / pausing), and 5-relay receipt vs payout reconciliation,
+// (credit minting / pausing), and relay receipt vs payout reconciliation,
 // while NEVER exposing private keys, wallet balances, refund addresses, or
 // plaintext messages.
 func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
@@ -105,6 +113,12 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 	escrowReach := m.cachedEscrowReach
 	escrowStatus := m.cachedEscrowStatus
 	chainSnap := m.cachedAuditorChain
+	observed := time.Now().UTC()
+	stale := false
+	if chainSnap != nil {
+		observed = chainSnap.ObservedAt
+		stale = runState != runtimeview.ProcessRunning || chainSnap.Source == "evm-stale" || time.Since(observed) > 12*time.Second
+	}
 	payExitFwd := m.transfer.PayExitForward
 	initialSeed := m.initialSeedAmount
 	auditLog := make([]AdminAuditEntry, len(m.adminAuditLog))
@@ -134,6 +148,14 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		confAmt := tot.confirmedAmount
 		settled := bal.balance
 		balStatus := bal.status
+		// A later withdrawal changes the claimable balance, not cumulative payouts.
+		if chainSnap != nil && chainSnap.Paid != nil && ident.ReceiptPubHex != "" {
+			settled = chainSnap.Paid[ident.ReceiptPubHex]
+			balStatus = "VERIFIED"
+			if stale {
+				balStatus = "STALE"
+			}
+		}
 		if profile == ProfileOnionLocal {
 			settled = m.onionSettledBal[rid]
 			balStatus = "LOCAL"
@@ -206,6 +228,9 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		cons = chainSnap.Conservation
 		paused = chainSnap.Paused
 		verifySource = chainSnap.Source
+		if stale {
+			verifySource = "evm-stale"
+		}
 		latestBlock = chainSnap.LatestBlock
 		contractAddr = chainSnap.ContractAddress
 		adminAddr = chainSnap.AdminAddress
@@ -216,6 +241,9 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		cons = escrowStatus.Conservation
 		paused = escrowStatus.Paused
 		verifySource = "local-escrow-readonly"
+		if profileUsesEVM(profile) {
+			verifySource = "escrow-cache"
+		}
 		eventCounts = map[string]int{"admin_actions": len(auditLog)}
 	} else {
 		verifySource = "waiting"
@@ -256,11 +284,18 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 			Message:  fmt.Sprintf("资金守恒异常：差值 %d μCR", consDiff),
 		})
 	}
+	if stale || verifySource == "escrow-cache" {
+		alerts = append(alerts, AuditorAlert{Code: "RPC_UNAVAILABLE", Severity: "warn", Message: "本次未能从 RPC 核验，以下为最近的缓存。"})
+	}
 	if hasLedger && paused {
+		message := "本地账本已暂停"
+		if profileUsesEVM(profile) {
+			message = "已暂停购券、授权与结算。链上到期退款、退出和解锁仍可用"
+		}
 		alerts = append(alerts, AuditorAlert{
 			Code:     "LEDGER_PAUSED",
 			Severity: "warn",
-			Message:  "已暂停购券、授权与结算。链上到期退款、退出和解锁仍可用",
+			Message:  message,
 		})
 	}
 	if hasLedger && initialSeed > 0 && cons.TotalDeposited > initialSeed {
@@ -341,7 +376,7 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 		"event_counts":         eventCounts,
 		"chain_events":         chainEvents,
 		"admin_audit_log":      auditLog,
-		"updated_at":           time.Now().UTC(),
+		"updated_at":           observed,
 		"read_only":            true,
 	}
 }

@@ -1259,12 +1259,11 @@ func (m *Manager) adminIssueCredits(ctx context.Context, runID, reqID, account s
 	if escrowURL == "" {
 		return nil, errors.New("active profile does not run escrowd")
 	}
+	if isEVM {
+		return nil, errors.New("请由两位管理人分别签署发放提案")
+	}
 	if strings.TrimSpace(account) == "" {
-		if isEVM {
-			account = anvilAliceAddr
-		} else {
-			account = "alice"
-		}
+		account = "alice"
 	}
 	if strings.TrimSpace(reqID) == "" {
 		reqID = "lab-credit-" + randomHexOrPanic(8)
@@ -1309,7 +1308,11 @@ func (m *Manager) adminSetPaused(ctx context.Context, runID string, paused bool)
 	}
 	escrowURL := m.escrowURL
 	adminTok := m.escrowAdminToken
+	evm := profileUsesEVM(m.profile)
 	m.mu.RUnlock()
+	if evm {
+		return nil, errors.New("请由两位管理人分别签署暂停或恢复提案")
+	}
 	if escrowURL == "" {
 		return nil, errors.New("active profile does not run escrowd")
 	}
@@ -2324,9 +2327,9 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 		}
 		if err == nil {
 			record("T10-EVM", "On-chain Treasury conservation invariant", "evm-local", nil,
-				fmt.Sprintf("deposited=%d accounts=%d reserve=%d locked=%d relays=%d conserved=true",
+				fmt.Sprintf("deposited=%d accounts=%d reserve=%d locked=%d relays=%d staked=%d conserved=true",
 					st.Conservation.TotalDeposited, st.Conservation.AccountsTotal, st.Conservation.IssuerReserve,
-					st.Conservation.GrantLockedTotal, st.Conservation.RelayBalanceTotal), tCons)
+					st.Conservation.GrantLockedTotal, st.Conservation.RelayBalanceTotal, st.Conservation.Staked), tCons)
 		} else {
 			record("T10-EVM", "On-chain Treasury conservation invariant", "evm-local", err, "", tCons)
 		}
@@ -2340,7 +2343,7 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 				record("T1", "Local Anvil verification", cat, errors.New("Anvil 31337 / manifest not verified"), "", t1)
 				break
 			}
-			record("T1", "Local Anvil 31337 + DVPNVoucherTreasury verification", cat, err,
+			record("T1", "Local Anvil 31337 + LabTreasury v2 verification", cat, err,
 				fmt.Sprintf("chain_id=%d contract=%s block=%d", evmInfo.ChainID, evmInfo.ContractAddress, evmInfo.DeployBlock), t1)
 		}
 
@@ -2420,7 +2423,7 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 		if err == nil {
 			err = m.clientDisconnect(ctx, rd.RunID)
 		}
-		if !record("T5", "Client and 3 selected relays (of 5 pool): bidirectional increments and disconnect", cat, err, fmt.Sprintf("selected=%v unselected=%v client_fwd=%d B client_rev=%d B", activeRelays, unselectedRelays, after.client.fb-before.client.fb, after.client.rb-before.client.rb), t5) {
+		if !record("T5", "Client and 3 selected relays: bidirectional increments and disconnect", cat, err, fmt.Sprintf("selected=%v unselected=%v client_fwd=%d B client_rev=%d B", activeRelays, unselectedRelays, after.client.fb-before.client.fb, after.client.rb-before.client.rb), t5) {
 			break
 		}
 		var renewals onioncircuit.StreamStats
@@ -2476,7 +2479,7 @@ func (m *Manager) RunScenario(ctx context.Context, runID, scenarioName string) (
 					}
 				}
 			}
-			if !record("T9", "Reconciled journal, five paid directions and dual-signed WAL", cat, err, fmt.Sprintf("confirmed=%d renewed_grants=%d pending=0", len(grants), stats.Renewals), t9) {
+			if !record("T9", fmt.Sprintf("Reconciled journal, %d paid directions and dual-signed WAL", cfg.minVouchers()), cat, err, fmt.Sprintf("confirmed=%d renewed_grants=%d pending=0", len(grants), stats.Renewals), t9) {
 				break
 			}
 			rep.Summary["network"] = stats
@@ -2558,9 +2561,8 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 	rep := m.lastReport
 	escrowStatus := m.cachedEscrowStatus
 	if escrowStatus != nil {
-		// Sanitize per-account and per-relay balance maps out of LabStatusView so
-		// Lab Console strictly observes aggregate conservation & keysets, never
-		// individual buyer/refund accounts or per-relay balances.
+		// The pool publishes only public operator balances. Do not expose
+		// wallet or unrelated account maps from the service here.
 		cp := *escrowStatus
 		cp.AccountBalances = nil
 		cp.RelayBalances = nil
@@ -2601,17 +2603,18 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 		"escrow_status":     escrowStatus,
 		"escrow_reachable":  escrowReachable,
 		"accounts":          labAccounts,
-		"relay_ids":         relayIDs, "pool": pool,
-		"has_report":       rep != nil,
-		"auto_settle":      autoSettle,
-		"pay_exit_forward": transfer.PayExitForward,
-		"min_vouchers":     transfer.minVouchers(),
-		"transfer":         transfer,
-		"background":       settler.snapshot(),
-		"scenario_ready":   fresh && state == runtimeview.ProcessRunning,
-		"report_passed":    rep != nil && rep.Passed,
-		"bus_stats":        m.bus.Stats(),
-		"perf_metrics":     m.perf.Snapshot(),
+		"relay_ids":         relayIDs,
+		"pool":              pool,
+		"has_report":        rep != nil,
+		"auto_settle":       autoSettle,
+		"pay_exit_forward":  transfer.PayExitForward,
+		"min_vouchers":      transfer.minVouchers(),
+		"transfer":          transfer,
+		"background":        settler.snapshot(),
+		"scenario_ready":    fresh && state == runtimeview.ProcessRunning,
+		"report_passed":     rep != nil && rep.Passed,
+		"bus_stats":         m.bus.Stats(),
+		"perf_metrics":      m.perf.Snapshot(),
 		"profiles": []map[string]any{
 			{"id": ProfileComponent, "label": "Component Tests (Go -race)", "ready": true, "needs_tun": false, "needs_evm": false},
 			{"id": ProfileEVMLocal, "label": "EVM Local (Anvil 31337 + Treasury)", "ready": true, "needs_tun": false, "needs_evm": true},

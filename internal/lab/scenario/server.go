@@ -114,6 +114,7 @@ func (s *Server) registerRoutes() {
 
 	// Independent Read-Only Auditor UI API (strictly auth.ScopeAuditor, ZERO write endpoints!).
 	s.mux.HandleFunc("/api/auditor/session", s.requireRole(auth.ScopeAuditor, false, s.handleSessionInfo))
+	s.mux.HandleFunc("/api/auditor/chain", s.requireRole(auth.ScopeAuditor, false, s.handleChain))
 	s.mux.HandleFunc("/api/auditor/state", s.requireRole(auth.ScopeAuditor, false, s.handleAuditorState))
 	s.mux.HandleFunc("/api/auditor/events", s.requireRole(auth.ScopeAuditor, false, s.handleRoleEvents))
 
@@ -247,6 +248,17 @@ func (s *Server) handleAuditorAsset(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/auditor/")
 	if rel == "" || rel == "index.html" {
 		s.handleAuditorPage(w, r)
+		return
+	}
+	if rel == "chain" {
+		if !s.mgr.Auth().StrictAuth() {
+			_ = s.mgr.Auth().IssueRoleCookie(w, auth.ScopeAuditor)
+		}
+		serveEmbedFile(w, "auditor/chain.html", "text/html; charset=utf-8")
+		return
+	}
+	if rel == "chain.js" {
+		serveEmbedFile(w, "auditor/chain.js", "application/javascript")
 		return
 	}
 	if rel == "auditor.js" {

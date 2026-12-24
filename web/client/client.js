@@ -190,7 +190,7 @@
     }
 
     // Relay pool strip
-    const hops = c.hops || [];
+    const hops = cState === "ESTABLISHED" && pState === "RUNNING" ? (c.hops || []) : [];
     const pool = data.relay_pool || [];
     const selectedByAddr = {};
     hops.forEach((h) => { selectedByAddr[h.addr] = h; });
@@ -310,6 +310,13 @@
       document.getElementById("btn-" + id).disabled = busy || !runRunning || !hasEscrow || inUse;
     }
 
+    setTextIfChanged("wallet-mode", activeUser.external ? "用户独立签名" : "演示账户");
+    setTextIfChanged("btn-buy-vouchers", activeUser.external ? "生成购券命令" : "购买盲券");
+    setTextIfChanged("btn-claim-refund", activeUser.external ? "生成退款命令" : "领取过期退款");
+    if (!activeUser.external) {
+      document.getElementById("wallet-command").hidden = true;
+      document.getElementById("refund-command").hidden = true;
+    }
     // Wallet summary
     setTextIfChanged("w-updated", U.fmtTime(w.updated_at));
     setTextIfChanged("w-account", w.account || "-");
@@ -520,6 +527,12 @@
       const source = document.getElementById("sel-buy-source").value || "buyer";
       const uid = (lastData && lastData.active_user && lastData.active_user.id) || "alice";
       const rid = U.getActiveRunID();
+      if (lastData?.active_user?.external) {
+        const el = document.getElementById("wallet-command");
+        el.textContent = '在钱包终端执行，重试时沿用同一编号。\n"$RUN/bin/dvpnctl" buy -run "$RUN" -dir "$WALLET" -source ' + source + " -count " + count + " -id " + U.newRequestID("buy");
+        el.hidden = false;
+        return;
+      }
       const key = "dvpn-buy-" + rid + "-" + uid + "-" + source + "-" + count;
       try {
         const requestID = sessionStorage.getItem(key) || U.newRequestID("buy");
@@ -603,6 +616,12 @@
     };
 
     document.getElementById("btn-claim-refund").onclick = async () => {
+      if (lastData?.active_user?.external) {
+        const el = document.getElementById("refund-command");
+        el.textContent = '链可用且已过宽限期即可领取。\ngo run ./cmd/dvpnctl refund -dir "$WALLET"';
+        el.hidden = false;
+        return;
+      }
       try {
         const res = await U.apiPost("/api/client/refunds/claim", { run_id: U.getActiveRunID() });
         const skipped = res.skipped_reasons || [];

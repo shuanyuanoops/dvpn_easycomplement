@@ -110,7 +110,7 @@
     <div class="grid-2">
       <section id="sec-wallet" class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">盲券钱包</h2>
+          <h2 class="panel-title">盲券钱包</h2><span id="wallet-mode" class="pill info"></span>
           <span id="w-updated" class="panel-meta">-</span>
         </div>
         <div class="panel-body">
@@ -142,7 +142,7 @@
             </select>
             <button id="btn-buy-vouchers" type="button" class="primary">购买盲券</button>
           </div>
-          <div id="w-buy-hint" class="muted" style="font-size:12px;"></div>
+          <div id="wallet-command" class="operator-command" hidden></div><div id="w-buy-hint" class="muted" style="font-size:12px;"></div>
         </div>
       </section>
 
@@ -171,6 +171,7 @@
             <button id="btn-claim-refund" type="button" class="primary">领取过期退款</button>
             <span id="ref-summary" class="muted" style="font-size:12px;"></span>
           </div>
+          <div id="refund-command" class="operator-command" hidden></div>
         </div>
       </section>
     </div>

@@ -38,16 +38,16 @@
 
   function render(data) {
     U.setActiveRunID(data.run_id || "");
-    setTextIfChanged("a-run-badge", data.run_id ? "运行中" : "未启动");
-    setTextIfChanged("a-source-badge", data.verify_source === "evm-direct-rpc" ? "链上直查 (RPC)" : "只读账本");
+    setTextIfChanged("a-run-badge", data.run_state === "RUNNING" ? "运行中" : data.run_id ? "非运行中" : "未启动");
+    setTextIfChanged("a-source-badge", ({ "evm-direct-rpc":"RPC 快照", "evm-stale":"RPC 缓存 · 已停止更新", "local-escrow-readonly":"本地账本", "escrow-cache":"服务缓存" })[data.verify_source] || "待核验");
     setTextIfChanged("a-block-badge", data.latest_block ? ("块 #" + data.latest_block) : "-");
     setTextIfChanged("a-updated", U.fmtTime(data.updated_at));
 
     const ov = document.getElementById("a-overall-pill");
     if (ov) {
       const m = {
-        OK: ["ok", "✓ 全网一致"],
-        ALERT_WARN: ["warn", "⚠ 有管理操作提醒"],
+        OK: ["ok", "✓ 本次核对正常"],
+        ALERT_WARN: ["warn", "⚠ 有核对提醒"],
         ALERT_ERR: ["err", "✗ 发现账目异常"],
         WAITING: ["", "待启动"],
         STOPPED: ["", "已停止"],
@@ -80,6 +80,8 @@
     const c = data.conservation || {};
     const total = Number(c.total_deposited || 0);
     const pct = (v) => total > 0 ? Math.max(0, Math.min(100, (Number(v || 0) / total) * 100)).toFixed(2) + "%" : "0%";
+    setTextIfChanged("a-stake", U.fmtCredits(c.staked || 0));
+    document.getElementById("a-seg-stake").style.width = pct(c.staked);
     document.getElementById("a-seg-acct").style.width = pct(c.accounts_total);
     document.getElementById("a-seg-res").style.width = pct(c.issuer_reserve);
     document.getElementById("a-seg-lock").style.width = pct(c.grant_locked_total);
@@ -97,7 +99,7 @@
     } else {
       setTextIfChanged("a-cons-ok", "-");
       setTextIfChanged("a-supply", "-");
-      ["a-acct", "a-res", "a-lock", "a-relays"].forEach((id) => setTextIfChanged(id, "-"));
+      ["a-stake", "a-acct", "a-res", "a-lock", "a-relays"].forEach((id) => setTextIfChanged(id, "-"));
     }
 
     const extra = Number(data.extra_minted || 0);
@@ -170,7 +172,7 @@
               : '<span class="pill info">账本</span>';
             return (
               "<tr>" +
-              '<td class="mono">#' + U.esc(e.block) + "</td>" +
+              '<td class="mono"><a href="/auditor/chain?q=' + encodeURIComponent(e.tx_hash) + '" target="_blank" rel="noopener">#' + U.esc(e.block) + ' ↗</a></td>'  +
               "<td>" + catPill + "</td>" +
               '<td class="mono">' + U.esc(e.event) + "</td>" +
               "<td>" + U.esc(e.summary) + "</td>" +

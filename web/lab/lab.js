@@ -67,10 +67,62 @@
   function updateConservationBar(c) {
     const total = Number(c.total_deposited || 0);
     const pct = (v) => total > 0 ? Math.max(0, Math.min(100, (Number(v || 0) / total) * 100)).toFixed(2) + "%" : "0%";
+    document.getElementById("seg-stake").style.width = pct(c.staked);
     document.getElementById("seg-acct").style.width = pct(c.accounts_total);
     document.getElementById("seg-res").style.width = pct(c.issuer_reserve);
     document.getElementById("seg-lock").style.width = pct(c.grant_locked_total);
     document.getElementById("seg-relay").style.width = pct(c.relay_balance_total);
+  }
+
+  function renderPool(st) {
+    const evm = !!st.evm?.enabled;
+    const p = st.pool || {};
+    const stale = st.state !== "RUNNING" || p.error || !p.observed || Date.now() - Date.parse(p.observed) > 12000;
+    const proposal = document.getElementById("gov-action");
+    if (stale || proposal.dataset.generation !== st.run_id + "/" + p.nonce) proposal.hidden = true;
+    document.getElementById("legacy-keys").hidden = evm;
+    setTextIfChanged("btn-issue-credit", evm ? "生成发放提案" : "发放积分");
+    setTextIfChanged("gov-note", evm ? "管理需 2/3 联签。网页只生成命令，管理人各自核对合约、轮次和参数后签名。" : "");
+    const panel = document.getElementById("sec-pool");
+    panel.hidden = st.profile !== "scheme-a-evm-local";
+    if (!evm) return;
+    if (stale) {
+      document.getElementById("btn-issue-credit").disabled = true;
+      document.getElementById("btn-toggle-pause").disabled = true;
+    }
+    if (panel.hidden) return;
+    const rows = p.rows || [];
+    const count = rows.filter(r => r.eligible).length;
+    setTextIfChanged("pool-health", stale ? p.error || "等待在线核验 · 旧数据仅供参考" :
+      (p.paused ? "已暂停新授权" : count + "/" + rows.length + " 可选") + " · 目录 #" + p.epoch + " · 验证服务 " + p.reviewers + "/3 可达 · " + U.fmtTime(p.observed));
+    const html = rows.map(r => {
+      const release = r.exiting && r.stake ? '<div class="muted">解锁需晚于 ' + U.esc(new Date(r.release * 1000).toLocaleString()) + '</div>' : "";
+      const name = !r.external || r.eligible || r.exiting ? '<a href="/relay/' + encodeURIComponent(r.id) + '" target="_blank" rel="noopener">' + U.esc(r.id) + '</a>' : U.esc(r.id);
+      return '<tr><td>' + name + (r.external ? ' <span class="pill info">独立</span>' : "") +
+        '</td><td class="mono">' + U.esc(r.owner) + '</td><td>' + U.fmtNum(r.stake) +
+        '</td><td><span class="pill ' + (stale ? "" : r.eligible && !p.paused ? "ok" : "warn") + '">' +
+        U.esc(stale ? "待核验" : p.paused && r.eligible ? "暂停接入" : r.state) + '</span>' + release + '</td><td>' + U.fmtNum(r.balance) + '</td></tr>';
+    }).join("") || '<tr><td colspan="5">等待登记信息</td></tr>';
+    const tbody = document.getElementById("pool-rows");
+    if (tbody.innerHTML !== html) tbody.innerHTML = html;
+    setTextIfChanged("join-guide", [
+      "RUN='" + String(st.run_dir || "").replaceAll("'", "'\\''") + "'",
+      'NODE=$(mktemp -d)/relay-6',
+      'relay6() { "$RUN/bin/dvpnctl" relay -run "$RUN" -dir "$NODE" -id relay-6 -action "$@"; }',
+      'relay6 init', 'relay6 register',
+      '# 在下方指定登记账户，发放 2000 μCR，等两位管理人签署后再继续。',
+      'relay6 stake -amount 2000', 'relay6 serve'
+    ].join("\n"));
+  }
+
+  function propose(action) {
+    const p = lastStatus.pool;
+    if (!p || p.error || lastStatus.state !== "RUNNING") return;
+    const el = document.getElementById("gov-action");
+    el.textContent = '等待两名管理人在各自终端执行。RUN 指向本次运行目录，OWNER_KEY 指向各自的密钥文件。\n' +
+      '"$RUN/bin/dvpnctl" vote -run "$RUN" -key "$OWNER_KEY" -nonce ' + p.nonce + ' -action ' + action;
+    el.dataset.generation = lastStatus.run_id + "/" + p.nonce;
+    el.hidden = false;
   }
 
   function renderStatus(st) {
@@ -122,6 +174,7 @@
     }
 
     setBusy(busy);
+    renderPool(st);
 
     const procs = st.processes || [];
     const runningCount = procs.filter((p) => p.state === "RUNNING").length;
@@ -175,7 +228,7 @@
     if (!escSt) {
       consBanner.innerHTML = '<span class="muted">未启动</span>';
       updateConservationBar({});
-      ["c-deposited", "c-accounts", "c-reserve", "c-locked", "c-relays"].forEach((id) => setTextIfChanged(id, "-"));
+      ["c-stake", "c-deposited", "c-accounts", "c-reserve", "c-locked", "c-relays"].forEach((id) => setTextIfChanged(id, "-"));
       if (lastKeysetsSig !== "EMPTY") {
         lastKeysetsSig = "EMPTY";
         ksBody.innerHTML = '<tr><td colspan="5" class="muted">无</td></tr>';
@@ -187,12 +240,13 @@
         U.statePill(c.conserved ? "TRUE" : "FALSE") + " " +
         U.statePill(escSt.paused ? "PAUSED" : "ACTIVE") +
         (isStale ? ' <span class="pill warn">缓存</span>' : "");
+      setTextIfChanged("c-stake", U.fmtCredits(c.staked ?? 0));
       setTextIfChanged("c-deposited", U.fmtCredits(c.total_deposited ?? 0));
       setTextIfChanged("c-accounts", U.fmtCredits(c.accounts_total ?? 0));
       setTextIfChanged("c-reserve", U.fmtCredits(c.issuer_reserve ?? 0));
       setTextIfChanged("c-locked", U.fmtCredits(c.grant_locked_total ?? 0));
       setTextIfChanged("c-relays", U.fmtCredits(c.relay_balance_total ?? 0));
-      setTextIfChanged("btn-toggle-pause", escSt.paused ? "恢复账本" : "暂停账本");
+      setTextIfChanged("btn-toggle-pause", st.evm?.enabled ? (escSt.paused ? "生成恢复提案" : "生成暂停提案") : escSt.paused ? "恢复账本" : "暂停账本");
 
       const kss = escSt.key_sets || [];
       const ksSig = JSON.stringify(kss);
@@ -390,7 +444,12 @@
       const manualAcct = document.getElementById("inp-credit-acct").value.trim();
       const selEl = document.getElementById("sel-credit-user");
       const acct = manualAcct || (selEl ? selEl.value.trim() : "");
-      const amt = parseInt(document.getElementById("inp-credit-amt").value, 10) || 600000;
+      const amt = Number(document.getElementById("inp-credit-amt").value);
+      if (!Number.isSafeInteger(amt) || amt < 1) return U.showToast("请输入正整数积分", "err");
+      if (lastStatus.evm?.enabled) {
+        if (!/^0x[0-9a-fA-F]{40}$/.test(acct)) return U.showToast("请填写完整登记账户地址", "err");
+        return propose("credit -to " + acct + " -amount " + amt);
+      }
       const key = document.getElementById("inp-credit-key").value.trim() || U.newRequestID("lab-credit");
       document.getElementById("inp-credit-key").value = key;
       setBusy(true);
@@ -415,6 +474,7 @@
       if (!rid || busy) return;
       U.dismissErrorBox("lab-error-box", errState);
       const currentlyPaused = !!(lastStatus && lastStatus.escrow_status && lastStatus.escrow_status.paused);
+      if (lastStatus.evm?.enabled) return propose(currentlyPaused ? "resume" : "pause");
       setBusy(true);
       try {
         await U.apiPost("/api/lab/runs/" + encodeURIComponent(rid) + "/admin/pause", { paused: !currentlyPaused });
