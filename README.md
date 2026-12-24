@@ -6,11 +6,13 @@
 
 | 入口 | 数据面 | 记账与证据 |
 | --- | --- | --- |
-| `scripts/run_lab_e2e.sh --profile scheme-a-evm-local` | Client TUN → TLS 1.3/ECH/pin → matrixgate → UDP 三跳逐层洋葱 → Exit TUN → 本地 HTTP | Go VVA 验证盲券、授权和收据。回环 Anvil 31337 上的 Treasury 保存积分、出资、累计结算与退款状态 |
+| `scripts/run_lab_e2e.sh --profile scheme-a-evm-local` | Client TUN → TLS 1.3/ECH/pin → matrixgate → UDP 三跳逐层洋葱 → Exit TUN → 本地 HTTP / HTTPS | 回环 Anvil 31337 的 `LabTreasury` 记录虚拟积分、质押、授权、累计结算和退款。管理和服务验证各需独立的 2/3 同意 |
 | `scripts/run_lab_e2e.sh --profile scheme-a-local` | 同一套 Lab 和三跳 TUN | Go JSON Escrow 持久化虚拟积分，适合无 Foundry 的对照 |
 | `scripts/run_matrix_dist.sh` | 旧矩阵按位置转发，仅出口解密 payload | L1 批量收据、抽样、Manifest、chaind。下文矩阵阶段的约束仅适用于这条路线 |
 
-Lab 只用于单机课程实验。合约依赖 Go 验签和获授权的 VVA，不能独立证明用户收到了正文。收据按链路计量，不能证明公网交付、匿名性或真实资产安全。
+Lab 只用于本机课程实验。默认演示账户由 Lab 代签。用户可以独立生成钱包，管理人与验证者也可只提供公开地址。盲签发行仍由单一服务完成。收据按链路计量，无法证明实体网络交付或匿名性。
+
+**期末演示入口**　[第六节点、联签、自持钱包与停服退款](docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md) · [信任边界](docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md) · [实验报告](docs/EXPERIMENT_REPORT_DRAFT.md) · [一次隔离验收的公开读数](docs/evidence/open-lab-anvil-20261224.json)
 
 ## Scheme A 三跳 Lab
 
@@ -18,22 +20,28 @@ Lab 只用于单机课程实验。合约依赖 Go 验签和获授权的 VVA，�
 
 ```bash
 export DVPN_LAB_ROOT="$(mktemp -d /tmp/dv.XXXXXX)"
+# 另起独立 Anvil 和 Lab，一次验证第六节点、外部持钥、故障门槛、停服退款与查链
+python3 scripts/verify_open_lab.py --evidence "$DVPN_LAB_ROOT/open.json"
+
+# 五台预设节点保持在线，原通道内加入第六节点，再正常重连与退出
+python3 scripts/verify_open_lab.py --live-pool
+
 # 每次独立验收，结束后保留该次 report.json
 bash scripts/run_lab_e2e.sh --profile scheme-a-evm-local --run-once
 bash scripts/run_lab_e2e.sh --profile scheme-a-local --run-once
 
-# 单独开一场交互演示，按终端给出的地址打开总控台、独立监督方、Alice、Bob 和 5 个中继节点页面（5 选 3 跨自治域选路）
+# 单独开一场交互演示，按终端给出的地址打开网页
 bash scripts/run_lab_e2e.sh --no-autostart
 # 或直接命令行自动建好本地链并连上三跳
 bash scripts/run_lab_e2e.sh --profile scheme-a-evm-local --auto-buy 10 --auto-connect
 ```
 
-> 最新交接、详细演示流程与逐笔对账表见 [本地演示交接文档](docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md)，课程实验报告初稿见 [实验报告初稿](docs/EXPERIMENT_REPORT_DRAFT.md)。
+1. **网页交互**。选择「本地链 + 三跳」，点「启动环境」。初始池有五个单机进程和模拟 AS 标签。后续建连会重新检查链上登记、至少 1,000 μCR 的质押、退出状态和 UDP 在线应答，再签发目录并选三跳。第六节点的命令在总控台候选池下方。进入候选池不保证入选。
+2. **Alice 与 Bob**。网页默认选择 24 小时授权、自动结算、每券 100,000 μCR、每份授权 96,000 B 和出口上行回包联动。首次建连用 6 张券。可在 `/client` 发 HTTPS 或 HTTP 消息，在 `/dest` 查看。想演示近期到期退款，在启动前把授权改为 30 秒。
+3. **账目**。总控台使用服务快照，发放或暂停按钮只生成管理提案。`/auditor` 将最近一次 RPC 快照和本地双签记录对账。`/auditor/chain` 按完整哈希或块号直接读链。虚拟积分总发行等于账户余额、盲券储备、授权锁仓、节点待提收益和质押之和。停服后仍要读链或退款，需提前启动独立的本机 Anvil，操作见交接文档。
+4. **命令行对照**。`--auto-buy 10 --auto-connect` 保留 5 券建连、9,600 B 授权和手动结算。发送 6,400 B 后可在各入选节点结算、重放。重连时可另开一场用 `--seed-alice 1200000 --auto-buy 20 --auto-connect`。短探测也可能续期。完整自动验收用未使用的演示账户，另起运行可保留原演示。
 
-1. **推荐网页交互演示（`--no-autostart`）**：总控台默认启用 **24 小时不过期授权**（测退款可在高级设置改 `30 秒`）、**节点自动结算**、**出口上行回包联动公平计费（6 券，三跳收益相等）** 及 `100 KB / 券` 档位。建链从 **5 个跨自治域候选节点（`relay-1..5`，`AS1–AS5`）** 匿名抽取 3 跳，未入选 2 节点全程 0 流量；Alice（`/client`）与 Bob（`/dest`）以**对端实时对话窗口**交互，可随时按次切换 **HTTPS (TLS 1.3)** 与 **HTTP (明文)** 并在中继节点页观测密文；新增零特权只读 **独立监督方（`/auditor`）** 直接查链上合约守恒与公开事件，实时监督总控台增发/暂停行为并核对 5 节点账实一致。
-2. **命令行默认 demo / 手动结算对照**：命令行直接带 `--auto-buy 10 --auto-connect`（不加 `--mode`）保持经典 9600 B 授权与手动结算行为；发送 **6400 B** 可看首包与读完 **6434 B** 正文耗时，并在已入选的 3 个 Relay 页结算与验证幂等重放（新增 0）。显式断开后再购券、切用户、恢复日志或退款；退款严格超过到期加宽限期后进入独立退款账户。
-3. 要展示重连，另开一次运行，显式设置 `--seed-alice 1200000 --auto-buy 20 --auto-connect`，先发 256 B，再断开、重新洗牌、探测。即使短探测也可能续期，重连至少要留 5 张可用券，每次会从 5 个候选节点中重新抽取 3 跳。完整验收仅限未使用的运行，可另开终端执行上面的 `--run-once`，原演示不会被重置。
-4. 报告核对本轮 3 个入选节点的双向增量与 2 个未入选节点的零流量隔离、收据日志、付款重放、退款收款方及守恒。审查未通过时只返回安全摘要。运行目录内另有私有钱包、令牌及日志，请勿分享整个目录。需要自定义构建位置时，将 `FOUNDRY_OUT` 与 `FOUNDRY_CACHE_PATH` 设为独占目录中的绝对路径。
+运行目录含令牌、支付凭据和盲券，勿分享整个目录。自持模式另行保管钱包目录。并行构建时可将 `FOUNDRY_OUT` 与 `FOUNDRY_CACHE_PATH` 设为独占目录中的绝对路径。
 
 ### 持续传输与在线付款
 
@@ -184,12 +192,12 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 
 文档入口：
 - [AGENTS.md](AGENTS.md)：仓库约束与工程导航。
-- [docs/STAGE4B_STAGE5_HANDOFF.md](docs/STAGE4B_STAGE5_HANDOFF.md)：当前最新阶段状态、术语与下一步工作。
+- [docs/STAGE4B_STAGE5_HANDOFF.md](docs/STAGE4B_STAGE5_HANDOFF.md)：旧矩阵路径的阶段状态、术语与下一步工作。
 - [docs/STAGE4A_R_EVIDENCE_PROVENANCE.md](docs/STAGE4A_R_EVIDENCE_PROVENANCE.md)：Stage 4A-R 实现记录。
 - [docs/STAGE4_SETTLEMENT_LINK_SCOPE.md](docs/STAGE4_SETTLEMENT_LINK_SCOPE.md)：Stage 4A 实现记录。
 - [docs/STAGE3_SETTLEMENT_ALIGNMENT_DESIGN.md](docs/STAGE3_SETTLEMENT_ALIGNMENT_DESIGN.md)、[docs/STAGE2_QUOTA_DESIGN.md](docs/STAGE2_QUOTA_DESIGN.md)：早期阶段设计/实现记录。
 - [docs/AUDIT_INVENTORY.md](docs/AUDIT_INVENTORY.md)：2026-12-13 历史盘点快照，不能单独作为当前状态。
-- [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/GPT1.md](docs/GPT1.md)、[docs/GPT2.md](docs/GPT2.md)、[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)：较早讨论交接/审查/优化快照。
+- [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)：较早讨论交接/审查/优化快照。
 - [docs/GPT.md](docs/GPT.md)：Lab/UI/E2E 性能与安全审查、修复落地与实测验收记录（2026-12-19）。
 - [docs/增强.md](docs/增强.md)：身份与问责设计草案，未整体实现。
 - [docs/vpn_basics.md](docs/vpn_basics.md)、[docs/part3.md](docs/part3.md)：通用 VPN 与密码学/矩阵学习笔记，不是项目状态文档。

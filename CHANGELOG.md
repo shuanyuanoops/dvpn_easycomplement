@@ -1,6 +1,12 @@
 ## [Unreleased] - 2026-12-24
 
-### Added
+### Local course Lab v2
+- The Anvil profiles now deploy `LabTreasury` on 31337. Two fixed, disjoint groups govern changes and sign independently checked service actions. Both thresholds are two of three. Blind issuance remains single-service.
+- Independent relay processes register their own descriptors, post test credits, answer live probes and enter later signed directories. Exiting blocks new grants while preserving prior settlement deadlines.
+- Added optional self-held purchase and refund keys, direct post-grace claims and a standalone RPC explorer. The local Go ledger keeps its existing rules.
+- [Reproduction and limitations](docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md) cover the default hosted demo and external signers.
+
+### Earlier Lab changes at f8ca2af
 - **Independent Read-Only Auditor role & UI (`/auditor`, `auth.ScopeAuditor`)**:
   added zero-privilege read-only oversight (`internal/escrow/evm_audit.go`,
   `internal/lab/scenario/auditor.go`, `web/auditor/*`) that queries
