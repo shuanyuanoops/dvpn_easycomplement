@@ -120,7 +120,7 @@ func (m *Manager) AuditorStateView(_ context.Context) map[string]any {
 	overpaidCount := 0
 	unsettledCount := 0
 
-	for _, rid := range DefaultRelayIDs {
+	for _, rid := range poolIDs(m.relayIdentities) {
 		ident := m.relayIdentities[rid]
 		rs := m.relaySnaps[rid]
 		bal := m.cachedRelayBals[rid]

@@ -358,3 +358,13 @@ func isLoopbackHost(host string) bool {
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
 }
+
+// AddRelay creates a separate cookie scope for a vetted local relay.
+func (m *Manager) AddRelay(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.byScope[RelayScope(id)]; ok {
+		return nil
+	}
+	return m.addRole(RelayScope(id), "dvpn_relay_"+strings.ReplaceAll(id, "-", "_")+"_session", "/api/relay/"+id)
+}

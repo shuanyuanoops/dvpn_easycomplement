@@ -287,7 +287,7 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		// voucher on downCircID and confirm downstream installation BEFORE
 		// switching SenderMeter or acknowledging to Client (D-2).
 		if st.hop >= privroute.HopExit || !downReady || downAddr == nil ||
-			r.Meter.Directory == nil || r.Meter.EscrowRedeemer == nil ||
+			st.directory == nil || r.Meter.EscrowRedeemer == nil ||
 			len(plain) < 2+blindvoucher.OrderBinarySize {
 			r.Stats.DroppedAuth.Add(1)
 			return
@@ -298,7 +298,7 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 			r.Stats.DroppedAuth.Add(1)
 			return
 		}
-		desc, found := r.Meter.Directory.Lookup(st.nextPub)
+		desc, found := st.directory.Lookup(st.nextPub)
 		if !found || len(desc.ReceiptPub) != ed25519.PublicKeySize {
 			r.Stats.DroppedAuth.Add(1)
 			return

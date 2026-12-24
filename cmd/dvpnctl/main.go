@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"dvpn-sim/internal/escrow"
+	"dvpn-sim/internal/lab/scenario"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -57,6 +58,8 @@ func run() error {
 		return err
 	}
 	switch op {
+	case "relay":
+		return scenario.Operator(ctx, chain, *root, *id, *dir, *action, *amount)
 	case "review", "vote":
 		k, err := escrow.LoadLabKey(*key)
 		if err != nil {

@@ -99,7 +99,7 @@ func selectedRelayIDs(hops []runtimeview.HopSummary, idents map[string]DPRelayId
 			active = append(active, rid)
 		}
 	}
-	for _, id := range DefaultRelayIDs {
+	for _, id := range poolIDs(idents) {
 		if !selectedSet[id] {
 			unselected = append(unselected, id)
 		}
@@ -115,7 +115,7 @@ func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline, activeID
 	defer timer.Stop()
 	for {
 		b := m.counters()
-		if prev == nil && b.circ != "" && len(b.relays) == len(DefaultRelayIDs) {
+		if prev == nil && b.circ != "" && len(b.relays) >= 3 {
 			return b, nil
 		}
 		if prev != nil {

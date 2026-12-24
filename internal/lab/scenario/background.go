@@ -204,7 +204,7 @@ func (m *Manager) payPass(ctx context.Context, s *backgroundSettlement, final bo
 	rd, ids, url := m.runDir, m.relayIdentities, m.escrowURL
 	m.mu.RUnlock()
 	var failure error
-	for _, id := range DefaultRelayIDs {
+	for _, id := range poolIDs(ids) {
 		if err := s.scan(id, filepath.Join(rd.RelayDir(id), "receipts.wal.jsonl"), ids[id].ReceiptPubHex); err != nil {
 			failure = errUnverified
 		}

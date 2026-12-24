@@ -310,6 +310,19 @@ func onionRelayCmd(args []string) {
 		// Hydrate previously archived dual-signed receipts from the WAL on startup
 		// so a relay restart never wipes receipts.json on SIGUSR1 or shutdown.
 		node.InitReceiptWAL()
+		if *labExit {
+			node.LoadDirectory = func() (*privroute.RelayDirectory, error) {
+				raw, err := os.ReadFile(*dirPath)
+				if err != nil {
+					return nil, err
+				}
+				var d privroute.RelayDirectory
+				if err = json.Unmarshal(raw, &d); err != nil {
+					return nil, err
+				}
+				return &d, d.Verify(threshold.NewSuite(), pubDKG, time.Now().UTC())
+			}
+		}
 	}
 	node.OnCircuitClosed = func(cid onioncircuit.CircID) {
 		ipToCircMu.Lock()
@@ -357,15 +370,15 @@ func onionRelayCmd(args []string) {
 				obsFrames = make([]runtimeview.ObservedFrameSummary, 0, len(rawObs))
 				for _, f := range rawObs {
 					obsFrames = append(obsFrames, runtimeview.ObservedFrameSummary{
-						Seq:          f.Seq,
-						Timestamp:    f.Timestamp,
-						Direction:    f.Direction,
-						HopRole:      f.HopRole,
-						WireBytes:    f.WireBytes,
-						InCircID:     f.InCircID,
-						OutCircID:    f.OutCircID,
-						InCipherHex:  f.InCipherHex,
-						OutCipherHex: f.OutCipherHex,
+						Seq:              f.Seq,
+						Timestamp:        f.Timestamp,
+						Direction:        f.Direction,
+						HopRole:          f.HopRole,
+						WireBytes:        f.WireBytes,
+						InCircID:         f.InCircID,
+						OutCircID:        f.OutCircID,
+						InCipherHex:      f.InCipherHex,
+						OutCipherHex:     f.OutCipherHex,
 						ASCIIPreview:     f.ASCIIPreview,
 						EntropyBits:      f.EntropyBits,
 						ExitBoundary:     f.ExitBoundary,

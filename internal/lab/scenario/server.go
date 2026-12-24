@@ -277,7 +277,7 @@ func (s *Server) handleRelayRoute(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/relay/relay-1", http.StatusFound)
 		return
 	}
-	if !isKnownRelay(relayID) {
+	if !s.mgr.knownRelay(relayID) {
 		http.NotFound(w, r)
 		return
 	}
@@ -792,7 +792,7 @@ func (s *Server) handleRelayAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	relayID := parts[0]
 	action := parts[1]
-	if !isKnownRelay(relayID) {
+	if !s.mgr.knownRelay(relayID) {
 		writeAPIError(w, http.StatusNotFound, "unknown relay_id")
 		return
 	}

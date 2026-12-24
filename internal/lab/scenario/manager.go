@@ -186,6 +186,8 @@ type Manager struct {
 	// op serializes mutations across all roles. Never held by snapshot readers.
 	op                sync.Mutex
 	sampleMu          sync.Mutex
+	poolMu            sync.Mutex
+	pool              Pool
 	used              bool
 	clientReserved    bool // set before dial, cleared only after a confirmed disconnect
 	reportSecrets     []string
@@ -407,6 +409,7 @@ func (m *Manager) CreateRun(profile, paddingMode string) (*supervisor.RunManifes
 	m.dpClient = nil
 	m.dpReady = false
 	m.relayIdentities = make(map[string]DPRelayIdentity)
+	m.pool = Pool{}
 	m.clientSnap = nil
 	m.relaySnaps = make(map[string]*runtimeview.RelaySnapshot)
 	m.walletLastStatus = ""
@@ -1509,6 +1512,12 @@ func (m *Manager) clientConnect(ctx context.Context, runID string, grantTTLSec i
 	u := m.activeUserLocked()
 	m.mu.RUnlock()
 
+	if profile == ProfileSchemeAEVMLocal {
+		if err := m.refreshPool(ctx, true); err != nil {
+			return nil, err
+		}
+		refresh = true
+	}
 	price := transfer.effectivePrice()
 	maxBytes := uint64(1 << 20)
 	if profile == ProfileSchemeALocal || profile == ProfileSchemeAEVMLocal {
@@ -2022,7 +2031,7 @@ func (m *Manager) relayControl(ctx context.Context, runID, relayID, action strin
 func (m *Manager) relaySettle(ctx context.Context, runID, relayID string) (*SettlementOpResult, error) {
 	m.settleMu.Lock()
 	defer m.settleMu.Unlock()
-	if !isKnownRelay(relayID) {
+	if !m.knownRelay(relayID) {
 		return nil, fmt.Errorf("unknown relay %q", relayID)
 	}
 	m.mu.RLock()
@@ -2149,7 +2158,7 @@ func (m *Manager) relaySettle(ctx context.Context, runID, relayID string) (*Sett
 			sres, serr := cli.SettleReceipt(ctx, r)
 			if serr != nil {
 				m.refreshSlowState(ctx)
-				return nil, fmt.Errorf("escrow settle %s: %w", r.LinkKey(), serr)
+				return nil, fmt.Errorf("escrow settle: %w", serr)
 			}
 			if sres.Idempotent {
 				res.ReceiptsIdempotent++
@@ -2560,6 +2569,8 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 	escrowReachable := m.cachedEscrowReach
 	escrowUpdatedAt := m.cachedEscrowAt
 	labAccounts := m.listLabAccountsLocked()
+	pool := m.pool
+	relayIDs := poolIDs(m.relayIdentities)
 	autoSettle := m.autoSettle
 	m.mu.RUnlock()
 
@@ -2590,17 +2601,17 @@ func (m *Manager) LabStatusView(_ context.Context) map[string]any {
 		"escrow_status":     escrowStatus,
 		"escrow_reachable":  escrowReachable,
 		"accounts":          labAccounts,
-		"relay_ids":         DefaultRelayIDs,
-		"has_report":        rep != nil,
-		"auto_settle":       autoSettle,
-		"pay_exit_forward":  transfer.PayExitForward,
-		"min_vouchers":      transfer.minVouchers(),
-		"transfer":          transfer,
-		"background":        settler.snapshot(),
-		"scenario_ready":    fresh && state == runtimeview.ProcessRunning,
-		"report_passed":     rep != nil && rep.Passed,
-		"bus_stats":         m.bus.Stats(),
-		"perf_metrics":      m.perf.Snapshot(),
+		"relay_ids":         relayIDs, "pool": pool,
+		"has_report":       rep != nil,
+		"auto_settle":      autoSettle,
+		"pay_exit_forward": transfer.PayExitForward,
+		"min_vouchers":     transfer.minVouchers(),
+		"transfer":         transfer,
+		"background":       settler.snapshot(),
+		"scenario_ready":   fresh && state == runtimeview.ProcessRunning,
+		"report_passed":    rep != nil && rep.Passed,
+		"bus_stats":        m.bus.Stats(),
+		"perf_metrics":     m.perf.Snapshot(),
 		"profiles": []map[string]any{
 			{"id": ProfileComponent, "label": "Component Tests (Go -race)", "ready": true, "needs_tun": false, "needs_evm": false},
 			{"id": ProfileEVMLocal, "label": "EVM Local (Anvil 31337 + Treasury)", "ready": true, "needs_tun": false, "needs_evm": true},
@@ -2634,7 +2645,7 @@ func (m *Manager) ClientStateView(_ context.Context) map[string]any {
 	activeUser := m.activeUserLocked()
 	demoUsers := m.listDemoUsersLocked()
 	relayPool := make([]DPRelayIdentity, 0, len(DefaultRelayIDs))
-	for _, rid := range DefaultRelayIDs {
+	for _, rid := range poolIDs(m.relayIdentities) {
 		if ident, ok := m.relayIdentities[rid]; ok {
 			relayPool = append(relayPool, ident)
 		}
@@ -2778,7 +2789,7 @@ func (m *Manager) DestStateView(_ context.Context) map[string]any {
 // from in-memory caches (ZERO disk I/O, ZERO Escrow/RPC calls).
 // Never includes client accounts, wallets, buyer identities, or other relays!
 func (m *Manager) RelayStateView(_ context.Context, relayID string) (map[string]any, error) {
-	if !isKnownRelay(relayID) {
+	if !m.knownRelay(relayID) {
 		return nil, fmt.Errorf("unknown relay %q", relayID)
 	}
 	m.mu.RLock()
@@ -2966,6 +2977,7 @@ func (m *Manager) wakeSampler() {
 func (m *Manager) refreshSlowState(ctx context.Context) {
 	m.sampleMu.Lock()
 	defer m.sampleMu.Unlock()
+	_ = m.refreshPool(ctx, false)
 	m.mu.RLock()
 	escrowURL := m.escrowURL
 	adminTok := m.escrowAdminToken
@@ -3019,7 +3031,7 @@ func (m *Manager) refreshSlowState(ctx context.Context) {
 
 	if profile != ProfileOnionLocal && escrowURL != "" {
 		cli := escrow.NewHTTPClient(escrowURL)
-		for _, rid := range DefaultRelayIDs {
+		for _, rid := range poolIDs(idents) {
 			ident, ok := idents[rid]
 			if !ok || ident.ReceiptPubHex == "" {
 				continue

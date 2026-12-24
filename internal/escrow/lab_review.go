@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"dvpn-sim/internal/blindvoucher"
@@ -149,6 +151,20 @@ func (l *LabChain) ServeReview(key *EVMKey, socket string, index int) error {
 	member, err := decodeWordAddress(raw, 0)
 	if err != nil || member != key.Address() {
 		return errors.New("wrong service key")
+	}
+	// SIGTERM or a crash can leave the old socket behind. Do not unlink
+	// a live member or a regular file on a duplicate start.
+	if st, e := os.Lstat(socket); e == nil && st.Mode()&os.ModeSocket != 0 {
+		c, e := net.DialTimeout("unix", socket, 250*time.Millisecond)
+		if e == nil {
+			c.Close()
+			return errors.New("member already running")
+		}
+		if errors.Is(e, syscall.ECONNREFUSED) {
+			if err := os.Remove(socket); err != nil {
+				return err
+			}
+		}
 	}
 	ln, err := net.Listen("unix", socket)
 	if err != nil {

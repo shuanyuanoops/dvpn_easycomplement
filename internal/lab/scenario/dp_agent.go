@@ -156,11 +156,12 @@ type dpManagedProc struct {
 }
 
 type dpAgent struct {
-	runDir       string
-	binDir       string
-	selfBin      string
-	controlSock  string
-	controlToken string
+	directoryEpoch uint64
+	runDir         string
+	binDir         string
+	selfBin        string
+	controlSock    string
+	controlToken   string
 
 	operation    sync.Mutex
 	closing      bool
@@ -207,7 +208,7 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 	}
 
 	ag := &dpAgent{
-		runDir:       runDir,
+		runDir: runDir, directoryEpoch: 1,
 		binDir:       filepath.Join(runDir, "bin"),
 		selfBin:      selfBin,
 		controlSock:  controlSock,
@@ -239,6 +240,7 @@ func RunDPAgent(controlSock, runDir, selfBin string) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", ag.authWrap(ag.handleHealth))
+	mux.HandleFunc("/pool", ag.authWrap(ag.handlePool))
 	mux.HandleFunc("/start-infra", ag.authWrap(ag.handleStartInfra))
 	mux.HandleFunc("/start-relays", ag.authWrap(ag.handleStartRelays))
 	mux.HandleFunc("/relay-action", ag.authWrap(ag.handleRelayAction))
@@ -606,6 +608,9 @@ func (a *dpAgent) stopProc(name string, grace time.Duration) {
 }
 
 func (a *dpAgent) signalProc(name string, sig syscall.Signal) bool {
+	if externalNumber(name) > 0 {
+		return signalOperator(a.runDir, name, sig == syscall.SIGUSR2)
+	}
 	a.mu.Lock()
 	mp, ok := a.procs[name]
 	a.mu.Unlock()
@@ -935,7 +940,7 @@ func (a *dpAgent) assignAndFetchRoute() error {
 		return errors.New("privacy violation: plaintext matrix.json must not exist")
 	}
 	if _, err := a.runCmd(mlBin, "fetch-route", "-priv", filepath.Join(workDir, "priv-client-1.json"),
-		"-dkg", dkgFile, "-dht", "127.0.0.1:19601", "-out", routePath); err != nil {
+		"-dkg", dkgFile, "-directory", dirPath, "-dht", "127.0.0.1:19601", "-out", routePath); err != nil {
 		return err
 	}
 	raw, err := os.ReadFile(routePath)
@@ -1132,15 +1137,15 @@ func (a *dpAgent) startHTTPTarget() error {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"service":                 "dvpn-exit-privacy-api",
-			"server_time_utc":         time.Now().UTC().Format(time.RFC3339),
-			"observed_tunnel_remote":  r.RemoteAddr,
-			"app_layer_encrypted":     enc,
-			"tls_info":                tlsDesc,
-			"sees_buyer_account":      false,
-			"sees_voucher_nullifier":  false,
-			"sees_previous_hops":      false,
-			"note":                    note,
+			"service":                "dvpn-exit-privacy-api",
+			"server_time_utc":        time.Now().UTC().Format(time.RFC3339),
+			"observed_tunnel_remote": r.RemoteAddr,
+			"app_layer_encrypted":    enc,
+			"tls_info":               tlsDesc,
+			"sees_buyer_account":     false,
+			"sees_voucher_nullifier": false,
+			"sees_previous_hops":     false,
+			"note":                   note,
 		})
 	})
 	mux.HandleFunc("/site/echo", func(w http.ResponseWriter, r *http.Request) {
@@ -1232,46 +1237,8 @@ func (a *dpAgent) startOneRelay(relayID string) error {
 	if a.isProcAlive(relayID) {
 		return nil
 	}
-	workDir := filepath.Join(a.runDir, "work")
 	logsDir := filepath.Join(a.runDir, "logs")
-	relayDir := filepath.Join(a.runDir, "relays", relayID)
-	_ = os.MkdirAll(relayDir, 0o700)
-
-	priceStr := strconv.FormatUint(a.infraReq.Transfer.effectivePrice(), 10)
-	args := []string{
-		"onion-relay",
-		"-priv", filepath.Join(relayDir, "priv-"+relayID+".json"),
-		"-dkg", filepath.Join(workDir, "dkg.json"),
-		"-tun", "-lab-exit-tun", "-tun-name", "dvpn-sa", "-tun-ip", "10.97.0.1/24", "-mtu", "800",
-		"-padding-mode", a.infraReq.PaddingMode, "-frame", "1200",
-		"-idle-timeout", "24h",
-		"-replay-log", filepath.Join(relayDir, "replay.jsonl"),
-		"-meter", "-directory", filepath.Join(workDir, "directory.json"),
-		"-meter-price", priceStr, "-meter-ack-interval", "2400",
-		"-grants-out", filepath.Join(relayDir, "grants.json"),
-		"-receipts-out", filepath.Join(relayDir, "receipts.json"),
-		"-receipt-wal", filepath.Join(relayDir, "receipts.wal.jsonl"),
-	}
-	args = a.infraReq.Transfer.meterArgs(args)
-	if a.infraReq.RequireEscrow {
-		args = append(args,
-			"-require-escrow",
-			"-escrow-url", fmt.Sprintf("http://127.0.0.1:%d", a.infraReq.EscrowPort),
-			"-escrow-pub", a.infraReq.EscrowPubHex,
-		)
-	}
-	var extraEnv []string
-	if a.infraReq.TelemetryEndpoint != "" {
-		if tok := a.infraReq.TelemetryTokens[relayID]; tok != "" {
-			args = append(args,
-				"-telemetry-endpoint", a.infraReq.TelemetryEndpoint,
-				"-telemetry-run-id", a.infraReq.RunID,
-				"-telemetry-id", relayID,
-				"-telemetry-interval", "1000ms",
-			)
-			extraEnv = append(extraEnv, runtimeview.TelemetryTokenEnv+"="+tok)
-		}
-	}
+	args, extraEnv := relayArgs(a.runDir, relayID, filepath.Join(a.runDir, "relays", relayID, "priv-"+relayID+".json"), a.infraReq)
 	logPath := filepath.Join(logsDir, relayID+".log")
 	if err := a.startProc(relayID, "relay", filepath.Join(a.binDir, "matrixlab"), args, extraEnv, a.relayIDs[relayID].ListenAddr, logPath); err != nil {
 		return err
@@ -1513,7 +1480,7 @@ func (a *dpAgent) handleDisconnectClient(w http.ResponseWriter, _ *http.Request)
 	}
 	// Also flush relays so their saved receipts reflect the closed circuit.
 	time.Sleep(250 * time.Millisecond)
-	for _, rid := range DefaultRelayIDs {
+	for rid := range a.relayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -1529,7 +1496,7 @@ func (a *dpAgent) handleDisconnectClient(w http.ResponseWriter, _ *http.Request)
 func (a *dpAgent) handleFlushReceipts(w http.ResponseWriter, _ *http.Request) {
 	a.signalProc("onion-client", syscall.SIGUSR1)
 	time.Sleep(260 * time.Millisecond)
-	for _, rid := range DefaultRelayIDs {
+	for rid := range a.relayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(180 * time.Millisecond)
@@ -1611,7 +1578,7 @@ func (a *dpAgent) handleSendTraffic(w http.ResponseWriter, r *http.Request) {
 	// Flush receipts down the 3-hop chain so UI immediately sees updated dual-signed receipts!
 	a.signalProc("onion-client", syscall.SIGUSR1)
 	time.Sleep(240 * time.Millisecond)
-	for _, rid := range DefaultRelayIDs {
+	for rid := range a.relayIDs {
 		a.signalProc(rid, syscall.SIGUSR1)
 	}
 	time.Sleep(160 * time.Millisecond)
@@ -1742,4 +1709,48 @@ func readRelayPublicKeys(privPath string) (x25519Hex, receiptPubHex string, err 
 		receiptPubHex = hex.EncodeToString(priv.Public().(ed25519.PublicKey))
 	}
 	return x25519Hex, receiptPubHex, nil
+}
+
+func relayArgs(root, relayID, priv string, cfg DPStartInfraReq) ([]string, []string) {
+	workDir := filepath.Join(root, "work")
+
+	relayDir := filepath.Join(root, "relays", relayID)
+	_ = os.MkdirAll(relayDir, 0o700)
+
+	priceStr := strconv.FormatUint(cfg.Transfer.effectivePrice(), 10)
+	args := []string{
+		"onion-relay",
+		"-priv", priv,
+		"-dkg", filepath.Join(workDir, "dkg.json"),
+		"-tun", "-lab-exit-tun", "-tun-name", "dvpn-sa", "-tun-ip", "10.97.0.1/24", "-mtu", "800",
+		"-padding-mode", cfg.PaddingMode, "-frame", "1200",
+		"-idle-timeout", "24h",
+		"-replay-log", filepath.Join(relayDir, "replay.jsonl"),
+		"-meter", "-directory", filepath.Join(workDir, "directory.json"),
+		"-meter-price", priceStr, "-meter-ack-interval", "2400",
+		"-grants-out", filepath.Join(relayDir, "grants.json"),
+		"-receipts-out", filepath.Join(relayDir, "receipts.json"),
+		"-receipt-wal", filepath.Join(relayDir, "receipts.wal.jsonl"),
+	}
+	args = cfg.Transfer.meterArgs(args)
+	if cfg.RequireEscrow {
+		args = append(args,
+			"-require-escrow",
+			"-escrow-url", fmt.Sprintf("http://127.0.0.1:%d", cfg.EscrowPort),
+			"-escrow-pub", cfg.EscrowPubHex,
+		)
+	}
+	var extraEnv []string
+	if cfg.TelemetryEndpoint != "" {
+		if tok := cfg.TelemetryTokens[relayID]; tok != "" {
+			args = append(args,
+				"-telemetry-endpoint", cfg.TelemetryEndpoint,
+				"-telemetry-run-id", cfg.RunID,
+				"-telemetry-id", relayID,
+				"-telemetry-interval", "1000ms",
+			)
+			extraEnv = append(extraEnv, runtimeview.TelemetryTokenEnv+"="+tok)
+		}
+	}
+	return args, extraEnv
 }
