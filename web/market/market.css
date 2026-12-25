@@ -97,6 +97,11 @@
   padding: 6px 32px 6px 11px;
 }
 
+.m-field .dvpn-select {
+  width: 100%;
+  display: flex;
+}
+
 .m-input-unit {
   display: flex;
   align-items: center;

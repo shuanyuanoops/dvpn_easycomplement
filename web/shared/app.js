@@ -483,6 +483,324 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Universal Custom Dropdown Enhancer (replaces misaligned OS native <select> popups)
+  // Zero innerHTML; keeps underlying <select> value, disabled, options & change events in sync.
+  // ---------------------------------------------------------------------------
+  const nativeSelectValDesc =
+    typeof HTMLSelectElement !== "undefined"
+      ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")
+      : null;
+
+  let activeDropdown = null;
+
+  function closeActiveDropdown(restoreFocus) {
+    if (!activeDropdown) return;
+    const cur = activeDropdown;
+    activeDropdown = null;
+    cur.wrapper.classList.remove("open");
+    cur.btn.setAttribute("aria-expanded", "false");
+    if (cur.menu.parentNode) cur.menu.parentNode.removeChild(cur.menu);
+    if (restoreFocus && !cur.btn.disabled) {
+      try { cur.btn.focus(); } catch (_) {}
+    }
+  }
+
+  function positionMenu(btn, menu) {
+    const rect = btn.getBoundingClientRect();
+    const gap = 6;
+    const margin = 10;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+
+    menu.style.minWidth = Math.max(Math.round(rect.width), 120) + "px";
+    menu.style.maxWidth = Math.max(240, vw - margin * 2) + "px";
+    menu.style.visibility = "hidden";
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    if (!menu.parentNode) document.body.appendChild(menu);
+
+    const mRect = menu.getBoundingClientRect();
+    const menuW = Math.min(mRect.width, vw - margin * 2);
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openUp = spaceBelow < Math.min(mRect.height, 260) && spaceAbove > spaceBelow;
+
+    let left = rect.left;
+    if (left + menuW > vw - margin) {
+      left = Math.max(margin, vw - margin - menuW);
+    }
+    if (left < margin) left = margin;
+
+    const maxH = Math.max(120, Math.min(300, (openUp ? spaceAbove : spaceBelow) - gap));
+    menu.style.maxHeight = Math.round(maxH) + "px";
+
+    const finalH = Math.min(mRect.height, maxH);
+    const top = openUp
+      ? Math.max(margin, rect.top - gap - finalH)
+      : Math.min(vh - margin - finalH, rect.bottom + gap);
+
+    menu.style.left = Math.round(left) + "px";
+    menu.style.top = Math.round(top) + "px";
+    menu.classList.toggle("open-up", openUp);
+    menu.style.visibility = "visible";
+  }
+
+  function enhanceSelect(sel) {
+    if (!sel || sel.dataset.dvpnSelectEnhanced === "1") return;
+    sel.dataset.dvpnSelectEnhanced = "1";
+
+    const wrapper = document.createElement("span");
+    wrapper.className = "dvpn-select";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "dvpn-select-btn";
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    if (sel.getAttribute("aria-label")) {
+      btn.setAttribute("aria-label", sel.getAttribute("aria-label"));
+    }
+    if (sel.title) btn.title = sel.title;
+
+    const textWrap = document.createElement("span");
+    textWrap.className = "dvpn-select-text-wrap";
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "dvpn-select-label";
+    textWrap.appendChild(labelSpan);
+    btn.appendChild(textWrap);
+
+    const caret = document.createElement("span");
+    caret.className = "dvpn-select-caret";
+    caret.setAttribute("aria-hidden", "true");
+    btn.appendChild(caret);
+
+    const menu = document.createElement("div");
+    menu.className = "dvpn-select-menu";
+    menu.setAttribute("role", "listbox");
+
+    const parent = sel.parentNode;
+    if (!parent) return;
+    parent.insertBefore(wrapper, sel);
+    // Place custom trigger BEFORE native select so wrapping <label> targets our button cleanly.
+    wrapper.appendChild(btn);
+    wrapper.appendChild(sel);
+    sel.classList.add("dvpn-select-native");
+    sel.tabIndex = -1;
+    sel.setAttribute("aria-hidden", "true");
+
+    let focusedIdx = -1;
+
+    function getNativeValue() {
+      return nativeSelectValDesc ? nativeSelectValDesc.get.call(sel) : sel.value;
+    }
+
+    function setNativeValue(v) {
+      if (nativeSelectValDesc) nativeSelectValDesc.set.call(sel, v);
+      else sel.value = v;
+    }
+
+    function syncTrigger() {
+      const idx = sel.selectedIndex;
+      const opt = idx >= 0 && sel.options[idx] ? sel.options[idx] : sel.options[0];
+      labelSpan.textContent = opt ? opt.textContent : "";
+      btn.disabled = !!sel.disabled;
+      wrapper.classList.toggle("is-disabled", !!sel.disabled);
+
+      // Keep invisible width sizers so inline selects never jump horizontally when switching options.
+      const sizers = [labelSpan];
+      for (let i = 0; i < sel.options.length; i++) {
+        const s = document.createElement("span");
+        s.className = "dvpn-select-sizer";
+        s.setAttribute("aria-hidden", "true");
+        s.textContent = sel.options[i].textContent || "";
+        sizers.push(s);
+      }
+      textWrap.replaceChildren.apply(textWrap, sizers);
+    }
+
+    function highlightItem(idx) {
+      const items = menu.querySelectorAll(".dvpn-select-opt");
+      if (!items.length) return;
+      if (idx < 0) idx = items.length - 1;
+      if (idx >= items.length) idx = 0;
+      focusedIdx = idx;
+      for (let i = 0; i < items.length; i++) {
+        items[i].classList.toggle("is-focused", i === idx);
+      }
+      try { items[idx].scrollIntoView({ block: "nearest" }); } catch (_) {}
+    }
+
+    function selectByIndex(idx) {
+      const opt = sel.options[idx];
+      if (!opt || opt.disabled) return;
+      const prev = getNativeValue();
+      setNativeValue(opt.value);
+      syncTrigger();
+      closeActiveDropdown(true);
+      if (prev !== opt.value) {
+        sel.dispatchEvent(new Event("input", { bubbles: true }));
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+
+    function renderMenu() {
+      const curVal = getNativeValue();
+      const frag = document.createDocumentFragment();
+      focusedIdx = Math.max(0, sel.selectedIndex);
+      for (let i = 0; i < sel.options.length; i++) {
+        const opt = sel.options[i];
+        const isSel = opt.value === curVal && (sel.selectedIndex === i || sel.selectedIndex < 0);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "dvpn-select-opt" + (isSel ? " is-selected" : "");
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", isSel ? "true" : "false");
+        if (opt.disabled) item.disabled = true;
+
+        const txt = document.createElement("span");
+        txt.className = "dvpn-select-opt-text";
+        txt.textContent = opt.textContent || "";
+        item.appendChild(txt);
+
+        if (isSel) {
+          const check = document.createElement("span");
+          check.className = "dvpn-select-check";
+          check.setAttribute("aria-hidden", "true");
+          item.appendChild(check);
+        }
+
+        (function (optIndex) {
+          item.addEventListener("mouseenter", function () { highlightItem(optIndex); });
+          item.addEventListener("mousedown", function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            selectByIndex(optIndex);
+          });
+        })(i);
+        frag.appendChild(item);
+      }
+      menu.replaceChildren(frag);
+    }
+
+    function openMenu() {
+      if (btn.disabled || sel.options.length === 0) return;
+      if (activeDropdown && activeDropdown.sel === sel) {
+        closeActiveDropdown(false);
+        return;
+      }
+      closeActiveDropdown(false);
+      renderMenu();
+      wrapper.classList.add("open");
+      btn.setAttribute("aria-expanded", "true");
+      activeDropdown = { sel: sel, wrapper: wrapper, btn: btn, menu: menu };
+      positionMenu(btn, menu);
+      highlightItem(Math.max(0, sel.selectedIndex));
+    }
+
+    btn.addEventListener("click", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMenu();
+    });
+
+    btn.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!activeDropdown || activeDropdown.sel !== sel) {
+          openMenu();
+        } else {
+          highlightItem(focusedIdx + (e.key === "ArrowDown" ? 1 : -1));
+        }
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (activeDropdown && activeDropdown.sel === sel) {
+          selectByIndex(focusedIdx >= 0 ? focusedIdx : Math.max(0, sel.selectedIndex));
+        } else {
+          openMenu();
+        }
+      } else if (e.key === "Escape") {
+        if (activeDropdown && activeDropdown.sel === sel) {
+          e.preventDefault();
+          closeActiveDropdown(true);
+        }
+      }
+    });
+
+    // If a <label for="..."> explicitly focuses the hidden native select, redirect to custom trigger.
+    sel.addEventListener("focus", function () {
+      if (!btn.disabled) {
+        try { btn.focus(); } catch (_) {}
+      }
+    });
+    sel.addEventListener("change", syncTrigger);
+
+    // Hook programmatic sel.value = "..." assignments so UI stays instantly synchronized.
+    if (nativeSelectValDesc && nativeSelectValDesc.get && nativeSelectValDesc.set) {
+      Object.defineProperty(sel, "value", {
+        configurable: true,
+        get: function () { return nativeSelectValDesc.get.call(sel); },
+        set: function (v) {
+          const prev = nativeSelectValDesc.get.call(sel);
+          nativeSelectValDesc.set.call(sel, v);
+          if (prev !== String(v)) syncTrigger();
+        },
+      });
+    }
+
+    // Watch dynamic option list replacements (e.g. sel-relay, sel-demo-user) and disabled attribute toggles.
+    if (typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(function () {
+        syncTrigger();
+        if (activeDropdown && activeDropdown.sel === sel) {
+          renderMenu();
+          positionMenu(btn, menu);
+        }
+      });
+      mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "selected"] });
+    }
+
+    syncTrigger();
+  }
+
+  let customSelectsBound = false;
+
+  function initCustomSelects(root) {
+    if (!customSelectsBound && typeof document !== "undefined") {
+      customSelectsBound = true;
+      document.addEventListener("mousedown", function (e) {
+        if (!activeDropdown) return;
+        if (activeDropdown.wrapper.contains(e.target) || activeDropdown.menu.contains(e.target)) return;
+        closeActiveDropdown(false);
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && activeDropdown) {
+          e.preventDefault();
+          closeActiveDropdown(true);
+        }
+      });
+      window.addEventListener("resize", function () { closeActiveDropdown(false); });
+      window.addEventListener("scroll", function (e) {
+        if (!activeDropdown) return;
+        if (e.target && activeDropdown.menu.contains(e.target)) return;
+        positionMenu(activeDropdown.btn, activeDropdown.menu);
+      }, true);
+    }
+    const scope = root || document;
+    const list = scope.querySelectorAll("select");
+    for (let i = 0; i < list.length; i++) {
+      enhanceSelect(list[i]);
+    }
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", function () { initCustomSelects(document); });
+    } else {
+      initCustomSelects(document);
+    }
+  }
+
   window.DVPN = {
     esc: esc,
     shortHex: shortHex,
@@ -496,6 +814,7 @@
     setStepState: setStepState,
     renderErrorBox: renderErrorBox,
     dismissErrorBox: dismissErrorBox,
+    initCustomSelects: initCustomSelects,
     newRequestID: newRequestID,
     showToast: showToast,
     confirmAction: confirmAction,

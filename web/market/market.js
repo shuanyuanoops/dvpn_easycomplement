@@ -3,6 +3,7 @@
   const U = window.DVPN;
 
   let currentSnap = null;
+  let lastRoutingSig = "";
   let lastRelaysSig = "";
   let lastBenchSig = "";
   let lastEventsSig = "";
@@ -532,24 +533,27 @@
       if (updEl.textContent !== updText) updEl.textContent = updText;
     }
     setTextIfChanged("m-strategy-pill", STRATEGY_LABELS[routing.strategy] || routing.strategy || "-");
-    updateStrategyHint(routing.strategy);
-
-    // Sync inputs unless actively focused by user
-    const selStrategy = document.getElementById("sel-strategy");
-    if (selStrategy && document.activeElement !== selStrategy && routing.strategy) {
-      selStrategy.value = routing.strategy;
-    }
-    const selTier = document.getElementById("sel-tier");
-    if (selTier && document.activeElement !== selTier && routing.required_tier) {
-      selTier.value = routing.required_tier;
-    }
-    const inpMaxPrice = document.getElementById("inp-max-price");
-    if (inpMaxPrice && document.activeElement !== inpMaxPrice) {
-      inpMaxPrice.value = String(routing.max_path_price_per_byte || 0);
-    }
-    const chkExit = document.getElementById("chk-pay-exit");
-    if (chkExit && document.activeElement !== chkExit) {
-      chkExit.checked = !!routing.pay_exit_forward;
+    // Sync routing inputs ONLY when server routing config actually changes so
+    // background polls never overwrite unapplied user edits before clicking "应用策略".
+    const routingSig = JSON.stringify([
+      routing.strategy || "",
+      routing.required_tier || "",
+      routing.max_path_price_per_byte || 0,
+      !!routing.pay_exit_forward,
+    ]);
+    if (routingSig !== lastRoutingSig) {
+      lastRoutingSig = routingSig;
+      updateStrategyHint(routing.strategy);
+      const selStrategy = document.getElementById("sel-strategy");
+      if (selStrategy && routing.strategy) selStrategy.value = routing.strategy;
+      const selTier = document.getElementById("sel-tier");
+      if (selTier && routing.required_tier) selTier.value = routing.required_tier;
+      const inpMaxPrice = document.getElementById("inp-max-price");
+      if (inpMaxPrice && document.activeElement !== inpMaxPrice) {
+        inpMaxPrice.value = String(routing.max_path_price_per_byte || 0);
+      }
+      const chkExit = document.getElementById("chk-pay-exit");
+      if (chkExit) chkExit.checked = !!routing.pay_exit_forward;
     }
 
     // 4 Clean KPI Cards (single bold value + single concise subtitle)
