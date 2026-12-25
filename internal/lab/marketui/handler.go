@@ -120,6 +120,10 @@ func (h *Handler) handleMarketAsset(w http.ResponseWriter, r *http.Request) {
 		serveEmbedAsset(w, "market/market.js", "application/javascript; charset=utf-8")
 		return
 	}
+	if rel == "market.css" {
+		serveEmbedAsset(w, "market/market.css", "text/css; charset=utf-8")
+		return
+	}
 	http.NotFound(w, r)
 }
 

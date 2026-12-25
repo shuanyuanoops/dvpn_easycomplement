@@ -679,6 +679,12 @@ func TestMarketUIZeroSecretLeakageAndNoXSS(t *testing.T) {
 	}
 	checkHeadersAndSecrets("GET /market/market.js", jsResp, jsRaw, false)
 
+	cssResp, cssRaw := doJSONReq(t, http.MethodGet, srv.URL+"/market/market.css", nil, nil, nil)
+	if cssResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /market/market.css want 200, got %d", cssResp.StatusCode)
+	}
+	checkHeadersAndSecrets("GET /market/market.css", cssResp, cssRaw, false)
+
 	// Scan GET /api/market/state.
 	stResp, stRaw := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", nil, []*http.Cookie{cookie}, nil)
 	if stResp.StatusCode != http.StatusOK {
