@@ -82,6 +82,7 @@ type MarketSnapshot struct {
 	Epoch           uint64               `json:"epoch"`
 	SimTime         time.Time            `json:"sim_time"`
 	UpdatedAt       time.Time            `json:"updated_at"`
+	ClockOffsetSec  int64                `json:"clock_offset_sec"`
 	Version         uint64               `json:"version"`
 	TrustBoundaries []string             `json:"trust_boundaries"`
 	Routing         RoutingConfigView    `json:"routing"`
@@ -423,7 +424,8 @@ type Service struct {
 	snap     atomic.Pointer[MarketSnapshot]
 	rebuilds atomic.Uint64
 
-	clockNano atomic.Int64
+	clockOffsetNano atomic.Int64
+	lastNowNano     atomic.Int64
 
 	mu sync.Mutex
 
@@ -514,8 +516,7 @@ func NewDefaultServiceWithBus(bus *events.Bus, runIDFn func() string) (*Service,
 		dialer:         &sandboxDialer{},
 	}
 	s.dialer.validate = s.validateRouteForDialLocked
-	baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	s.clockNano.Store(baseTime.UnixNano())
+	s.lastNowNano.Store(time.Now().UTC().UnixNano())
 
 	s.adminAddr = deriveAddr("dvpn-sim/marketui/admin")
 	audSeed := sha256.Sum256([]byte("dvpn-sim/marketui/auditor-ed25519"))
@@ -706,13 +707,23 @@ func (s *Service) secretSeedsForAudit() []string {
 }
 
 func (s *Service) now() time.Time {
-	return time.Unix(0, s.clockNano.Load()).UTC()
+	cand := time.Now().UTC().UnixNano() + s.clockOffsetNano.Load()
+	for {
+		prev := s.lastNowNano.Load()
+		if cand < prev {
+			return time.Unix(0, prev).UTC()
+		}
+		if s.lastNowNano.CompareAndSwap(prev, cand) {
+			return time.Unix(0, cand).UTC()
+		}
+	}
 }
 
 func (s *Service) advanceClockLocked(d time.Duration) time.Time {
-	next := s.now().Add(d)
-	s.clockNano.Store(next.UnixNano())
-	return next
+	if d > 0 {
+		s.clockOffsetNano.Add(d.Nanoseconds())
+	}
+	return s.now()
 }
 
 func (s *Service) runIDLocked() string {
@@ -1944,6 +1955,7 @@ func (s *Service) publishSnapshotLocked() *MarketSnapshot {
 		Epoch:           s.epoch,
 		SimTime:         s.now(),
 		UpdatedAt:       time.Now().UTC(),
+		ClockOffsetSec:  s.clockOffsetNano.Load() / int64(time.Second),
 		Version:         ver,
 		TrustBoundaries: slices.Clone(defaultTrustBoundaries),
 		Routing: RoutingConfigView{

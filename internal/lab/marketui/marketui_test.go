@@ -1079,3 +1079,60 @@ func TestMarketUIRelayExhaustionAndFullRecovery(t *testing.T) {
 	}
 	assertInvariants("after-budget-drop-restored", dropParsed.Snapshot)
 }
+
+func TestMarketUILiveClockMonotonicAndZeroGETRebuild(t *testing.T) {
+	svc, _, _, srv := newTestFixture(t, false)
+	cookie, csrf := bootstrapMarketCookie(t, srv.URL)
+	headers := map[string]string{
+		"Origin":        srv.URL,
+		auth.CSRFHeader: csrf,
+	}
+
+	t0 := svc.now()
+	if diff := time.Since(t0); diff < -2*time.Second || diff > 5*time.Second {
+		t.Fatalf("expected initial live clock near wall time, got %v (diff=%v)", t0, diff)
+	}
+	time.Sleep(25 * time.Millisecond)
+	t1 := svc.now()
+	if !t1.After(t0) {
+		t.Fatalf("expected live clock to advance naturally: t0=%v t1=%v", t0, t1)
+	}
+
+	// GET /api/market/state must remain strictly zero-rebuild even as wall clock ticks.
+	rebuildsBefore := svc.RebuildCount()
+	resp, raw := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", nil, []*http.Cookie{cookie}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/market/state want 200, got %d", resp.StatusCode)
+	}
+	if svc.RebuildCount() != rebuildsBefore {
+		t.Fatalf("GET /api/market/state triggered rebuild: %d -> %d", rebuildsBefore, svc.RebuildCount())
+	}
+	var snap0 MarketSnapshot
+	if err := json.Unmarshal(raw, &snap0); err != nil {
+		t.Fatal(err)
+	}
+	if snap0.ClockOffsetSec != 0 {
+		t.Fatalf("initial clock_offset_sec want 0, got %d", snap0.ClockOffsetSec)
+	}
+
+	// Simulated dynamic quote advances offset by +35s (cooldown skip) monotonically.
+	highLoad := 0.90
+	qResp, qRaw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:   "relay-1",
+		Mode:      "dynamic",
+		LoadRatio: &highLoad,
+	})
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/market/quote want 200, got %d: %s", qResp.StatusCode, string(qRaw))
+	}
+	var qParsed QuoteResponse
+	if err := json.Unmarshal(qRaw, &qParsed); err != nil {
+		t.Fatal(err)
+	}
+	if qParsed.Snapshot.ClockOffsetSec < 35 {
+		t.Fatalf("expected clock_offset_sec >= 35 after dynamic quote cooldown advance, got %d", qParsed.Snapshot.ClockOffsetSec)
+	}
+	if !qParsed.Snapshot.SimTime.After(snap0.SimTime.Add(30 * time.Second)) {
+		t.Fatalf("expected SimTime to jump forward cleanly: before=%v after=%v", snap0.SimTime, qParsed.Snapshot.SimTime)
+	}
+}
