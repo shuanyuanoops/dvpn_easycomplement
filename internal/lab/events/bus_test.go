@@ -70,3 +70,36 @@ func TestLabScopeExcludesHighFreqMetricsAndTracksBusStats(t *testing.T) {
 		t.Fatalf("expected DroppedSlow > 0 when subscriber is unread, got %+v", st2)
 	}
 }
+
+func TestBusMarketScopeBidirectionalIsolation(t *testing.T) {
+	b := NewBus(32)
+	b.Publish("run-1", runtimeview.EventProcessStateChanged, runtimeview.ScopeLab, "lab-manager", map[string]any{"state": "RUNNING"})
+	b.Publish("run-1", runtimeview.EventClientMeterSnapshot, runtimeview.ScopeClient, "onion-client", map[string]any{"forward_frames": 3})
+	b.Publish("run-1", runtimeview.EventDestInboxUpdated, runtimeview.ScopeDest, "dest", map[string]any{"count": 1})
+	b.Publish("run-1", runtimeview.EventRelayMetricsSnapshot, runtimeview.RelayScope("relay-1"), "onion-relay", map[string]any{"relay_id": "relay-1"})
+	b.Publish("run-1", runtimeview.EventMarketStateChanged, runtimeview.ScopeMarket, "market-ui", map[string]any{
+		"strategy": "low_cost",
+		"secret":   "MUST_BE_DROPPED",
+	})
+
+	// Market subscriber receives ONLY market-scoped events, sanitized.
+	mktHist, _, unsubMkt := b.Subscribe(ScopeFilterFor(runtimeview.ScopeMarket), 0)
+	defer unsubMkt()
+	if len(mktHist) != 1 || mktHist[0].Scope != runtimeview.ScopeMarket || mktHist[0].Type != runtimeview.EventMarketStateChanged {
+		t.Fatalf("market subscriber should receive only market events, got %+v", mktHist)
+	}
+	if err := runtimeview.AuditNoSecrets(mktHist[0], "MUST_BE_DROPPED"); err != nil {
+		t.Fatalf("market event leaked secret: %v", err)
+	}
+
+	// Non-market subscribers NEVER receive market-scoped events.
+	for _, other := range []string{runtimeview.ScopeLab, runtimeview.ScopeClient, runtimeview.ScopeDest, runtimeview.ScopeAuditor, runtimeview.RelayScope("relay-1")} {
+		hist, _, unsub := b.Subscribe(ScopeFilterFor(other), 0)
+		unsub()
+		for _, ev := range hist {
+			if ev.Scope == runtimeview.ScopeMarket || ev.Type == runtimeview.EventMarketStateChanged {
+				t.Fatalf("scope %q leaked market event: %+v", other, ev)
+			}
+		}
+	}
+}

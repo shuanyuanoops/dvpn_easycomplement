@@ -116,6 +116,16 @@ type MeterConfig struct {
 	WalletRef            *blindvoucher.Wallet        // D-5: optional wallet object saved to WalletPath
 	ControlRetryInterval time.Duration               // D-2: retransmit interval for LinkHello/GrantRenew/VoucherFund (default 60ms)
 	ControlMaxRetries    int                         // D-2: max retransmit attempts for reliable UDP control handshakes (default 10)
+
+	// Market pricing & per-hop floor hooks (zero-value safe):
+	PriceForNode          func(nodePub []byte) uint64                  // optional per-payee price resolver; 0 falls back to PricePerByte
+	QuoteBoundsForNode    func(nodePub []byte) (NodeQuoteBounds, bool) // optional per-payee price + min/max byte bounds resolver
+	MinAcceptedPrice      func() uint64                                // optional relay-side self-payee minimum price floor
+	ValidateVoucherOrder  func(VoucherOrderValidationContext) error    // optional relay-side full-context order validator (all 6 paid links)
+	SyncRoundCap          bool                                         // synchronize aligned round byte cap across heterogeneous-priced hops
+	AuthorizeVoucherSpend func(VoucherSpendRequest) error              // optional client-side budget gate invoked before journal/UDP spend
+	OnFundedGrant         func(*ClientFundedGrant)                     // optional client-side deep-cloned callback after each grant is funded
+	NowFn                 func() time.Time                             // optional injectable clock (defaults to time.Now().UTC())
 }
 
 func (mc *MeterConfig) controlRetryInterval() time.Duration {

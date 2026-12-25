@@ -187,6 +187,11 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 		} else if renew && r.Meter.DoubleBuffer {
 			return
 		}
+		if err := r.checkVoucherOrderFloor(st, voucherSubLink0, cidHex, slot, phase, parent, renew, selfPub, nil, order); err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			log.Printf("onion relay %s: link-0 voucher floor rejected: %v", r.Label, err)
+			return
+		}
 		grant, err := r.voucherGrant(st, slot, phase, parent, order, cidHex)
 		if err != nil {
 			r.Stats.DroppedAuth.Add(1)
@@ -333,6 +338,11 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 			st.standby[slot].mu.Lock()
 			defer st.standby[slot].mu.Unlock()
 		} else if renew && r.Meter.DoubleBuffer {
+			return
+		}
+		if err := r.checkVoucherOrderFloor(st, voucherSubDownLink, cidHex, slot, phase, parent, renew, selfPub, desc.ReceiptPub, order); err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			log.Printf("onion relay %s: down-link voucher floor rejected: %v", r.Label, err)
 			return
 		}
 		grant, err := r.voucherGrant(st, slot, phase, parent, order, cidHex)
@@ -521,6 +531,11 @@ func (r *RelayNode) handleVoucherFund(raw []byte) {
 			return
 		}
 		cidHex := hex.EncodeToString(st.exitFwdCircID[:])
+		if err := r.checkVoucherOrderFloor(st, voucherSubExitFwd, cidHex, 0, 0, "", renew, selfPub, nil, order); err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			log.Printf("onion relay %s: exit-forward voucher floor rejected: %v", r.Label, err)
+			return
+		}
 		grant, err := r.voucherGrant(st, 0, 0, "", order, cidHex)
 		if err != nil {
 			r.Stats.DroppedAuth.Add(1)
@@ -702,10 +717,20 @@ func (r *RelayNode) handleGrantRenew(raw []byte) {
 		return
 	}
 	requireEscrow := r.Meter.RequireEscrowBacked && !(st.hop == privroute.HopEntry && isForwardGrantRenew(payload))
-	grant, err := decodeAndVerifyGrantRenew(cid, upPeerPub, requireEscrow, r.Meter.EscrowPub, payload, time.Now().UTC())
+	grant, err := decodeAndVerifyGrantRenew(cid, upPeerPub, requireEscrow, r.Meter.EscrowPub, payload, r.meterNow())
 	if err != nil {
 		r.Stats.DroppedAuth.Add(1)
 		return
+	}
+	if grant.Direction == onionmeter.DirectionReverse {
+		var existingRevHash string
+		if upSend != nil && upSend.Grant() != nil {
+			existingRevHash = upSend.Grant().GrantHash
+		}
+		if err := r.checkInstalledGrantFloor(st, grant, true, existingRevHash); err != nil {
+			r.Stats.DroppedAuth.Add(1)
+			return
+		}
 	}
 	r.archiveGrant(grant)
 	r.flushReceiptBatch()
@@ -794,12 +819,13 @@ func (c *ClientCircuit) sendAndWaitInstallAck(
 			return err
 		}
 		if c.recvStarted.Load() {
+			sendCtx := c.sendOpCtx()
 			timer := time.NewTimer(interval)
 			for {
 				select {
-				case <-c.ctx.Done():
+				case <-sendCtx.Done():
 					timer.Stop()
-					return c.ctx.Err()
+					return sendCtx.Err()
 				case pl := <-c.installAckCh:
 					kind, status, gotA, gotB, err := decodeAndVerifyGrantInstallAck(c.CircID, entryPub, pl)
 					if err != nil || status != installAckStatusOK || kind != wantKind {
@@ -879,6 +905,9 @@ func (c *ClientCircuit) FundedGrants() []*ClientFundedGrant {
 }
 
 func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry) error {
+	if err := validateClientMeterConfig(c.meterCfg); err != nil {
+		return err
+	}
 	var avail []*blindvoucher.WalletEntry
 	for _, e := range vouchers {
 		if e != nil && !e.Spent && !e.Pending && e.Voucher != nil {
@@ -899,6 +928,9 @@ func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry)
 	}
 	if len(avail) < needVouchers {
 		return fmt.Errorf("onioncircuit: Scheme A requires at least %d unspent blind vouchers (one per paid relay link), got %d", needVouchers, len(avail))
+	}
+	if err := c.prepareInitialSyncRoundCap(avail[:needVouchers]); err != nil {
+		return err
 	}
 
 	// 1. Fund Link 0 REVERSE (Entry -> Client) via Escrow.
@@ -938,7 +970,7 @@ func (c *ClientCircuit) fundAllLinksEscrow(vouchers []*blindvoucher.WalletEntry)
 
 	// 4. Create Link 0 FORWARD local flow-control Grant mirroring fwd1's cap
 	//    and reliably confirm installation with Entry via CmdLinkHello -> CmdGrantInstallAck!
-	now := time.Now().UTC()
+	now := c.meterCfg.now()
 	cidHex := hex.EncodeToString(c.CircID[:])
 	fwd0, err := onionmeter.NewLinkGrant(
 		c.bundle.Epoch, cidHex, onionmeter.DirectionForward,
@@ -1195,7 +1227,7 @@ func (c *ClientCircuit) setRenewErr(msg string) {
 // Grants when active forward capacity cannot fit the next cell and AutoRenew
 // has enough spare blind vouchers (2 in 5-link mode, 3 when PayExitForward is enabled).
 func (c *ClientCircuit) maybeAutoRenewForward(needBytes uint64) bool {
-	if c.meterCfg == nil || !c.meterCfg.AutoRenew || !c.meterCfg.escrowEnabled() || c.fwdSend == nil || !c.recvStarted.Load() {
+	if c.meterCfg == nil || !c.meterCfg.AutoRenew || !c.meterCfg.escrowEnabled() || c.fwdSend == nil || !c.recvStarted.Load() || c.sendOpCtx().Err() != nil {
 		return false
 	}
 	qs := c.fwdSend.QuotaSnapshot()
@@ -1233,7 +1265,7 @@ func (c *ClientCircuit) maybeAutoRenewForward(needBytes uint64) bool {
 // Link 0 -> Link 1 -> Link 2 REVERSE Grants when received reverse bytes cross
 // 60% of the active reverse Grant cap.
 func (c *ClientCircuit) maybeAutoRenewReverse() {
-	if c.meterCfg == nil || !c.meterCfg.AutoRenew || !c.meterCfg.escrowEnabled() || c.revRecv == nil {
+	if c.meterCfg == nil || !c.meterCfg.AutoRenew || !c.meterCfg.escrowEnabled() || c.revRecv == nil || c.sendOpCtx().Err() != nil {
 		return
 	}
 	recvB, maxB, gh := c.revRecv.Progress()
@@ -1292,6 +1324,9 @@ func (c *ClientCircuit) maybeAutoRenewReverse() {
 // RenewLinkGrant seamlessly funds and installs a fresh Escrow-backed LinkGrant
 // on any of the 5 paid relay links WITHOUT tearing down the active circuit.
 func (c *ClientCircuit) RenewLinkGrant(hop int, dir string, entry *blindvoucher.WalletEntry) (*onionmeter.LinkGrant, error) {
+	if err := c.sendOpCtx().Err(); err != nil {
+		return nil, err
+	}
 	if c.meterCfg == nil || !c.meterCfg.escrowEnabled() {
 		return nil, errors.New("onioncircuit: RenewLinkGrant requires Scheme A Escrow metering")
 	}
@@ -1338,7 +1373,7 @@ func (c *ClientCircuit) finishFlowControl(hop int, dir string, grant *onionmeter
 	// reliably install a matching Link 0 FORWARD flow-control Grant on Entry
 	// BEFORE switching c.fwdSend (D-2).
 	if hop == 1 && dir == onionmeter.DirectionForward && c.fwdSend != nil {
-		now := time.Now().UTC()
+		now := c.meterCfg.now()
 		cidHex := hex.EncodeToString(c.CircID[:])
 		newFwd0, gerr := onionmeter.NewLinkGrant(
 			c.bundle.Epoch, cidHex, onionmeter.DirectionForward,
@@ -1389,6 +1424,9 @@ func (c *ClientCircuit) fundLinkOrder(hop int, dir string, entry *blindvoucher.W
 func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.WalletEntry, renew bool, staged *preparedGrant) (*onionmeter.LinkGrant, error) {
 	c.fundMu.Lock()
 	defer c.fundMu.Unlock()
+	if err := c.sendOpCtx().Err(); err != nil {
+		return nil, err
+	}
 	if staged != nil && (!renew || !c.meterCfg.DoubleBuffer || len(staged.parent) != parentSize) {
 		return nil, errStandby
 	}
@@ -1430,16 +1468,11 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 		nodePub, peerPub = ed25519.PublicKey(c.bundle.Hops[2].ReceiptPub), c.exitAckPub
 	}
 
-	price := c.meterCfg.grantPricePerByte()
-	maxAffordable := entry.Voucher.Denomination / price
-	if maxAffordable == 0 {
-		return nil, fmt.Errorf("onioncircuit: voucher denomination %d < price %d", entry.Voucher.Denomination, price)
+	price, maxB, err := c.resolveGrantPriceAndCap(nodePub, entry.Voucher.Denomination, renew)
+	if err != nil {
+		return nil, err
 	}
-	maxB := maxAffordable
-	if c.meterCfg.MaxBytes > 0 && c.meterCfg.MaxBytes < maxB {
-		maxB = c.meterCfg.MaxBytes
-	}
-	now := time.Now().UTC()
+	now := c.meterCfg.now()
 	exp := now.Add(c.meterCfg.grantTTL())
 	auth, err := blindvoucher.SignRedeemAuthorization(
 		entry.Voucher, redeemPriv, c.bundle.Epoch, dir, nodePub, peerPub, maxB, price, exp,
@@ -1449,6 +1482,21 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 	}
 	orderBin, err := (&blindvoucher.FundedVoucherOrder{Voucher: entry.Voucher, Auth: auth}).MarshalBinary()
 	if err != nil {
+		return nil, err
+	}
+	if err := c.authorizeVoucherSpend(VoucherSpendRequest{
+		Hop:          hop,
+		Direction:    dir,
+		IsRenewal:    renew,
+		Epoch:        c.bundle.Epoch,
+		Nullifier:    entry.Voucher.Nullifier,
+		Denomination: entry.Voucher.Denomination,
+		PricePerByte: price,
+		MaxBytes:     maxB,
+		NodePub:      append([]byte(nil), nodePub...),
+		PeerPub:      append([]byte(nil), peerPub...),
+		Now:          now,
+	}); err != nil {
 		return nil, err
 	}
 
@@ -1509,13 +1557,21 @@ func (c *ClientCircuit) fundOrPrepare(hop int, dir string, entry *blindvoucher.W
 	c.grantsMu.Lock()
 	c.grants[grant.GrantHash] = grant.Clone()
 	c.grantsMu.Unlock()
-	c.fundedMu.Lock()
-	c.fundedGrants = append(c.fundedGrants, &ClientFundedGrant{
+	fundedEntry := &ClientFundedGrant{
 		Hop:        hop,
 		Grant:      grant.Clone(),
 		RedeemPriv: append([]byte(nil), redeemPriv...),
-	})
+	}
+	c.fundedMu.Lock()
+	c.fundedGrants = append(c.fundedGrants, fundedEntry)
 	c.fundedMu.Unlock()
+	if c.meterCfg != nil && c.meterCfg.OnFundedGrant != nil {
+		c.meterCfg.OnFundedGrant(&ClientFundedGrant{
+			Hop:        fundedEntry.Hop,
+			Grant:      fundedEntry.Grant.Clone(),
+			RedeemPriv: append([]byte(nil), fundedEntry.RedeemPriv...),
+		})
+	}
 
 	if staged != nil {
 		staged.grant = grant
@@ -1711,6 +1767,7 @@ func (c *ClientCircuit) exchangeVoucher(hop int, dir string, renew bool, phase b
 			return nil, werr
 		}
 		if c.recvStarted.Load() {
+			sendCtx := c.sendOpCtx()
 			timer := time.NewTimer(retryWait)
 			for grant == nil {
 				select {
@@ -1720,9 +1777,9 @@ func (c *ClientCircuit) exchangeVoucher(hop int, dir string, renew bool, phase b
 					}
 				case <-timer.C:
 					goto nextTry
-				case <-c.ctx.Done():
+				case <-sendCtx.Done():
 					timer.Stop()
-					return nil, errors.New("onioncircuit: circuit closed while awaiting CmdVoucherAck")
+					return nil, fmt.Errorf("onioncircuit: circuit closed while awaiting CmdVoucherAck: %w", sendCtx.Err())
 				}
 			}
 			timer.Stop()

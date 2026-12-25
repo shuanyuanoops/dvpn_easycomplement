@@ -436,23 +436,32 @@ func AssignPrivateRoutes(
 	if err != nil {
 		return nil, nil, err
 	}
+	envelopes, err := issueRows(ctx, suite, pubDKG, dir, net.Rows, now, ticketTTL, signer, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return envelopes, report, nil
+}
+
+func issueRows(ctx context.Context, suite *edwards25519.SuiteEd25519, pubDKG *threshold.PublicDKG,
+	dir *RelayDirectory, rows []torpath.Row, now time.Time, ticketTTL time.Duration, signer CommitteeSigner, slot int) ([]*EncryptedRouteEnvelope, error) {
 	issuedAt := now.Unix()
 	expiresAt := now.Add(ticketTTL).Unix()
 	if expiresAt > dir.ExpiresAt {
 		expiresAt = dir.ExpiresAt
 	}
 	if expiresAt <= issuedAt {
-		return nil, nil, errors.New("privroute: directory expires too soon to issue tickets")
+		return nil, errors.New("privroute: directory expires too soon to issue tickets")
 	}
 
-	envelopes := make([]*EncryptedRouteEnvelope, 0, len(net.Rows))
-	for _, row := range net.Rows {
+	envelopes := make([]*EncryptedRouteEnvelope, 0, len(rows))
+	for _, row := range rows {
 		hopPubs := [3][]byte{row.EntryPub, row.MiddlePub, row.ExitPub}
 		var hops [3]HopEndpoint
 		for i := 0; i < 3; i++ {
 			desc, ok := dir.Lookup(hopPubs[i])
 			if !ok {
-				return nil, nil, fmt.Errorf("privroute: assigned hop %d not in directory", i)
+				return nil, fmt.Errorf("privroute: assigned hop %d not in directory", i)
 			}
 			hops[i] = HopEndpoint{
 				Pub:        append([]byte(nil), desc.Pub...),
@@ -467,7 +476,7 @@ func AssignPrivateRoutes(
 		for i := 0; i < 3; i++ {
 			tok, err := NewHopToken()
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			tk := &HopTicket{
 				Format:    HopTicketFormat,
@@ -485,15 +494,15 @@ func AssignPrivateRoutes(
 			}
 			digest, err := tk.Digest()
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			sig, err := signer.SignDigest(ctx, threshold.CommitteeDomainHopTicket, digest)
 			if err != nil {
-				return nil, nil, fmt.Errorf("privroute: sign hop %d ticket: %w", i, err)
+				return nil, fmt.Errorf("privroute: sign hop %d ticket: %w", i, err)
 			}
 			tk.Signature = sig
 			if err := tk.Verify(suite, pubDKG, hops[i].Pub, now); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			tickets[i] = tk
 		}
@@ -507,11 +516,11 @@ func AssignPrivateRoutes(
 			Hops:      hops,
 			Tickets:   tickets,
 		}
-		env, err := SealRoute(row.ClientPub, bundle)
+		env, err := sealRouteAt(row.ClientPub, bundle, slot)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		envelopes = append(envelopes, env)
 	}
-	return envelopes, report, nil
+	return envelopes, nil
 }

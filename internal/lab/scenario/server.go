@@ -14,6 +14,7 @@ import (
 
 	"dvpn-sim/internal/escrow"
 	"dvpn-sim/internal/lab/auth"
+	"dvpn-sim/internal/lab/marketui"
 	"dvpn-sim/internal/lab/supervisor"
 	"dvpn-sim/internal/runtimeview"
 	"dvpn-sim/web"
@@ -22,15 +23,21 @@ import (
 // Server serves the loopback-only Lab Supervisor API, SSE streams, and the three
 // role-separated static web UIs (/lab, /client, /relay/{id}).
 type Server struct {
-	mgr *Manager
-	mux *http.ServeMux
+	mgr    *Manager
+	mux    *http.ServeMux
+	market *marketui.Handler
 }
 
 // NewServer constructs the complete HTTP handler for dvpn-lab.
 func NewServer(mgr *Manager) *Server {
+	var mh *marketui.Handler
+	if svc, err := marketui.NewDefaultService(); err == nil {
+		mh = marketui.NewHandler(svc, mgr.Auth(), mgr.Bus(), mgr.ActiveRunID)
+	}
 	s := &Server{
-		mgr: mgr,
-		mux: http.NewServeMux(),
+		mgr:    mgr,
+		mux:    http.NewServeMux(),
+		market: mh,
 	}
 	s.registerRoutes()
 	return s
@@ -119,6 +126,11 @@ func (s *Server) registerRoutes() {
 
 	// Relay UI API (strictly isolated per relay: auth.RelayScope(id)).
 	s.mux.HandleFunc("/api/relay/", s.handleRelayAPI)
+
+	// Isolated Bandwidth Market & Smart Routing UI/API (strictly auth.ScopeMarket).
+	if s.market != nil {
+		s.market.RegisterRoutes(s.mux)
+	}
 }
 
 // -----------------------------------------------------------------------------

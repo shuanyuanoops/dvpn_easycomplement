@@ -219,8 +219,8 @@ func TestForwardStatsIgnoreMeterDropsAndOutOfVouchersReportsDiagnostic(t *testin
 }
 
 func TestRelayWireObservationsProveCiphertextOpacity(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
 	d, dir, signer, relays := setupMeteredThreeHopNet(t, 24000, 1200, 2400)
+	now := time.Now().UTC().Truncate(time.Second)
 	suite := threshold.NewSuite()
 	cPub, cPriv := genX25519Key(t)
 	envs, _, err := privroute.AssignPrivateRoutes(

@@ -44,6 +44,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	cliTok, _ := mgr.Auth().TokenFor(auth.ScopeClient)
 	destTok, _ := mgr.Auth().TokenFor(auth.ScopeDest)
 	audTok, _ := mgr.Auth().TokenFor(auth.ScopeAuditor)
+	mktTok, _ := mgr.Auth().TokenFor(auth.ScopeMarket)
 	r1Tok, _ := mgr.Auth().TokenFor(auth.RelayScope("relay-1"))
 	r2Tok, _ := mgr.Auth().TokenFor(auth.RelayScope("relay-2"))
 	allSecrets := append(allAnvilDevSecretKeys(), mgr.Auth().AllSecretTokens()...)
@@ -72,7 +73,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	}
 
 	// 1. HTML pages MUST NOT leak any secret tokens, keys, or permissive CORS headers.
-	for _, page := range []string{"/", "/lab", "/auditor", "/client", "/dest", "/relay/relay-1", "/relay/relay-2", "/relay/relay-3", "/relay/relay-4", "/relay/relay-5"} {
+	for _, page := range []string{"/", "/lab", "/auditor", "/market", "/client", "/dest", "/relay/relay-1", "/relay/relay-2", "/relay/relay-3", "/relay/relay-4", "/relay/relay-5"} {
 		resp := doReq(http.MethodGet, page, "", nil)
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -90,7 +91,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	}
 
 	// 2. Unauthenticated API calls -> 401.
-	for _, ep := range []string{"/api/lab/status", "/api/auditor/state", "/api/client/state", "/api/dest/state", "/api/relay/relay-1/state", "/api/events"} {
+	for _, ep := range []string{"/api/lab/status", "/api/auditor/state", "/api/market/state", "/api/client/state", "/api/dest/state", "/api/relay/relay-1/state", "/api/events"} {
 		resp := doReq(http.MethodGet, ep, "", nil)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
@@ -134,6 +135,17 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 		{"auditor token creating lab run", http.MethodPost, "/api/lab/runs", audTok, map[string]any{"profile": "component"}},
 		{"auditor token reading dest API", http.MethodGet, "/api/dest/state", audTok, nil},
 		{"auditor token reading relay-1 API", http.MethodGet, "/api/relay/relay-1/state", audTok, nil},
+		{"lab token reading market API", http.MethodGet, "/api/market/state", labTok, nil},
+		{"client token reading market API", http.MethodGet, "/api/market/state", cliTok, nil},
+		{"dest token reading market API", http.MethodGet, "/api/market/state", destTok, nil},
+		{"auditor token reading market API", http.MethodGet, "/api/market/state", audTok, nil},
+		{"relay-1 token reading market API", http.MethodGet, "/api/market/state", r1Tok, nil},
+		{"market token reading lab API", http.MethodGet, "/api/lab/status", mktTok, nil},
+		{"market token creating lab run", http.MethodPost, "/api/lab/runs", mktTok, map[string]any{"profile": "component"}},
+		{"market token reading auditor API", http.MethodGet, "/api/auditor/state", mktTok, nil},
+		{"market token reading client API", http.MethodGet, "/api/client/state", mktTok, nil},
+		{"market token reading dest API", http.MethodGet, "/api/dest/state", mktTok, nil},
+		{"market token reading relay-1 API", http.MethodGet, "/api/relay/relay-1/state", mktTok, nil},
 	}
 	for _, tc := range crossChecks {
 		resp := doReq(tc.method, tc.path, tc.token, tc.body)
@@ -163,6 +175,7 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	}{
 		{"/api/lab/status", labTok},
 		{"/api/auditor/state", audTok},
+		{"/api/market/state", mktTok},
 		{"/api/client/state", cliTok},
 		{"/api/dest/state", destTok},
 		{"/api/relay/relay-1/state", r1Tok},
@@ -183,6 +196,33 @@ func TestServerRoleIsolationCSRFAndZeroSecretLeakage(t *testing.T) {
 	// 5. ListenLoopback refuses non-loopback addresses (0.0.0.0).
 	if _, err := ListenLoopback("0.0.0.0:17800"); err == nil {
 		t.Fatal("expected ListenLoopback(0.0.0.0) to fail")
+	}
+
+	// 6. Explicit /api/auth/login with ScopeMarket issues dvpn_market_session cookie and unlocks /api/market/state.
+	loginResp := doReq(http.MethodPost, "/api/auth/login", "", map[string]any{
+		"scope": auth.ScopeMarket,
+		"token": mktTok,
+	})
+	loginCookies := loginResp.Cookies()
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/auth/login scope=market want 200, got %d", loginResp.StatusCode)
+	}
+	if len(loginCookies) != 1 || loginCookies[0].Name != "dvpn_market_session" || loginCookies[0].Path != "/api/market" {
+		t.Fatalf("expected dvpn_market_session cookie from /api/auth/login, got %+v", loginCookies)
+	}
+	mktReq, err := http.NewRequest(http.MethodGet, srv.URL+"/api/market/state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mktReq.AddCookie(loginCookies[0])
+	mktResp, err := http.DefaultClient.Do(mktReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mktResp.Body.Close()
+	if mktResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/market/state with login cookie want 200, got %d", mktResp.StatusCode)
 	}
 }
 

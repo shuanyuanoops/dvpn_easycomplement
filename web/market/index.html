@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>带宽市场与智能路由 · dVPN-sim</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/market/market.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand"><span class="brand-dot"></span>带宽市场与智能路由</span>
+      <span id="m-sse-pill" class="pill warn">连接中</span>
+    </div>
+    <div class="topbar-right">
+      <span id="m-topo-badge" class="role-tag">8 节点 · 6 自治域</span>
+      <span id="m-simtime-badge" class="m-clock-pill" title="实时同步推进；执行冷却/故障演练时会自动快进演进时间">
+        <span class="m-clock-dot"></span>
+        <span id="m-clock-text">--:--:--</span>
+      </span>
+      <a class="nav-link-btn" href="/lab" target="_blank" rel="noopener">总控台</a>
+      <a class="nav-link-btn" href="/" target="_blank" rel="noopener">门户</a>
+      <button id="btn-m-refresh" type="button" class="subtle">刷新</button>
+    </div>
+  </header>
+
+  <main class="container m-container">
+    <div id="m-err-banner" class="notice err err-banner" style="display:none;"></div>
+
+    <!-- Panel 1: Smart Routing & Budget -->
+    <section class="panel">
+      <div class="panel-head m-panel-head">
+        <h2 class="panel-title">
+          智能选路与预算估算
+          <span class="m-subhead">按延迟、价格、负载与信誉自动挑选三跳主备路径</span>
+        </h2>
+        <div class="m-head-right">
+          <span id="m-strategy-pill" class="pill info">-</span>
+          <span id="m-updated" class="panel-meta">-</span>
+        </div>
+      </div>
+
+      <div class="panel-body m-panel-body">
+        <div class="m-form-card">
+          <div class="m-form-grid">
+            <div class="m-field">
+              <label class="m-field-label" for="sel-strategy">选路偏好</label>
+              <select id="sel-strategy">
+                <option value="balanced">综合均衡</option>
+                <option value="low_latency">最低时延</option>
+                <option value="low_cost">最低成本</option>
+                <option value="load_balanced">负载均衡</option>
+                <option value="high_stability">最高稳定</option>
+                <option value="random">随机基线（对照）</option>
+              </select>
+            </div>
+
+            <div class="m-field">
+              <label class="m-field-label" for="sel-tier">节点档位要求</label>
+              <select id="sel-tier">
+                <option value="basic">不限档位（全池）</option>
+                <option value="standard">标准及以上</option>
+                <option value="high_assurance">仅高保障节点</option>
+              </select>
+            </div>
+
+            <div class="m-field">
+              <label class="m-field-label" for="inp-max-price">路径单价上限</label>
+              <div class="m-input-unit">
+                <input id="inp-max-price" type="number" min="0" max="500" step="1" value="0" title="三跳双向合计单价上限，0 表示不限制" />
+                <span class="m-unit-tag">μCR/B</span>
+              </div>
+            </div>
+
+            <div class="m-field">
+              <span class="m-field-label">出口计费模式</span>
+              <label class="m-check-box" title="勾选后出口上行同等付费（6 券模式），三跳收益保持公平">
+                <input id="chk-pay-exit" type="checkbox" checked />
+                <span>6 券公平计费</span>
+              </label>
+            </div>
+
+            <button id="btn-apply-strategy" type="button" class="primary m-apply-btn">应用策略</button>
+          </div>
+
+          <div class="m-strategy-hint">
+            <span id="m-strategy-desc">按延迟、单价、负载与信誉四项加权平衡选路。</span>
+            <span class="muted">单价上限填 0 表示不限制 · 强制跨 3 个不同自治域</span>
+          </div>
+        </div>
+
+        <div class="m-kpi-grid">
+          <div class="m-kpi highlight">
+            <div class="m-kpi-label">当前活跃电路</div>
+            <div id="m-kpi-circuit" class="m-kpi-val">-</div>
+            <div id="m-kpi-score-sub" class="m-kpi-sub">-</div>
+          </div>
+          <div class="m-kpi">
+            <div class="m-kpi-label">路径双向单价</div>
+            <div id="m-kpi-cost" class="m-kpi-val">-</div>
+            <div id="m-kpi-cost-sub" class="m-kpi-sub">-</div>
+          </div>
+          <div class="m-kpi highlight-ok">
+            <div class="m-kpi-label">盲券配额需求</div>
+            <div id="m-kpi-vouchers" class="m-kpi-val">-</div>
+            <div id="m-kpi-vouchers-sub" class="m-kpi-sub">-</div>
+          </div>
+          <div class="m-kpi">
+            <div class="m-kpi-label">切换与防抖保护</div>
+            <div id="m-kpi-failover" class="m-kpi-val">-</div>
+            <div id="m-kpi-failover-sub" class="m-kpi-sub">-</div>
+          </div>
+        </div>
+
+        <div class="m-section-bar">
+          <span class="m-section-title">主路径拓扑（当前生效）</span>
+          <span class="m-section-meta">入口 → 中继 → 出口 · 3 个独立自治域</span>
+        </div>
+        <div id="m-primary-chain" class="m-hop-grid"></div>
+
+        <div id="m-backup-strip" class="m-backup-bar"></div>
+
+        <details class="drawer m-drawer">
+          <summary><span id="m-breakdown-summary">查看四因子打分明细</span></summary>
+          <div class="drawer-body">
+            <div class="scroll-x">
+              <table class="m-table">
+                <thead>
+                  <tr>
+                    <th>评估维度</th>
+                    <th class="m-num">权重</th>
+                    <th class="m-num">主路实测</th>
+                    <th class="m-num">主路代价</th>
+                    <th class="m-num">备路实测</th>
+                    <th class="m-num">备路代价</th>
+                  </tr>
+                </thead>
+                <tbody id="tbl-m-breakdown">
+                  <tr><td colspan="6" class="muted">加载中…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- Panel 2: Relay Market & Fault Drills -->
+    <section class="panel">
+      <div class="panel-head m-panel-head">
+        <h2 class="panel-title">
+          节点市场报价与故障演练
+          <span class="m-subhead">模拟节点调价、瞬时抖动、高丢包降权与断线切备</span>
+        </h2>
+        <span id="m-relays-meta" class="panel-meta">-</span>
+      </div>
+
+      <div class="panel-body m-panel-body">
+        <div class="m-action-stack">
+          <div class="m-action-row">
+            <div class="m-action-group">
+              <span class="m-action-title">节点调价</span>
+              <select id="sel-relay" aria-label="选择目标节点"></select>
+              <select id="sel-quote-mode" aria-label="选择调价方式">
+                <option value="dynamic">按负载自动调价</option>
+                <option value="manual">手动设定单价</option>
+              </select>
+              <label class="inline" id="wrap-load-ratio">
+                模拟负载
+                <input id="inp-quote-load" type="number" min="0" max="100" step="5" value="85" style="width:72px;" />
+                <span class="m-unit-tag">%</span>
+              </label>
+              <label class="inline" id="wrap-manual-price">
+                目标单价
+                <input id="inp-quote-price" type="number" min="1" max="20" step="1" value="4" style="width:70px;" />
+                <span id="m-tier-band-hint" class="m-unit-tag">μCR/B</span>
+              </label>
+            </div>
+            <button id="btn-update-quote" type="button" class="primary">更新报价</button>
+          </div>
+
+          <div class="m-action-row">
+            <div class="m-action-group">
+              <span class="m-action-title">故障演练</span>
+              <span class="m-action-hint">针对上方所选节点：</span>
+              <div class="m-btn-group">
+                <button id="btn-fault-jitter" type="button" title="注入单次瞬时抖动，验证四重防抖拦住不误切">模拟瞬时抖动</button>
+                <button id="btn-fault-loss" type="button" class="danger" title="注入高丢包异常窗口，逐步从正常降权为观察/限流">模拟高丢包</button>
+                <button id="btn-fault-outage" type="button" class="danger" title="模拟节点彻底失联，触发硬故障切换至不交叠备路">模拟节点断线</button>
+                <button id="btn-fault-recover" type="button" class="success" title="修复节点在线状态与正常窗口，重新恢复接单">恢复正常</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scroll-x">
+          <table class="m-table">
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>档位</th>
+                <th>状态</th>
+                <th class="m-num">当前报价</th>
+                <th class="m-num">负载</th>
+                <th class="m-num">时延 / 丢包</th>
+                <th class="m-num">信誉分</th>
+                <th>路由角色</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-m-relays">
+              <tr><td colspan="8" class="muted">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 3: Multi-Strategy Comparison -->
+    <section class="panel">
+      <div class="panel-head m-panel-head">
+        <h2 class="panel-title">
+          多策略横向对比
+          <span class="m-subhead">同拓扑下对比 6 种策略的时延、单价与负载均衡</span>
+        </h2>
+        <div class="m-head-right">
+          <span id="m-bench-meta" class="panel-meta">-</span>
+          <button id="btn-run-benchmark" type="button" class="subtle">重新测算</button>
+        </div>
+      </div>
+      <div class="panel-body m-panel-body">
+        <div class="scroll-x">
+          <table class="m-table">
+            <thead>
+              <tr>
+                <th>选路策略</th>
+                <th class="m-num">平均时延</th>
+                <th class="m-num">平均单价</th>
+                <th class="m-num">负载基尼</th>
+                <th class="m-num">最高负载</th>
+                <th class="m-num">预算达标</th>
+                <th>硬约束</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-m-benchmark">
+              <tr><td colspan="7" class="muted">暂无数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Audit Log -->
+    <details class="drawer m-drawer-outer">
+      <summary><span id="m-log-summary">演练与治理日志</span></summary>
+      <div class="drawer-body">
+        <div class="scroll-x">
+          <table class="m-table">
+            <thead>
+              <tr>
+                <th>序号</th>
+                <th>时间</th>
+                <th>事件</th>
+                <th>节点 / 电路</th>
+                <th>详情</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-m-events">
+              <tr><td colspan="5" class="muted">暂无记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script src="/static/app.js"></script>
+  <script src="/market/market.js"></script>
+</body>
+</html>

@@ -164,6 +164,11 @@ func ScopeFilterFor(callerScope string) func(runtimeview.Event) bool {
 		return func(ev runtimeview.Event) bool {
 			return ev.Scope == runtimeview.ScopeDest
 		}
+	case cs == runtimeview.ScopeMarket:
+		// Market & Smart Routing UI strictly sees ONLY market-scoped events!
+		return func(ev runtimeview.Event) bool {
+			return ev.Scope == runtimeview.ScopeMarket
+		}
 	case strings.HasPrefix(cs, "relay:"):
 		// Each Relay UI strictly sees ONLY its own relay:<id> events!
 		return func(ev runtimeview.Event) bool {
