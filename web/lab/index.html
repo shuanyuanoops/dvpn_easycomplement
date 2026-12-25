@@ -58,6 +58,14 @@
               <option value="manual">手动结算</option>
             </select>
           </label>
+          <label class="inline">锁仓时长
+            <select id="sel-grant-ttl">
+              <option value="30">30 秒（快测退款）</option>
+              <option value="60" selected>60 秒（1 分钟）</option>
+              <option value="600">10 分钟</option>
+              <option value="86400">24 小时（防断链）</option>
+            </select>
+          </label>
           <button disabled id="btn-create-start" type="button" class="primary">启动环境</button>
           <button id="btn-stop" type="button" class="danger" disabled>停止</button>
           <button id="btn-run-scenario" type="button" disabled>全自动验收</button>
@@ -101,13 +109,6 @@
                 <select id="sel-padding">
                   <option value="fixed">固定 1200 B</option>
                   <option value="probabilistic">概率可变</option>
-                </select>
-              </label>
-              <label class="inline">授权时长
-                <select id="sel-grant-ttl">
-                  <option value="86400" selected>24 小时</option>
-                  <option value="600">10 分钟</option>
-                  <option value="30">30 秒（测退款）</option>
                 </select>
               </label>
               <label class="inline">反向续期

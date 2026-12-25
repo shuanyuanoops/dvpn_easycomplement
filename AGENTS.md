@@ -1,179 +1,105 @@
 # AGENTS.md
 
 本仓库是一个 dVPN 课程/研究原型。先读本文件与 `README.md`，再读
-`docs/STAGE4B_STAGE5_HANDOFF.md`；按任务需要读取对应 Stage 设计记录。
-`docs/GPT1.md`、`docs/GPT2.md`、`docs/HANDOFF.md` 和
-`docs/AUDIT_INVENTORY.md` 是较早的讨论/审查快照，不得覆盖后续阶段记录或当前源码事实。
-不要按旧文档或函数名猜实现。
+`docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md` 与 `docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md`。
+不要按旧文档或函数名猜实现，始终以当前源码与测试为准。
 
-## 1. 当前状态（基线快照：2026-12-16；阶段细节以最新 Stage 文档为准）
+## 1. 当前状态（基线：2026-12-25，`LabTreasury` v2）
 
-主路径：
+主线（Scheme A 三跳洋葱 Lab）：
 
 ```text
 client TUN
   -> TLS 1.3 + ECH + leaf pin -> matrixgate
-  -> UDP -> pos0 -> pos1 -> pos2(exit)
-  -> exit TUN -> HTTP
+  -> UDP -> entry -> middle -> exit (3-hop onion + 6-voucher metering)
+  -> exit TUN -> local HTTP / HTTPS (Bob)
 ```
 
-问责路径：
+账本与审计：
 
 ```text
-client TCP flow tracker
-  -> candidate set + Merkle commitment (client-signed)
-  -> public seed -> selected samples + inclusion proofs
-  -> auditor audit-samples
-  -> NORMAL / WATCH / RESTRICTED
+wallet buy vouchers -> LabTreasury (Anvil 31337, 2-of-3 owners + 2-of-3 validators)
+  -> blind sign issuance -> anonymous redeem (per-voucher refund commitment)
+  -> dual-signed cumulative receipts -> 2-of-3 validator settle / direct post-grace refund
+  -> /auditor & /auditor/chain & dvpnctl inspect/explore (read-only RPC)
 ```
 
 已完成：
 
-- 3 个 `dkgd` 进程的 2-of-3 网络 DKG，publish 不读 share；
-- AS `/partial` + DLEQ + 独立 `cmd/verifier`；
-- DHT 提交/矩阵；
-- session AEAD（92/60 B 降到 28 B/帧）；
-- 逐跳 HMAC（不是 onion）；
-- 固定/概率 Padding，可变帧，TLS 2 B 长度前缀；
-- L1 forward/reverse batch receipt（bitmap、双签、Flow/Session）；
-- 客户端真实 TCP Flow 抽样 + Merkle 承诺 + audit-samples；
-- 三档服务等级 + Wilson 判定 + NORMAL/WATCH/RESTRICTED；
-- client 准入 gate（RESTRICTED/低 tier 拒绝新 Session）+ publish 过滤；
-- Evidence Collector + Open/Final Manifest；
-- Auditor 验 Receipt/Manifest，advisory evidence audit；
-- `audit_summary_hash` 写入 chaind settlement；
-- Evidence Coverage（`internal/coverage`）+ per-node 结算（`internal/nodesettle`、chaind `NodeReport` 分支）；
-- P1 Grant 事前授权：`usage.Grant` v3（direction/link/price/expiry/nonce/client pub 进入签名域）、chaind `/grant` 注册 + ClientBinding、不可追溯缩小、relay 额度耗尽前拒绝、`settle-node -permissionless`；
-- P2 Receipt 拒签状态机：`internal/receiptstate` 六态、`auditor receipt-state`、receiver 半签 receipt JSONL（`OpenHalfLedger`）、node report/settlement 的 HELD 字段（不付不退）。
-- Stage 4A：Settlement 已按 Link scope 独立结算；Stage 4A-R：Coverage v2 provenance 与 NodeReport Builder 精确证据绑定已完成。
-- Stage 4B：全局 Link identity / Direction 语义统一尚未实施；Stage 5：仅有提案与交接设计，尚未批准实施。
-
-已删除：
-
-- `internal/observer`、`internal/exitmeter`、`cmd/observer`；
-- Auditor 的 `-observer-report`、`-observer-pub`、`-exit-meter`。
+- **托管账本合约（`contracts/src/LabTreasury.sol`）**：部署于本机 Anvil（链 ID `31337`），两组互不重叠的 2-of-3 门限（3 名管理人链上投票治理、3 名独立服务验证者双签兑换/结算/未兑换退款），支持节点质押/退出冷却、到期直退与 5 桶全局资金守恒；
+- **盲签发券与独立钱包**：RFC 9474 RSA 盲签，`Salt` 嵌入逐券退款承诺；支持 `cmd/dvpnctl` 外部独立钱包自持买券与退款私钥，停服或暂停后仍可直接查链领回过期锁仓；
+- **动态开放节点池与三跳洋葱**：2-of-3 DKG + Neff shuffle 选路、初始 5 个跨 AS 节点 + 独立第 6 节点通过 `dvpnctl relay` 质押与 UDP 挑战热加入/退出、三跳逐层洋葱加密、固定/概率 Padding、6 券出口回包联动公平计费；
+- **端到端演示与角色隔离**：Alice ↔ Bob 同时支持 HTTP 与 HTTPS (TLS 1.3)，`/lab`、`/client`、`/dest`、`/relay/*`、`/auditor`、`/auditor/chain` 严格隔离权限与 Cookie，私钥与令牌不进浏览器；
+- **持续传输与双缓冲对照**：`--mode stream`、`--mode control`、`--double-buffer`、`--reverse-cap half` 及 Go JSON Escrow 对照路线；
+- **旧矩阵路线保留**：`scripts/run_matrix_dist.sh`、抽样问责（`internal/sampling`、`internal/reputation`）、Evidence Collector、Coverage v2、NodeReport 与本地 `chaind` 仍保留并可独立测试。
 
 当前不是：
 
-- 生产 dVPN；
-- 匿名网络；
-- 真链（chaind 是单进程模拟账本）；
-- 物理交付证明；
-- 自动罚没系统（没有扣质押/链上 slash/申诉）；
-- operator 身份绑定（`operator_id` 仍是自述）；
-- 按需矩阵（当前 per-epoch 预计算）。
+- 生产 dVPN、真链或匿名网络（仅本机回环/命名空间实验，仅用虚拟测试积分）；
+- 物理交付证明或自动罚没系统（无链上 slash / 争议裁决）；
+- 门限盲签或 DAO（盲签发行仍为单服务；成员不可运行期轮换）；
+- 持久化用户注册/登录体系。
 
 ## 2. 不可破坏的约束
 
-- **不要 git push**，除非用户明确说“推送”。
-- `publish` 不得读取 `as-shares/*`；它只能拿 public DKG。
-- DLEQ/2-of-3/verifier 的信任语义不要弱化。
-- L1 的 `WireBytes` 是传输费口径，不是 IP payload，也不是交付证明。
-- 不要重新引入 Observer/ExitMeter 作为罚没或结算输入。
-- 抽样候选记录不得包含 payload、URL、明文目的地址；FlowID 只做伪名。
-- Commitment 只约束已登记候选集合；不要声称它证明集合完整。
-- 单次抽样失败不罚没；`RESTRICTED` 不是金额输入，`SLASHED` 只能走治理。
-- 矩阵是 per-client 分配，不是覆盖所有 relay 的对象：一个 relay 可 0..reuse-cap
-  次；verifier 只要求行内 pub 来自 decrypted 集合、client 恰好一次、行内不重复。
-  受限/低 tier relay 在 `publish` 前过滤。
-- 准入是 client 侧策略（`-admission-status-file`/`-required-tier`），不是金额输入。
-- 当前项目概览以 `README.md` 为入口；Stage 4B/5 状态以
-  `docs/STAGE4B_STAGE5_HANDOFF.md` 为准；Stage 4A/4A-R、Stage 3、Stage 2
-  分别以对应的 `docs/STAGE4*`、`docs/STAGE3_SETTLEMENT_ALIGNMENT_DESIGN.md`、
-  `docs/STAGE2_QUOTA_DESIGN.md` 实现记录为准。
-- `docs/AUDIT_INVENTORY.md` 是 2026-12-13 盘点快照；`docs/GPT1.md`、
-  `docs/GPT2.md`、`docs/HANDOFF.md`、`docs/OPTIMIZATION.md` 是历史审查/
-  讨论资料，引用前必须对照最新阶段文档和源码。
-- 用户已有未跟踪文件不要删除/覆盖，除非用户明确要求。
+- **不要 `git push`**，除非用户明确要求推送。
+- 严禁未经要求执行 `git reset --hard`、`git clean` 或改动 `bin/*`。
+- 任何私钥、管理员令牌、钱包目录与运行目录绝不进入 HTML、浏览器存储、API 响应或公开报告。
+- 保持 `contracts/src/LabTreasury.sol` 与 `DVPNVoucherTreasury.sol` 的全局资金守恒与兼容语义不被破坏。
+- `publish` 不得读取 `as-shares/*`；DLEQ / 2-of-3 / verifier 的信任语义不要弱化。
+- 不要重新引入已删除的 Observer / ExitMeter 作为罚没或结算输入；不要把抽样异常直接写成自动罚没。
+- 抽样候选记录不得包含 payload、URL、明文目的地址；不要声称收据或抽样构成物理交付证明。
+- 用户已有未跟踪文件不要删除或覆盖，除非用户明确要求。
 
 ## 3. 构建和验证
 
 ```bash
 go build ./...
 go test ./...
+umask 0022 && go test -race -count=1 ./internal/escrow ./internal/onioncircuit ./internal/lab/...
+(cd contracts && forge test)
+
+# Scheme A Lab 端到端与开放节点/分权/停服直退验收
+export DVPN_LAB_ROOT="$(mktemp -d /tmp/dv.XXXXXX)"
+python3 scripts/verify_open_lab.py --evidence "$DVPN_LAB_ROOT/open.json"
+python3 scripts/verify_open_lab.py --live-pool
+bash scripts/run_lab_e2e.sh --profile scheme-a-evm-local --run-once
+bash scripts/run_lab_e2e.sh --profile scheme-a-local --run-once
+
+# 旧矩阵路线回归
 bash scripts/run_matrix_dist.sh
 AUDIT_ENABLED=1 bash scripts/run_matrix_dist.sh
-bash scripts/run_sampling_demo.sh
-bash scripts/run_admission_demo.sh
-bash scripts/run_evidence_demo.sh
 ```
 
-`run_matrix_dist.sh` 会跑：
-
-```text
-network DKG -> publish/verifier -> participants -> TLS/ECH/pin
--> L1 forward/reverse -> Open/Final Manifest -> Evidence Collector
--> Auditor -> chaind settlement
-```
-
-`AUDIT_ENABLED=1` 额外让 client 写 `audit-candidates.json` /
-`audit-commitment.json`，并让 auditor 跑 `audit-samples`。
-
-固定/概率 Padding：
-
-```bash
-PADDING_MODE=fixed bash scripts/run_matrix_dist.sh
-PADDING_MODE=probabilistic bash scripts/run_matrix_dist.sh
-```
-
-## 4. 主要文件
+## 4. 主要目录
 
 | 路径 | 作用 |
 |---|---|
-| `internal/threshold` | 网络 DKG、DLEQ、门限解密、Neff shuffle |
-| `internal/setup` | participant、tuple、resolve、selection |
-| `internal/matrix` | runtime view |
-| `internal/linkmeter` | 双向 batch receipt、Flow/Session、审计 |
-| `internal/sampling` | 客户端抽样、Merkle、Select、Reveal、Stats |
-| `internal/reputation` | 服务等级、Wilson、渐进状态机 |
-| `internal/evidence` | Collector、Manifest、Receipt/事件审计 |
-| `internal/chainstore` | chaind 状态/结算/审计 hash、grant 注册与 ClientBinding |
-| `internal/chainadapter` | ChainAdapter 接口 + local HTTP |
-| `internal/receiptstate` | Receipt 六态状态机（EXPECTED/CONFIRMED/...） |
-| `internal/padding` | 概率 Padding |
-| `internal/handshake/session.go` | session AEAD/init/ack |
-| `internal/frame/auth.go` | 逐跳 MAC/可变帧 |
-| `cmd/matrixlab` | init/publish/tuple/resolve/dkg/relay/client |
-| `cmd/matrixlab/flowaudit.go` | 客户端 TCP 流跟踪与候选/承诺输出 |
-| `cmd/matrixlab/admission.go` | 准入状态/tier 检查 |
-| `cmd/matrixlab/admit.go` | `matrixlab admit` 策略检查 CLI |
-| `cmd/dkgd`/`dkgctl`/`dkgexport` | 网络 DKG |
-| `cmd/asnode`/`verifier` | AS partial/DLEQ/独立验证 |
-| `cmd/auditor` | L1/evidence/sampling 审计 |
-| `cmd/samplinglab` | 抽样策略仿真/演示数据生成 |
-| `cmd/chaind`/`chainclient` | 模拟链注册/结算 |
+| `contracts/` | `LabTreasury.sol`（v2 分权托管账本）与 `DVPNVoucherTreasury.sol`（Foundry） |
+| `internal/escrow/` | 盲签发券、链上交互、服务验证者、独立钱包、只读审计与区块浏览 |
+| `internal/onioncircuit/` | 三跳洋葱封装/剥壳、PFS 握手与隧道会话 |
+| `internal/onionmeter/` | 逐跳双向计量、6 券出口回包联动、累计双签收据 |
+| `internal/lab/` | Lab 编排、进程监管、2-of-3 委员会、开放节点池与 HTTP/SSE 后端 |
+| `web/` | `/lab`、`/client`、`/dest`、`/relay`、`/auditor` 角色隔离前端 |
+| `cmd/dvpnctl/` | 独立 CLI（买券、查链、停服直退、外部第 6 节点注册/质押/退出） |
+| `internal/threshold/` | 2-of-3 网络 DKG、DLEQ、门限解密、Neff shuffle |
+| `internal/padding/` | 固定与概率 Padding |
+| `internal/sampling/`、`internal/reputation/` | 客户端 TCP 流抽样、Merkle 承诺与 Wilson 声誉状态机 |
+| `cmd/matrixlab/`、`cmd/matrixgate/`、`cmd/dkgd/`、`cmd/asnode/`、`cmd/verifier/` | 选路、TLS+ECH 入口与门限组件 |
+| `cmd/auditor/`、`cmd/chaind/`、`cmd/chainclient/` | 旧矩阵路线审计与本地模拟账本 |
+| `legacy/` | 旧原型代码，不要作为主路径修改 |
 
-旧路径在 `legacy/`，不要作为主路径修改。
+## 5. 文档入口
 
-## 5. 已知缺口
-
-- `dkgd`/`asnode` 无 mTLS/认证/限流；1 个 AS 离线时 justification 的
-  share 可被被动协调者拼出。
-- Matrix/relay 元数据是公开自述，未和 chaind registry 绑定；一个进程仍只有
-  一条 circuit。
-- 随机抽样只覆盖 IPv4/TCP 双向流；UDP/单向流/QUIC 是低可审计性。
-- 抽样假定 client 诚实登记/分类；commitment 不能证明候选集合完整。
-- seed 目前由 auditor/公开输入提供；生产需要公开信标/VRF。
-- `RESTRICTED` 已接入 client 准入与 publish 过滤；尚未接入运行时 reroute；
-  没有自动罚没/申诉/质押扣减。
-- `operator_id` 是公开自述，未和 chaind registry 绑定；跨 epoch 信誉仍不是强身份。
-- Open Manifest 现在记录 6 条 pre-session grant ref；exit 仍走旧路径级
-  `checkAudit` + client 二次签名，permissionless 只覆盖 node report 分支。
-- 半签 receipt 目前只落本地 JSONL（`OpenHalfLedger`），尚未接入 Evidence
-  Collector 上传面；`HELD` 只是记账标记，不是 escrow。
-- 两层身份未实现：当前只有一层 `ClientBinding`（Client→单 pub/budget），没有 Root→Session 委托/撤销；设计见 `docs/OPTIMIZATION.md` §14。
-- `PubOwners`（一 pub 一 client）与拒绝 superseded grant 结算已修；P0 结算正确性已修：Session 全局唯一 + 结算幂等键含 Client、Grant 过期按 `SettlementGrace`、结算按 Grant 锁定价；Stage 4A 后当前 `StateVersion=5`（v4→v5 迁移见 Stage 4A 文档）。
-- payload 内链上身份交换、定时身份轮换未实现，设计见 `docs/OPTIMIZATION.md` §13。
-- 50% session 重建、relay 运行时拒绝/reroute、Data Batch 未做。
-- 物理交付不能证明；receipt 和抽样都只是概率性问责。
+- [README.md](README.md)：项目概览、快速启动与各路线命令。
+- [docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md](docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md)：当前完整基线交接、角色分工与答辩对账。
+- [docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md](docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md)：`LabTreasury` v2 信任边界与权限矩阵。
+- [docs/EXPERIMENT_REPORT_DRAFT.md](docs/EXPERIMENT_REPORT_DRAFT.md)：实验报告（架构、协议、实测结果与评估）。
+- [docs/ADAPTIVE_STREAM.md](docs/ADAPTIVE_STREAM.md)、[docs/GRANT_BUFFER_EXPERIMENT.md](docs/GRANT_BUFFER_EXPERIMENT.md)：持续传输与双缓冲消融实验。
+- [CHANGELOG.md](CHANGELOG.md)：历史版本变更。
 
 ## 6. 接手指南
 
-最新阶段进度以 `docs/STAGE4B_STAGE5_HANDOFF.md` 为准；Stage 4A/4A-R、Stage 3、Stage 2 分别查对应实现记录。`docs/AUDIT_INVENTORY.md`、`docs/GPT1.md`、`docs/GPT2.md`、`docs/HANDOFF.md` 与 `docs/OPTIMIZATION.md` 均是历史盘点/讨论快照，不是当前任务清单。
-
-1. 先跑 `go test ./...` 和 `run_matrix_dist.sh`，确认基线。
-2. 改哪一块，先读对应 `internal/*` 和 `docs/STAGE4B_STAGE5_HANDOFF.md`；需要历史设计背景时再查旧 `docs/HANDOFF.md`。
-3. 一次只改一个阶段；每阶段都跑 build/test/script。
-4. 不要用“新增一个中心服务”解决隐私问题；先看 DKG/AS/矩阵的现有分工。
-5. 不要把“抽样异常”直接写成“罚没”；保持 WATCH/RESTRICTED 的可申诉性。
-6. 完成后报告：改了什么、验证命令、仍不能证明什么。
+1. 先读 `README.md` 和 `docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md`，再看对应包源码。
+2. 改哪一块先跑对应单测；涉及合约或 Lab 主路径时跑 `go test -race` 与 `forge test`。
+3. 完成后简要汇报：改了什么、验证命令、以及边界与限制。

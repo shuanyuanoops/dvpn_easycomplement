@@ -175,10 +175,10 @@
 
     if (!ls) {
       setTextIfChanged("inc-delta", "—");
-      setTextIfChanged("s-last-note", "");
+      setTextIfChanged("s-last-note", isAutoSettle ? "已开启自动结算，收益已自动入账；手动点击仅验防重" : "");
     } else {
       setTextIfChanged("inc-delta", "+" + U.fmtCredits(ls.delta_amount || 0));
-      setTextIfChanged("s-last-note", "新增 " + (ls.receipts_new || 0) + " · 防重跳过 " + (ls.receipts_idempotent || 0));
+      setTextIfChanged("s-last-note", (ls.receipts_new > 0 ? ("本次入账 " + ls.receipts_new + " 条 · ") : "已全部到账 · ") + "防重跳过 " + (ls.receipts_idempotent || 0) + " 条");
     }
   }
 
@@ -204,7 +204,7 @@
         pillEl.className = "pill info";
         pillEl.textContent = "等待流量";
       }
-      tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无过境帧</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无过境帧</td></tr>';
       return;
     }
 
@@ -232,14 +232,8 @@
       const circTxt = f.in_circ_id && f.out_circ_id
         ? (f.in_circ_id + " → " + f.out_circ_id)
         : (f.in_circ_id ? (f.in_circ_id + " → 出口") : ("出口 → " + (f.out_circ_id || "-")));
-      const inHexHtml = f.in_cipher_hex
-        ? '<code class="cipher-hex">' + U.esc(f.in_cipher_hex) + "</code>"
-        : '<span class="muted">出口回包</span>';
-      const outHexHtml = f.out_cipher_hex
-        ? '<code class="cipher-hex">' + U.esc(f.out_cipher_hex) + "</code>"
-        : '<span class="muted">出站</span>';
       const ent = Number(f.entropy_bits || 0).toFixed(2);
-      const entBadge = '<span class="pill ' + (Number(f.entropy_bits || 0) >= 7.0 ? "ok" : "info") + '">熵 ' + ent + "</span>";
+      const entBadge = '<span class="pill ' + (Number(f.entropy_bits || 0) >= 7.0 ? "ok" : "info") + '" title="香农信息熵（满分 8.0，越高越接近真随机密文）">随机度(熵) ' + ent + "</span>";
       let contentCell = "";
       if (f.exit_boundary && f.exit_encrypted && f.exit_plain_preview) {
         contentCell =
@@ -260,8 +254,6 @@
         '<td>' + U.esc(dirLabel) + ' <span class="pill info">' + U.esc(U.roleLabel(f.hop_role)) + "</span></td>" +
         '<td class="mono">' + U.esc(circTxt) + "</td>" +
         '<td class="mono">' + U.esc(U.fmtBytes(f.wire_bytes)) + "</td>" +
-        "<td>" + inHexHtml + "</td>" +
-        "<td>" + outHexHtml + "</td>" +
         "<td>" + contentCell + "</td>" +
         "</tr>"
       );
@@ -331,7 +323,7 @@
         const res = await U.apiPost(apiBase + "/settle", { run_id: U.getActiveRunID() });
         const msg = res.receipts_new > 0
           ? ("到账 +" + U.fmtCreditsDetail(res.delta_amount))
-          : ("无新增（防重跳过 " + res.receipts_idempotent + " 条）");
+          : ("已全部到账（自动结算已入账，本次防重跳过 " + res.receipts_idempotent + " 条）");
         U.showToast(msg, "ok");
         scheduler.requestNow();
       } catch (e) {

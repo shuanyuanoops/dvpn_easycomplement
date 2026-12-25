@@ -32,20 +32,20 @@
       <div class="panel-body">
         <div class="kpi-strip">
           <div class="kpi">
-            <div class="kpi-label">确认流量</div>
+            <div class="kpi-label">双签确认流量</div>
             <div id="inc-bytes" class="kpi-val">0 B</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">确认收益</div>
+            <div class="kpi-label">双签应收总额</div>
             <div id="inc-est" class="kpi-val" style="font-size:16px;">0</div>
-            <div class="kpi-sub">待领 <strong id="inc-pending">-</strong></div>
+            <div class="kpi-sub">尚未结算 <strong id="inc-pending">-</strong></div>
           </div>
           <div class="kpi highlight-ok">
-            <div class="kpi-label">账本余额（待提）</div>
+            <div class="kpi-label">链上已到账（待提现）</div>
             <div id="inc-settled" class="kpi-val" style="font-size:16px;">-</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">最近结算</div>
+            <div class="kpi-label">最近手动结算增量</div>
             <div id="inc-delta" class="kpi-val" style="font-size:16px;">—</div>
           </div>
         </div>
@@ -71,17 +71,15 @@
           <table>
             <thead>
               <tr>
-                <th>#</th>
-                <th>方向</th>
-                <th>通道</th>
+                <th>帧序号 / 时间</th>
+                <th>方向 / 角色</th>
+                <th>入 → 出通道号</th>
                 <th>帧长</th>
-                <th>入站字节 (前 24 B)</th>
-                <th>出站字节</th>
-                <th>可见内容 / 熵</th>
+                <th>可见内容 / 随机度(熵)</th>
               </tr>
             </thead>
             <tbody id="tbl-r-observed">
-              <tr><td colspan="7" class="muted">暂无过境帧</td></tr>
+              <tr><td colspan="5" class="muted">暂无过境帧</td></tr>
             </tbody>
           </table>
         </div>
@@ -94,18 +92,19 @@
         <span id="r-gr-meta" class="muted" style="font-weight:400;">0 / 0</span>
       </summary>
       <div class="drawer-body">
+        <div class="muted" style="font-size:12px;margin-bottom:6px;font-weight:600;">表 1：双签计费收据（实际转发并经双方签字的领款凭证）</div>
         <div class="scroll-x" style="margin-bottom:14px;">
           <table>
             <thead>
               <tr>
-                <th>授权</th>
-                <th>链路</th>
+                <th>授权编号</th>
+                <th>链路标识</th>
                 <th>方向</th>
-                <th>纪元</th>
-                <th>序号</th>
-                <th>流量</th>
+                <th>轮次(纪元)</th>
+                <th>递增序号</th>
+                <th>累计流量</th>
                 <th>单价</th>
-                <th>金额</th>
+                <th>应收金额</th>
                 <th>双签</th>
               </tr>
             </thead>
@@ -115,16 +114,17 @@
           </table>
         </div>
 
+        <div class="muted" style="font-size:12px;margin-bottom:6px;font-weight:600;">表 2：预授权额度单（盲券兑换来的最高扣款上限）</div>
         <div class="scroll-x">
           <table>
             <thead>
               <tr>
-                <th>授权</th>
+                <th>授权编号</th>
                 <th>方向</th>
-                <th>纪元</th>
-                <th>上限</th>
+                <th>轮次(纪元)</th>
+                <th>扣款上限</th>
                 <th>单价</th>
-                <th>背书</th>
+                <th>链上背书</th>
                 <th>状态</th>
               </tr>
             </thead>

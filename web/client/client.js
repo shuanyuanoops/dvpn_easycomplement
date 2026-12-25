@@ -105,7 +105,31 @@
       }
     }
 
-    const peerName = activeUser.id === "bob" ? "Alice" : "Bob";
+    const selTo = document.getElementById("sel-chat-to");
+    if (selTo && usersSig === JSON.stringify(users) + "|" + (activeUser.id || "alice")) {
+      const prevTo = selTo.value;
+      const opts = [];
+      const seen = {};
+      const addOpt = (val, label) => {
+        if (!seen[val]) {
+          seen[val] = true;
+          opts.push('<option value="' + U.esc(val) + '">' + U.esc(label) + "</option>");
+        }
+      };
+      if (activeUser.id !== "bob") addOpt("bob", "发给 Bob");
+      users.forEach((u) => {
+        if (u.id && u.id !== activeUser.id) addOpt(u.id, "发给 " + cleanUserName(u));
+      });
+      addOpt("public", "公共频道");
+      const nextHtml = opts.join("");
+      if (selTo.innerHTML !== nextHtml) {
+        selTo.innerHTML = nextHtml;
+        if (prevTo && seen[prevTo]) selTo.value = prevTo;
+      }
+    }
+    const chosenTo = (selTo && selTo.value) || (activeUser.id === "bob" ? "alice" : "bob");
+    const chosenOpt = selTo && selTo.options[selTo.selectedIndex];
+    const peerName = chosenOpt ? chosenOpt.text.replace(/^发给\s*/, "") : (chosenTo === "bob" ? "Bob" : chosenTo);
     setTextIfChanged("chat-peer-name", peerName);
 
     const c = data.client || {};
@@ -504,6 +528,10 @@
       }
     };
 
+    const selTo = document.getElementById("sel-chat-to");
+    if (selTo) {
+      selTo.onchange = () => { if (lastData) render(lastData); };
+    }
     document.getElementById("btn-create-user").onclick = async () => {
       const inp = document.getElementById("inp-new-user");
       const name = (inp.value || "").trim();
@@ -593,7 +621,8 @@
       const sz = parseInt(document.getElementById("sel-payload-bytes").value, 10) || 6400;
       const msg = (document.getElementById("inp-echo-msg").value || "").trim();
       const uid = (lastData && lastData.active_user && lastData.active_user.id) || "alice";
-      const to = uid === "bob" ? "alice" : "bob";
+      const toSel = document.getElementById("sel-chat-to");
+      const to = (toSel && toSel.value) || (uid === "bob" ? "alice" : "bob");
       const appEncrypt = !document.getElementById("sel-app-encrypt") || document.getElementById("sel-app-encrypt").value === "https";
       const fromLabel = cleanUserName(lastData && lastData.active_user);
       try {

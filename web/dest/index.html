@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Bob · dVPN-sim 客户端</title>
+  <title>对端接收台 · Bob · dVPN-sim</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <span class="brand"><span class="brand-dot"></span>客户端 · Bob</span>
+      <span class="brand"><span class="brand-dot"></span>对端接收台 · Bob（出口目标服务）</span>
       <span id="d-sse-pill" class="pill warn">连接中</span>
     </div>
     <div class="topbar-right">
@@ -36,8 +36,13 @@
 
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">Bob 对话窗口</h2>
+        <h2 class="panel-title">出口目标接收窗口</h2>
         <div class="controls" style="margin:0;">
+          <select id="sel-dest-box" aria-label="收件箱筛选">
+            <option value="all" selected>全部收件</option>
+            <option value="bob">仅 Bob</option>
+            <option value="public">公共频道</option>
+          </select>
           <span id="d-updated" class="panel-meta">-</span>
           <button id="btn-d-clear" type="button" class="subtle">清空</button>
           <button id="btn-d-refresh" type="button" class="subtle">刷新</button>

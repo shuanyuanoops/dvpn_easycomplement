@@ -89,7 +89,7 @@ python3 scripts/compare_lab.py --samples 1 --demo --profile scheme-a-evm-local
 
 ## 旧矩阵路线及其他脚本
 
-Stage 4A/4A-R 的 Link-scope settlement 与 evidence provenance 已完成。Stage 4B 全局 Link identity 尚未实施，Stage 5 仍是提案。
+以下脚本保留用于早期矩阵路线与专项组件验证：
 
 ```bash
 bash scripts/run_matrix_dist.sh   # DKG + 加密提交 + Neff shuffle + 2-of-3 解密 + TUN
@@ -192,13 +192,8 @@ legacy/              旧 UDP/TUN/TLS/usage/controller 路径
 
 文档入口：
 - [AGENTS.md](AGENTS.md)：仓库约束与工程导航。
-- [docs/STAGE4B_STAGE5_HANDOFF.md](docs/STAGE4B_STAGE5_HANDOFF.md)：旧矩阵路径的阶段状态、术语与下一步工作。
-- [docs/STAGE4A_R_EVIDENCE_PROVENANCE.md](docs/STAGE4A_R_EVIDENCE_PROVENANCE.md)：Stage 4A-R 实现记录。
-- [docs/STAGE4_SETTLEMENT_LINK_SCOPE.md](docs/STAGE4_SETTLEMENT_LINK_SCOPE.md)：Stage 4A 实现记录。
-- [docs/STAGE3_SETTLEMENT_ALIGNMENT_DESIGN.md](docs/STAGE3_SETTLEMENT_ALIGNMENT_DESIGN.md)、[docs/STAGE2_QUOTA_DESIGN.md](docs/STAGE2_QUOTA_DESIGN.md)：早期阶段设计/实现记录。
-- [docs/AUDIT_INVENTORY.md](docs/AUDIT_INVENTORY.md)：2026-12-13 历史盘点快照，不能单独作为当前状态。
-- [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)：较早讨论交接/审查/优化快照。
-- [docs/GPT.md](docs/GPT.md)：Lab/UI/E2E 性能与安全审查、修复落地与实测验收记录（2026-12-19）。
-- [docs/增强.md](docs/增强.md)：身份与问责设计草案，未整体实现。
-- [docs/vpn_basics.md](docs/vpn_basics.md)、[docs/part3.md](docs/part3.md)：通用 VPN 与密码学/矩阵学习笔记，不是项目状态文档。
+- [docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md](docs/EVM_LOCAL_FIRST_NO_EXTERNAL_ETH_HANDOFF.md)：当前完整基线交接总览与答辩演示对账。
+- [docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md](docs/SCHEME_A_EVM_TRUST_BOUNDARIES.md)：Scheme A 本地链 `LabTreasury` v2 的角色职责与信任边界。
+- [docs/EXPERIMENT_REPORT_DRAFT.md](docs/EXPERIMENT_REPORT_DRAFT.md)：实验报告（架构、协议、实测结果与评估）。
+- [docs/ADAPTIVE_STREAM.md](docs/ADAPTIVE_STREAM.md)、[docs/GRANT_BUFFER_EXPERIMENT.md](docs/GRANT_BUFFER_EXPERIMENT.md)：持续传输与双缓冲消融实验记录。
 - [CHANGELOG.md](CHANGELOG.md)：历史版本变更。
