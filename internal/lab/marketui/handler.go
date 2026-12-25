@@ -3,9 +3,7 @@ package marketui
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"strings"
@@ -16,9 +14,8 @@ import (
 	"dvpn-sim/web"
 )
 
-// Handler serves the role-isolated /market UI and /api/market/* endpoints.
-// It can be mounted onto an existing scenario.Server mux or run standalone
-// via NewStandaloneHandler.
+// Handler serves the role-isolated /market UI and /api/market/* endpoints
+// mounted inside dvpn-lab's scenario.Server.
 type Handler struct {
 	svc     *Service
 	auth    *auth.Manager
@@ -52,50 +49,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/market/quote", h.requireMarket(true, h.handleQuote))
 	mux.HandleFunc("/api/market/simulate-fault", h.requireMarket(true, h.handleSimulateFault))
 	mux.HandleFunc("/api/market/benchmark", h.requireMarket(true, h.handleBenchmark))
-}
-
-// NewStandaloneHandler builds a complete loopback-only HTTP handler for
-// cmd/marketui with /static/, / -> /market redirect, POST /api/auth/login
-// (strictly restricted to auth.ScopeMarket), and all /market + /api/market/* routes.
-func NewStandaloneHandler(svc *Service, authMgr *auth.Manager, bus *events.Bus) http.Handler {
-	mux := http.NewServeMux()
-	sharedSub, _ := fs.Sub(web.Assets, "shared")
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(sharedSub))))
-
-	h := NewHandler(svc, authMgr, bus, func() string { return "market-sandbox" })
-	h.RegisterRoutes(mux)
-
-	mux.HandleFunc("/api/auth/login", h.handleStandaloneLogin)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		http.Redirect(w, r, "/market", http.StatusFound)
-	})
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setSecurityHeaders(w)
-		mux.ServeHTTP(w, r)
-	})
-}
-
-// ListenLoopback enforces loopback-only binding (127.0.0.1 / ::1 / localhost),
-// rejecting wildcard or remote bind addresses such as 0.0.0.0.
-func ListenLoopback(addr string) (net.Listener, error) {
-	a := strings.TrimSpace(addr)
-	if a == "" {
-		a = "127.0.0.1:0"
-	}
-	host, _, err := net.SplitHostPort(a)
-	if err != nil {
-		return nil, fmt.Errorf("invalid listen address %q: %w", a, err)
-	}
-	ip := net.ParseIP(host)
-	if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
-		return nil, fmt.Errorf("refusing non-loopback listen address %q (127.0.0.1 required)", a)
-	}
-	return net.Listen("tcp", a)
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {
@@ -168,43 +121,6 @@ func (h *Handler) handleMarketAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.NotFound(w, r)
-}
-
-func (h *Handler) handleStandaloneLogin(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	if !isLoopbackHostHeader(r.Host) {
-		writeAPIError(w, http.StatusForbidden, "non-loopback Host header rejected")
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeAPIError(w, http.StatusMethodNotAllowed, "POST required")
-		return
-	}
-	var req struct {
-		Scope string `json:"scope"`
-		Token string `json:"token"`
-	}
-	if err := decodeAPIJSON(r, &req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid JSON request")
-		return
-	}
-	// Standalone marketui strictly rejects any scope != auth.ScopeMarket!
-	if strings.TrimSpace(req.Scope) != auth.ScopeMarket {
-		writeAPIError(w, http.StatusForbidden, "standalone marketui only accepts scope market")
-		return
-	}
-	sess, err := h.auth.AuthenticateLogin(auth.ScopeMarket, req.Token)
-	if err != nil {
-		writeAPIError(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	_ = h.auth.IssueRoleCookie(w, auth.ScopeMarket)
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"scope":      sess.Scope,
-		"csrf_token": sess.CSRFToken,
-		"run_id":     h.runID(),
-	})
 }
 
 type authedMarketHandler func(w http.ResponseWriter, r *http.Request, sess *auth.Session)

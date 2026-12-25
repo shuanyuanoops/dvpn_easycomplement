@@ -1,9 +1,9 @@
-// Package marketui provides the cross-platform, role-isolated Bandwidth Market
-// and Smart Routing console backend and HTTP handlers.
+// Package marketui provides the role-isolated Bandwidth Market and Smart
+// Routing console backend and HTTP handlers mounted in dvpn-lab.
 //
 // Architectural invariants:
-//   - 100% cross-platform: zero imports of internal/lab/supervisor,
-//     internal/lab/scenario, or internal/tun.
+//   - Decoupled from supervisor/TUN runtime processes (pure in-memory sandbox
+//     backed by the real market, torpath, qosroute, and reputation engines).
 //   - Zero background goroutines in NewDefaultService().
 //   - Lock-free read-only GET hot path via atomic.Pointer[MarketSnapshot]
 //     (0 RPCs, 0 disk I/O, 0 mutex locks, 0 rebuilds on GET /api/market/state).
@@ -491,9 +491,9 @@ var defaultSandboxSpecs = []relaySeedSpec{
 	{id: "relay-8", as: "AS2", tier: market.TierBasic, basePrice: 2, stake: 1500, maxPaths: 24, rttMs: 78, jitterMs: 8.5, lossRate: 0.015, loadRatio: 0.30},
 }
 
-// NewDefaultService constructs a deterministic, cross-platform 8-relay / 6-AS
-// sandbox backed by real market, reputation, qosroute, and torpath engines.
-// It spawns ZERO background goroutines.
+// NewDefaultService constructs a deterministic 8-relay / 6-AS market and
+// routing sandbox backed by real market, reputation, qosroute, and torpath
+// engines. It spawns ZERO background goroutines.
 func NewDefaultService() (*Service, error) {
 	return NewDefaultServiceWithBus(nil, nil)
 }

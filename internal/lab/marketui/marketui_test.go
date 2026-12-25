@@ -22,6 +22,15 @@ import (
 	"dvpn-sim/internal/runtimeview"
 )
 
+func newTestHandler(svc *Service, authMgr *auth.Manager, bus *events.Bus) http.Handler {
+	mux := http.NewServeMux()
+	NewHandler(svc, authMgr, bus, func() string { return "market-sandbox" }).RegisterRoutes(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		mux.ServeHTTP(w, r)
+	})
+}
+
 func newTestFixture(t *testing.T, strictAuth bool) (*Service, *auth.Manager, *events.Bus, *httptest.Server) {
 	t.Helper()
 	authMgr, err := auth.NewManager([]string{"relay-1", "relay-2", "relay-3"}, strictAuth)
@@ -33,7 +42,7 @@ func newTestFixture(t *testing.T, strictAuth bool) (*Service, *auth.Manager, *ev
 	if err != nil {
 		t.Fatalf("new default service: %v", err)
 	}
-	srv := httptest.NewServer(NewStandaloneHandler(svc, authMgr, bus))
+	srv := httptest.NewServer(newTestHandler(svc, authMgr, bus))
 	t.Cleanup(srv.Close)
 	return svc, authMgr, bus, srv
 }
@@ -114,12 +123,7 @@ func bootstrapMarketCookie(t *testing.T, baseURL string) (*http.Cookie, string) 
 func TestMarketUIRoleIsolationAndAuth(t *testing.T) {
 	_, authMgr, _, srv := newTestFixture(t, false)
 
-	// 1. ListenLoopback refuses non-loopback addresses.
-	if _, err := ListenLoopback("0.0.0.0:17801"); err == nil {
-		t.Fatal("expected ListenLoopback(0.0.0.0:17801) to return error")
-	}
-
-	// 2. Unauthenticated requests -> 401.
+	// 1. Unauthenticated requests -> 401.
 	for _, ep := range []struct {
 		method string
 		path   string
@@ -171,8 +175,8 @@ func TestMarketUIRoleIsolationAndAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewStandaloneHandler(svc, authMgr, nil)
-	badReq := httptest.NewRequest(http.MethodGet, "http://evil.example.com:17801/api/market/state", nil)
+	handler := newTestHandler(svc, authMgr, nil)
+	badReq := httptest.NewRequest(http.MethodGet, "http://evil.example.com:17800/api/market/state", nil)
 	badReq.Header.Set("Authorization", "Bearer "+marketTok)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, badReq)
@@ -742,42 +746,28 @@ func TestMarketUIStrictAuthMode(t *testing.T) {
 		t.Fatalf("strict-auth unauth state want 401, got %d", st1.StatusCode)
 	}
 
-	// 3. /api/auth/login rejects every scope != "market" with 403 even with valid tokens!
+	// 3. Cross-role or invalid Bearer token -> 403 (per auth.AuthorizeScope).
 	for _, other := range []string{auth.ScopeLab, auth.ScopeClient, auth.ScopeDest, auth.ScopeAuditor, auth.RelayScope("relay-1")} {
 		tok, _ := authMgr.TokenFor(other)
-		r, _ := doJSONReq(t, http.MethodPost, srv.URL+"/api/auth/login", nil, nil, map[string]string{
-			"scope": other,
-			"token": tok,
-		})
+		r, _ := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", map[string]string{
+			"Authorization": "Bearer " + tok,
+		}, nil, nil)
 		if r.StatusCode != http.StatusForbidden {
-			t.Fatalf("standalone /api/auth/login scope=%s want 403, got %d", other, r.StatusCode)
+			t.Fatalf("strict-auth cross-role scope=%s want 403, got %d", other, r.StatusCode)
 		}
 	}
-
-	// 4. Wrong token for scope "market" -> 401.
-	badLogin, _ := doJSONReq(t, http.MethodPost, srv.URL+"/api/auth/login", nil, nil, map[string]string{
-		"scope": auth.ScopeMarket,
-		"token": "not-the-right-token",
-	})
-	if badLogin.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("bad market login want 401, got %d", badLogin.StatusCode)
+	badTokResp, _ := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", map[string]string{
+		"Authorization": "Bearer not-the-right-token",
+	}, nil, nil)
+	if badTokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad market bearer token want 403, got %d", badTokResp.StatusCode)
 	}
 
-	// 5. Valid market token -> 200 + Path=/api/market HttpOnly cookie + CSRF token.
+	// 4. Valid ScopeMarket Bearer token -> 200.
 	marketTok, _ := authMgr.TokenFor(auth.ScopeMarket)
-	okLogin, raw := doJSONReq(t, http.MethodPost, srv.URL+"/api/auth/login", nil, nil, map[string]string{
-		"scope": auth.ScopeMarket,
-		"token": marketTok,
-	})
-	if okLogin.StatusCode != http.StatusOK {
-		t.Fatalf("valid market login want 200, got %d: %s", okLogin.StatusCode, string(raw))
-	}
-	cookies := okLogin.Cookies()
-	if len(cookies) != 1 || cookies[0].Name != "dvpn_market_session" || cookies[0].Path != "/api/market" || !cookies[0].HttpOnly {
-		t.Fatalf("unexpected login cookie: %+v", cookies)
-	}
-
-	st2, _ := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", nil, cookies, nil)
+	st2, _ := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", map[string]string{
+		"Authorization": "Bearer " + marketTok,
+	}, nil, nil)
 	if st2.StatusCode != http.StatusOK {
 		t.Fatalf("authenticated strict-auth state want 200, got %d", st2.StatusCode)
 	}
