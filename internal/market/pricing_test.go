@@ -353,7 +353,25 @@ func TestPricingEngineOfferForHandshakeGraceIsolation(t *testing.T) {
 		t.Fatalf("after grace expiry must resolve current C, got (%+v, %v)", got, ok)
 	}
 
-	// 8. When current offer itself expires, both ActiveOffer and OfferForHandshake fail closed.
+	// 8. Mid-handshake price decrease C(5) -> D(3): an in-flight handshake started
+	// during C(5) must immediately receive the newly lowered current price D(3)
+	// rather than pinning the higher retired grace offer C(5).
+	offerD := makeOffer(t, 1, TierStandard, 3, 4)
+	duringC := hikeAt.Add(6 * time.Second)
+	dropAt := hikeAt.Add(p.GraceDuration + time.Second)
+	now = dropAt
+	mustOK(t, e.Activate(offerD))
+	now = dropAt.Add(2 * time.Second)
+	got, ok = e.OfferForHandshake(duringC, true)
+	if !ok || got.Record().PricePerByte != 3 || got.Record().QuoteHash != offerD.Record().QuoteHash {
+		t.Fatalf("mid-handshake price decrease 5->3 must resolve lower current offer D(3), got (%+v, %v)", got, ok)
+	}
+	got, ok = e.OfferForHandshake(duringC, false)
+	if !ok || got.Record().PricePerByte != 3 || got.Record().QuoteHash != offerD.Record().QuoteHash {
+		t.Fatalf("renewal after price decrease must resolve D(3), got (%+v, %v)", got, ok)
+	}
+
+	// 9. When current offer itself expires, both ActiveOffer and OfferForHandshake fail closed.
 	now = time.Unix(genesis+3601, 0)
 	if _, ok := e.ActiveOffer(); ok {
 		t.Fatal("expired current offer must fail ActiveOffer")
@@ -362,7 +380,7 @@ func TestPricingEngineOfferForHandshakeGraceIsolation(t *testing.T) {
 		t.Fatal("expired current offer must fail OfferForHandshake")
 	}
 
-	// 9. Verify directoryCache LookupVerifiedOffer & ExportVerifiedOffers on LocalMarketBackend.
+	// 10. Verify directoryCache LookupVerifiedOffer & ExportVerifiedOffers on LocalMarketBackend.
 	dirNow := testNow()
 	b, err := OpenLocalMarketBackend(t.TempDir()+"/market.json", account(1), 1000, Options{NowFn: func() time.Time { return dirNow }})
 	mustOK(t, err)

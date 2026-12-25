@@ -1470,6 +1470,86 @@ func TestPreDialRevalidationRejectsStaleBackup(t *testing.T) {
 		}
 		assertPublicStatusZeroSecrets(t, mc.PublicStatus(), mc.PrivateFundedGrants(), primary, backup)
 	})
+
+	t.Run("min_stake_offer_lookup_only", func(t *testing.T) {
+		for _, withMarket := range []bool{false, true} {
+			name := "market_nil"
+			if withMarket {
+				name = "market_non_nil"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := setupLocalMultiRelayFixture(t, prices, tiers, denom, 3*time.Minute, 15*time.Minute)
+				bundles, _ := fx.assignDisjointTierPool(t, 2, 15*time.Minute, makeMetrics(fx), tierOrder)
+				wallet, walletPath := fx.mintWallet(t, "alice-minstake-"+name, 12)
+
+				cfg := ManagedCircuitConfig{
+					PubDKG:         fx.dkg.PublicView(),
+					Directory:      fx.currentDir,
+					OfferLookup:    fx.backend,
+					QuoteLookup:    nil, // OfferLookup-only mode
+					MinStake:       3000,
+					Wallet:         wallet,
+					WalletPath:     walletPath,
+					JournalDir:     t.TempDir(),
+					GrantRecoverer: fx.redeemer,
+					BudgetSpec: market.BudgetSpec{
+						VoucherDenomination: denom,
+						PayExitForward:      true,
+						CellSize:            DefaultCellSize,
+						ClientMaxBytes:      12000,
+						MaxPathPricePerByte: 30,
+					},
+					BaseMeterConfig: MeterConfig{
+						RequireEscrowBacked:  true,
+						EscrowPub:            fx.svc.EscrowPub(),
+						PayExitForward:       true,
+						SyncRoundCap:         true,
+						MaxBytes:             12000,
+						GrantTTL:             3 * time.Minute,
+						WindowBytes:          24000,
+						AckIntervalBytes:     1200,
+						ControlRetryInterval: 20 * time.Millisecond,
+						ControlMaxRetries:    5,
+					},
+					FailoverPolicy: qosroute.DefaultPolicy(),
+					DrainTimeout:   2 * time.Second,
+					NowFn:          fx.clock.Now,
+				}
+				if withMarket {
+					cfg.Market = fx.backend
+				}
+
+				mc, err := NewManagedCircuit(context.Background(), cfg, bundles[0], []*privroute.ClientRouteBundle{bundles[1]})
+				if err != nil {
+					t.Fatalf("NewManagedCircuit (MinStake=3000): %v", err)
+				}
+				t.Cleanup(func() { _ = mc.Close() })
+
+				beforeAvail := mc.VoucherPool().AvailableCount()
+				beforeBudget := mc.BudgetStats()
+
+				// Raise MinStake above relay VirtualStake (3000) to enforce rejection
+				// in both OfferLookup-only branches before dialing or touching vouchers.
+				mc.cfg.MinStake = 4000
+
+				if _, err := mc.revalidateRouteBeforeDial(context.Background(), bundles[1], nil, fx.clock.Now()); !errors.Is(err, ErrRouteRevalidationFailed) {
+					t.Fatalf("expected ErrRouteRevalidationFailed for VirtualStake < MinStake (%s), got %v", name, err)
+				}
+				_, err = mc.Step(context.Background(), qosroute.Observation{
+					CircuitID:    mc.ActiveCircuitID(),
+					Disconnected: true,
+					FaultNode:    hex.EncodeToString(bundles[0].Hops[1].Pub),
+				})
+				if !errors.Is(err, ErrRouteRevalidationFailed) {
+					t.Fatalf("expected failover Step ErrRouteRevalidationFailed (%s), got %v", name, err)
+				}
+				if mc.VoucherPool().AvailableCount() != beforeAvail || mc.BudgetStats() != beforeBudget {
+					t.Fatalf("under-staked backup consumed vouchers/budget (%s): avail %d->%d budget %+v->%+v",
+						name, beforeAvail, mc.VoucherPool().AvailableCount(), beforeBudget, mc.BudgetStats())
+				}
+			})
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

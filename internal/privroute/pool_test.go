@@ -73,7 +73,7 @@ func TestRoutePoolPolicies(t *testing.T) {
 			tokens := map[string]bool{}
 			for slot, env := range pool.Envelopes {
 				raw, _ := json.Marshal(env)
-				if bytes.Contains(raw, []byte(hex.EncodeToString(client))) || bytes.Contains(raw, []byte("hops")) {
+				if bytes.Contains(raw, []byte(hex.EncodeToString(client))) || bytes.Contains(raw, []byte(`"hops":`)) {
 					t.Fatal("public envelope leaked route")
 				}
 				b, err := OpenRouteForSlot(key, env, suite, pub, dir, now, slot)

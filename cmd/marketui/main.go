@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -36,6 +37,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onListen 
 
 	listenAddr := fs.String("listen", "127.0.0.1:17801", "loopback listen address (127.0.0.1 or localhost only)")
 	strictAuth := fs.Bool("strict-auth", false, "require explicit POST /api/auth/login with ScopeMarket token")
+	accessFile := fs.String("access-file", "", "optional path to write 0600 role access tokens JSON (for -strict-auth)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -53,6 +55,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onListen 
 	authMgr, err := auth.NewManager(nil, *strictAuth)
 	if err != nil {
 		return fmt.Errorf("init auth manager: %w", err)
+	}
+	if path := strings.TrimSpace(*accessFile); path != "" {
+		if err := authMgr.WriteAccessFile0600(path); err != nil {
+			return fmt.Errorf("write access file: %w", err)
+		}
 	}
 	bus := events.NewBus(256)
 	svc, err := marketui.NewDefaultService()

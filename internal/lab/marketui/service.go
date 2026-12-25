@@ -387,10 +387,16 @@ func (c *sandboxCircuit) CloseAndPreserve(context.Context) error {
 }
 
 type sandboxDialer struct {
-	nextID atomic.Uint64
+	nextID   atomic.Uint64
+	validate func(ctx context.Context, r qosroute.Route) error
 }
 
-func (d *sandboxDialer) Dial(_ context.Context, r qosroute.Route) (qosroute.Circuit, error) {
+func (d *sandboxDialer) Dial(ctx context.Context, r qosroute.Route) (qosroute.Circuit, error) {
+	if d.validate != nil {
+		if err := d.validate(ctx, r); err != nil {
+			return nil, err
+		}
+	}
 	n := d.nextID.Add(1)
 	return &sandboxCircuit{
 		id:      fmt.Sprintf("circ-%d", n),
@@ -507,6 +513,7 @@ func NewDefaultServiceWithBus(bus *events.Bus, runIDFn func() string) (*Service,
 		payExitForward: true,
 		dialer:         &sandboxDialer{},
 	}
+	s.dialer.validate = s.validateRouteForDialLocked
 	baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	s.clockNano.Store(baseTime.UnixNano())
 
@@ -891,11 +898,20 @@ func (s *Service) UpdateQuote(ctx context.Context, req QuoteRequest) (*QuoteResp
 		return nil, fmt.Errorf("activate quote: %w", err)
 	}
 
-	// Recompute routes (best-effort if tight user budget cap was exceeded after a price hike).
+	// Recompute routes; if a price hike exceeds budget or <3 eligible relays remain,
+	// transition cleanly into the degraded PrimaryRoute==nil state and publish snapshot.
 	if err := s.recomputeRoutesAndSyncControllerLocked(ctx, false); err != nil {
-		s.appendLogLocked("quote", r.id, s.activeCircuitIDLocked(),
-			fmt.Sprintf("%s quote %s: %d -> %d uCR/B (nonce=%d); route warning: %v", mode, r.id, oldPrice, newPrice, nextNonce, err))
+		s.waitRetiredDrainsLocked()
+		if isRouteExhaustedErr(err) {
+			s.clearRoutesLocked("No eligible 3-hop route satisfies current health, tier, and budget constraints.")
+			s.appendLogLocked("quote", r.id, "",
+				fmt.Sprintf("%s quote %s: %d -> %d uCR/B (nonce=%d); degraded: no eligible 3-hop route (%v)", mode, r.id, oldPrice, newPrice, nextNonce, err))
+		} else {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("recompute routes after quote: %w", err)
+		}
 	} else {
+		s.waitRetiredDrainsLocked()
 		s.appendLogLocked("quote", r.id, s.activeCircuitIDLocked(),
 			fmt.Sprintf("%s quote %s: %d -> %d uCR/B (nonce=%d, load=%.0f%%)", mode, r.id, oldPrice, newPrice, nextNonce, r.loadRatio*100))
 	}
@@ -1015,6 +1031,9 @@ func (s *Service) RunBenchmark(_ context.Context, req BenchmarkRequest) (*Benchm
 // -----------------------------------------------------------------------------
 
 func (s *Service) handleJitterLocked(ctx context.Context, r *sandboxRelay, resp *SimulateFaultResponse) error {
+	if s.failover == nil || s.primaryRoute == nil {
+		return errors.New("no active circuit for jitter evaluation (sandbox degraded: recover at least 3 AS-disjoint relays)")
+	}
 	activeCirc, activeRoute := s.failover.Active()
 	if activeCirc == nil {
 		return errors.New("no active circuit for jitter evaluation")
@@ -1089,6 +1108,8 @@ func (s *Service) handleJitterLocked(ctx context.Context, r *sandboxRelay, resp 
 }
 
 func (s *Service) handleHighLossLocked(ctx context.Context, r *sandboxRelay, resp *SimulateFaultResponse) error {
+	defer s.waitRetiredDrainsLocked()
+
 	s.advanceClockLocked(10 * time.Second)
 	r.lossRate = min(0.38, max(0.24, r.lossRate+0.12))
 	r.rttMs = min(450, r.rttMs+38)
@@ -1135,19 +1156,27 @@ func (s *Service) handleHighLossLocked(ctx context.Context, r *sandboxRelay, res
 	if err := s.refreshBackendLocked(ctx); err != nil {
 		return fmt.Errorf("refresh after governance sync: %w", err)
 	}
-	if qosSnap.Status == reputation.Restricted {
-		_ = s.recomputeRoutesAndSyncControllerLocked(ctx, true)
-	} else {
-		_ = s.recomputeRoutesAndSyncControllerLocked(ctx, false)
+	resetCtrl := qosSnap.Status == reputation.Restricted
+	if err := s.recomputeRoutesAndSyncControllerLocked(ctx, resetCtrl); err != nil {
+		if isRouteExhaustedErr(err) {
+			s.clearRoutesLocked("Fewer than 3 eligible AS-disjoint relays remain under current health, tier, and budget constraints.")
+		} else {
+			return fmt.Errorf("recompute routes after high_loss: %w", err)
+		}
 	}
 
 	resp.Detail = fmt.Sprintf("High-loss Wilson anomaly on %s (score=%.1f, status=%s -> %s, anomalies=%d, evidence=%s)",
 		r.id, qosSnap.Score, resp.StatusBefore, qosSnap.Status, qosSnap.ConsecutiveAnomalies, resp.EvidencePackHash)
+	if s.primaryRoute == nil {
+		resp.Detail += "; degraded: no eligible 3-hop route available"
+	}
 	s.appendLogLocked("reputation", r.id, s.activeCircuitIDLocked(), resp.Detail)
 	return nil
 }
 
 func (s *Service) handleOutageLocked(ctx context.Context, r *sandboxRelay, resp *SimulateFaultResponse) error {
+	defer s.waitRetiredDrainsLocked()
+
 	r.faulted = true
 	if err := s.backend.AsAccount(r.operator).SetRelayOnline(ctx, r.nodePub, false); err != nil {
 		return fmt.Errorf("set relay offline: %w", err)
@@ -1156,7 +1185,11 @@ func (s *Service) handleOutageLocked(ctx context.Context, r *sandboxRelay, resp 
 		return fmt.Errorf("refresh after outage: %w", err)
 	}
 
-	activeCirc, activeRoute := s.failover.Active()
+	var activeCirc qosroute.Circuit
+	var activeRoute qosroute.Route
+	if s.failover != nil {
+		activeCirc, activeRoute = s.failover.Active()
+	}
 	onActive := activeCirc != nil && slices.Contains(activeRoute.Hops[:], r.x25519Hex)
 
 	if onActive {
@@ -1171,6 +1204,15 @@ func (s *Service) handleOutageLocked(ctx context.Context, r *sandboxRelay, resp 
 				Samples:   samples,
 			})
 			if err != nil {
+				s.waitRetiredDrainsLocked()
+				if isRouteExhaustedErr(err) {
+					s.clearRoutesLocked("Fewer than 3 eligible AS-disjoint relays remain after HardFault outage; active circuit retired and preserved.")
+					resp.FailoverTriggered = false
+					resp.Detail = fmt.Sprintf("HardFault on %s after %d unreachable rounds: active circuit %s retired and preserved; degraded with no eligible 3-hop replacement route",
+						r.id, round+1, activeCirc.ID())
+					s.appendLogLocked("failover", r.id, activeCirc.ID(), resp.Detail)
+					return nil
+				}
 				return fmt.Errorf("outage probe round %d: %w", round+1, err)
 			}
 			if ev != nil {
@@ -1192,9 +1234,15 @@ func (s *Service) handleOutageLocked(ctx context.Context, r *sandboxRelay, resp 
 		return nil
 	}
 
-	// Non-active relay outage: exclude from backup pool and recompute backup route.
+	// Non-active relay outage: exclude from backup pool and recompute routes.
 	s.advanceClockLocked(5 * time.Second)
 	if err := s.recomputeRoutesAndSyncControllerLocked(ctx, false); err != nil {
+		if isRouteExhaustedErr(err) {
+			s.clearRoutesLocked("Fewer than 3 eligible AS-disjoint relays remain under current health, tier, and budget constraints.")
+			resp.Detail = fmt.Sprintf("Outage injected on relay %s; degraded with fewer than 3 eligible AS-disjoint relays remaining", r.id)
+			s.appendLogLocked("failover", r.id, "", resp.Detail)
+			return nil
+		}
 		return err
 	}
 	resp.Detail = fmt.Sprintf("Outage injected on standby relay %s; excluded from market directory and backup pool", r.id)
@@ -1203,12 +1251,16 @@ func (s *Service) handleOutageLocked(ctx context.Context, r *sandboxRelay, resp 
 }
 
 func (s *Service) handleRecoverLocked(ctx context.Context, r *sandboxRelay, resp *SimulateFaultResponse) error {
+	defer s.waitRetiredDrainsLocked()
+
 	r.faulted = false
 	r.rttMs = r.nominalRTT
 	r.jitterMs = r.nominalJit
 	r.lossRate = r.nominalLoss
 	r.loadRatio = r.nominalLoad
-	s.failover.ClearFaultedNode(r.x25519Hex)
+	if s.failover != nil {
+		s.failover.ClearFaultedNode(r.x25519Hex)
+	}
 
 	// If relay was WATCH or RESTRICTED, close clean recovery windows via real QoSScorer
 	// and sync NORMAL status back via signed QualityAuditEvidencePack + GovernanceSyncer.
@@ -1260,9 +1312,18 @@ func (s *Service) handleRecoverLocked(ctx context.Context, r *sandboxRelay, resp
 	if err := s.refreshBackendLocked(ctx); err != nil {
 		return fmt.Errorf("refresh after recovery: %w", err)
 	}
-	_ = s.recomputeRoutesAndSyncControllerLocked(ctx, false)
+	if err := s.recomputeRoutesAndSyncControllerLocked(ctx, s.failover == nil); err != nil {
+		if isRouteExhaustedErr(err) {
+			s.clearRoutesLocked("Fewer than 3 eligible AS-disjoint relays remain; recover additional relays to restore routing.")
+		} else {
+			return fmt.Errorf("recompute routes after recovery: %w", err)
+		}
+	}
 
 	resp.Detail = fmt.Sprintf("Recovered %s to NORMAL & online (score=%.1f)", r.id, r.scorer.Snapshot().Score)
+	if s.primaryRoute == nil {
+		resp.Detail += "; still degraded pending >= 3 eligible AS-disjoint relays"
+	}
 	s.appendLogLocked("recover", r.id, s.activeCircuitIDLocked(), resp.Detail)
 	return nil
 }
@@ -1472,11 +1533,69 @@ func (s *Service) recomputeRoutesAndSyncControllerLocked(ctx context.Context, re
 	return s.installFailoverControllerLocked(ctx, primary.RouteID, primaryHops, backup, backupHops)
 }
 
+func isRouteExhaustedErr(err error) bool {
+	return errors.Is(err, torpath.ErrNoRoute) || errors.Is(err, qosroute.ErrNoBackup)
+}
+
+func (s *Service) validateRouteForDialLocked(ctx context.Context, r qosroute.Route) error {
+	minRank := torpath.TierRank(s.requiredTier)
+	seenAS := make(map[string]bool, 3)
+	var pathPrice uint64
+	for i, xHex := range r.Hops {
+		rel, ok := s.byX25519[xHex]
+		if !ok {
+			return fmt.Errorf("unknown relay hop %s", xHex)
+		}
+		if rel.faulted {
+			return fmt.Errorf("hop %s is faulted", rel.id)
+		}
+		if rel.scorer.Snapshot().Status == reputation.Restricted {
+			return fmt.Errorf("hop %s is RESTRICTED", rel.id)
+		}
+		rec, err := s.backend.GetRelay(ctx, rel.nodePub)
+		if err != nil || !rec.Online || (rec.Status != market.StatusNormal && rec.Status != market.StatusWatch) {
+			return fmt.Errorf("hop %s is ineligible in market directory", rel.id)
+		}
+		if torpath.TierRank(rel.tier) < minRank {
+			return fmt.Errorf("hop %s tier %s below required %s", rel.id, rel.tier, s.requiredTier)
+		}
+		if seenAS[rel.as] {
+			return fmt.Errorf("duplicate AS %s in route", rel.as)
+		}
+		seenAS[rel.as] = true
+		mult := uint64(2)
+		if i == 2 && !s.payExitForward {
+			mult = 1
+		}
+		pathPrice += mult * rel.signedQuote.Quote.PricePerByte
+	}
+	if s.maxPathPricePerByte > 0 && pathPrice > s.maxPathPricePerByte {
+		return fmt.Errorf("route price %d exceeds max %d", pathPrice, s.maxPathPricePerByte)
+	}
+	return nil
+}
+
+func (s *Service) clearRoutesLocked(reason string) {
+	if s.failover != nil {
+		s.waitRetiredDrainsLocked()
+		_ = s.failover.Close()
+		s.historicalFailovers = append(s.historicalFailovers, s.failover.Events()...)
+		s.historicalRetired += len(s.failover.RetiredCircuits())
+		s.failover = nil
+	}
+	s.primaryRoute = nil
+	s.backupRoute = nil
+	s.backupNote = reason
+	s.probeRound = 0
+}
+
 func (s *Service) installFailoverControllerLocked(ctx context.Context, primaryID string, primaryHops [3]string, backup *RouteSelectionView, backupHops [3]string) error {
 	if s.failover != nil {
+		s.waitRetiredDrainsLocked()
 		s.historicalFailovers = append(s.historicalFailovers, s.failover.Events()...)
 		s.historicalRetired += len(s.failover.RetiredCircuits())
 		_ = s.failover.Close()
+		s.failover = nil
 	}
 
 	expires := s.now().Add(7 * 24 * time.Hour)
@@ -1754,12 +1873,12 @@ func (s *Service) publishSnapshotLocked() *MarketSnapshot {
 		sumRep += qSnap.Score
 
 		membership := "STANDBY"
-		if role, ok := primaryRoles[r.id]; ok {
+		if r.faulted || !rec.Online || qSnap.Status == reputation.Restricted {
+			membership = "EXCLUDED"
+		} else if role, ok := primaryRoles[r.id]; ok {
 			membership = role
 		} else if role, ok := backupRoles[r.id]; ok {
 			membership = role
-		} else if r.faulted || !rec.Online || qSnap.Status == reputation.Restricted {
-			membership = "EXCLUDED"
 		}
 
 		relayViews = append(relayViews, RelayMarketView{

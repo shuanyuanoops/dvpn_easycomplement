@@ -782,3 +782,310 @@ func TestMarketUIStrictAuthMode(t *testing.T) {
 		t.Fatalf("authenticated strict-auth state want 200, got %d", st2.StatusCode)
 	}
 }
+
+func TestMarketUIRelayExhaustionAndFullRecovery(t *testing.T) {
+	_, _, _, srv := newTestFixture(t, false)
+	cookie, csrf := bootstrapMarketCookie(t, srv.URL)
+	headers := map[string]string{
+		"Origin":        srv.URL,
+		auth.CSRFHeader: csrf,
+	}
+
+	fetchState := func() *MarketSnapshot {
+		t.Helper()
+		resp, raw := doJSONReq(t, http.MethodGet, srv.URL+"/api/market/state", nil, []*http.Cookie{cookie}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/market/state want 200, got %d: %s", resp.StatusCode, string(raw))
+		}
+		var snap MarketSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		return &snap
+	}
+
+	assertInvariants := func(label string, snap *MarketSnapshot) {
+		t.Helper()
+		if snap == nil {
+			t.Fatalf("%s: nil snapshot", label)
+		}
+		if snap.Summary.SlashedCount != 0 {
+			t.Fatalf("%s: invariant violation SlashedCount=%d", label, snap.Summary.SlashedCount)
+		}
+		byID := make(map[string]RelayMarketView, len(snap.Relays))
+		for _, r := range snap.Relays {
+			byID[r.RelayID] = r
+			if r.Status == "SLASHED" {
+				t.Fatalf("%s: relay %s must never be SLASHED", label, r.RelayID)
+			}
+			if r.Faulted || !r.Online || r.Status == "RESTRICTED" {
+				if r.RouteMembership != "EXCLUDED" {
+					t.Fatalf("%s: excluded relay %s (faulted=%t online=%t status=%s) labeled %q, want EXCLUDED",
+						label, r.RelayID, r.Faulted, r.Online, r.Status, r.RouteMembership)
+				}
+				if strings.HasPrefix(r.RouteMembership, "PRIMARY") || strings.HasPrefix(r.RouteMembership, "BACKUP") {
+					t.Fatalf("%s: excluded relay %s must never be labeled PRIMARY/BACKUP (%q)", label, r.RelayID, r.RouteMembership)
+				}
+			}
+		}
+		checkRoute := func(kind string, rv *RouteSelectionView) {
+			if rv == nil {
+				return
+			}
+			if len(rv.Hops) != 3 {
+				t.Fatalf("%s: %s route want 3 hops, got %d", label, kind, len(rv.Hops))
+			}
+			seenAS := map[string]bool{}
+			for _, h := range rv.Hops {
+				rel, ok := byID[h.RelayID]
+				if !ok {
+					t.Fatalf("%s: %s route hop %s missing from relays", label, kind, h.RelayID)
+				}
+				if rel.Faulted || !rel.Online || rel.Status == "RESTRICTED" {
+					t.Fatalf("%s: %s route contains ineligible relay %s (faulted=%t online=%t status=%s)",
+						label, kind, h.RelayID, rel.Faulted, rel.Online, rel.Status)
+				}
+				if seenAS[rel.AS] {
+					t.Fatalf("%s: %s route duplicates AS %s", label, kind, rel.AS)
+				}
+				seenAS[rel.AS] = true
+			}
+		}
+		checkRoute("primary", snap.PrimaryRoute)
+		checkRoute("backup", snap.BackupRoute)
+
+		// Verify GET /api/market/state stays 100% synchronized with returned snapshot.
+		live := fetchState()
+		if live.Version != snap.Version || live.ActiveCircuitID != snap.ActiveCircuitID ||
+			(live.PrimaryRoute == nil) != (snap.PrimaryRoute == nil) ||
+			(live.BackupRoute == nil) != (snap.BackupRoute == nil) {
+			t.Fatalf("%s: snapshot desync between response (v=%d circ=%q primary=%v) and GET state (v=%d circ=%q primary=%v)",
+				label, snap.Version, snap.ActiveCircuitID, snap.PrimaryRoute != nil,
+				live.Version, live.ActiveCircuitID, live.PrimaryRoute != nil)
+		}
+	}
+
+	postFault := func(relayID, action string) (*http.Response, []byte, *SimulateFaultResponse) {
+		t.Helper()
+		resp, raw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/simulate-fault", headers, []*http.Cookie{cookie}, SimulateFaultRequest{
+			RelayID: relayID,
+			Action:  action,
+		})
+		if resp.StatusCode == http.StatusOK {
+			var parsed SimulateFaultResponse
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Fatalf("decode fault %s/%s: %v", relayID, action, err)
+			}
+			return resp, raw, &parsed
+		}
+		return resp, raw, nil
+	}
+
+	// 1. Restrict relay-1, relay-2, relay-3 via high_loss (2 windows each -> NORMAL -> WATCH -> RESTRICTED).
+	for _, id := range []string{"relay-1", "relay-2", "relay-3"} {
+		for step := 1; step <= 2; step++ {
+			resp, raw, parsed := postFault(id, "high_loss")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("high_loss #%d on %s want 200, got %d: %s", step, id, resp.StatusCode, string(raw))
+			}
+			assertInvariants("high_loss-"+id, parsed.Snapshot)
+		}
+	}
+
+	// 2. Outage relay-4, relay-5, relay-6. After relay-6 goes down, only relay-7 (AS1) and relay-8 (AS2)
+	// remain eligible (< 3), so the sandbox MUST enter degraded state (200 OK, PrimaryRoute == nil).
+	var degradedSnap *MarketSnapshot
+	for _, id := range []string{"relay-4", "relay-5", "relay-6"} {
+		resp, raw, parsed := postFault(id, "outage")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("outage on %s want 200, got %d: %s", id, resp.StatusCode, string(raw))
+		}
+		assertInvariants("outage-"+id, parsed.Snapshot)
+		degradedSnap = parsed.Snapshot
+	}
+	if degradedSnap.PrimaryRoute != nil || degradedSnap.BackupRoute != nil || degradedSnap.ActiveCircuitID != "" {
+		t.Fatalf("expected degraded state with PrimaryRoute==nil after <3 relays remain, got primary=%+v backup=%+v circ=%q",
+			degradedSnap.PrimaryRoute, degradedSnap.BackupRoute, degradedSnap.ActiveCircuitID)
+	}
+	if degradedSnap.BackupNote == "" {
+		t.Fatal("expected non-empty BackupNote explaining degraded state")
+	}
+
+	// 3. While degraded (2 relays still healthy), jitter and quote MUST NOT panic or desync snapshot.
+	jitResp, _, _ := postFault("relay-7", "jitter")
+	if jitResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("jitter while degraded want clean 400, got %d", jitResp.StatusCode)
+	}
+	assertInvariants("after-degraded-jitter", fetchState())
+
+	// Quote on healthy relay-7 while degraded succeeds cleanly (200, PrimaryRoute stays nil, updated price reflected).
+	qResp, qRaw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:      "relay-7",
+		Mode:         "manual",
+		PricePerByte: 2,
+	})
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("quote on healthy relay-7 while degraded want 200, got %d: %s", qResp.StatusCode, string(qRaw))
+	}
+	var qParsed QuoteResponse
+	if err := json.Unmarshal(qRaw, &qParsed); err != nil {
+		t.Fatalf("decode quote response: %v", err)
+	}
+	if qParsed.NewPrice != 2 || qParsed.Snapshot.PrimaryRoute != nil {
+		t.Fatalf("expected degraded quote update with price=2 and PrimaryRoute==nil, got %+v", qParsed)
+	}
+	assertInvariants("after-degraded-quote-healthy", qParsed.Snapshot)
+
+	// Quote on offline/restricted relay returns clean 400 without mutating snapshot.
+	badQResp, _ := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:      "relay-1",
+		Mode:         "manual",
+		PricePerByte: 6,
+	})
+	if badQResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("quote on RESTRICTED relay-1 want 400, got %d", badQResp.StatusCode)
+	}
+	assertInvariants("after-degraded-quote-restricted", fetchState())
+
+	// 4. Exhaust the remaining 2 relays (relay-7 is TierBasic -> RestrictedWindows=3, relay-8 via outage -> offline).
+	for step := 1; step <= 3; step++ {
+		resp, raw, parsed := postFault("relay-7", "high_loss")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("high_loss #%d on relay-7 want 200, got %d: %s", step, resp.StatusCode, string(raw))
+		}
+		wantStatus := "WATCH"
+		if step == 3 {
+			wantStatus = "RESTRICTED"
+		}
+		if parsed.StatusAfter != wantStatus {
+			t.Fatalf("high_loss #%d on TierBasic relay-7 want StatusAfter=%s, got %q", step, wantStatus, parsed.StatusAfter)
+		}
+		assertInvariants("high_loss-relay-7", parsed.Snapshot)
+	}
+	resp8, raw8, parsed8 := postFault("relay-8", "outage")
+	if resp8.StatusCode != http.StatusOK {
+		t.Fatalf("outage on relay-8 want 200, got %d: %s", resp8.StatusCode, string(raw8))
+	}
+	allDownSnap := parsed8.Snapshot
+	assertInvariants("all-8-faulted", allDownSnap)
+	if allDownSnap.PrimaryRoute != nil || allDownSnap.BackupRoute != nil || allDownSnap.ActiveCircuitID != "" {
+		t.Fatalf("expected nil routes when all 8 relays faulted, got primary=%+v backup=%+v circ=%q",
+			allDownSnap.PrimaryRoute, allDownSnap.BackupRoute, allDownSnap.ActiveCircuitID)
+	}
+	for _, r := range allDownSnap.Relays {
+		if r.RouteMembership != "EXCLUDED" {
+			t.Fatalf("all-8-faulted: relay %s want EXCLUDED, got %q", r.RelayID, r.RouteMembership)
+		}
+	}
+
+	// Jitter and quote with 0 eligible relays remain panic-free and keep snapshot consistent.
+	if r, _, _ := postFault("relay-8", "jitter"); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("jitter with 0 relays want 400, got %d", r.StatusCode)
+	}
+	if r, _ := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:      "relay-8",
+		Mode:         "manual",
+		PricePerByte: 2,
+	}); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("quote with 0 healthy relays want 400, got %d", r.StatusCode)
+	}
+	assertInvariants("zero-relays-after-jitter-quote", fetchState())
+
+	// 5. Recover relays one by one:
+	// - First 2 relays (AS1, AS2): still degraded (PrimaryRoute == nil).
+	// - 3rd relay (AS3): PrimaryRoute + active circuit MUST immediately restore!
+	// - Remaining relays (AS4..AS6, AS1, AS2): both PrimaryRoute + disjoint BackupRoute restore!
+	recoverOrder := []string{"relay-1", "relay-2", "relay-3", "relay-4", "relay-5", "relay-6", "relay-7", "relay-8"}
+	var finalSnap *MarketSnapshot
+	for idx, id := range recoverOrder {
+		resp, raw, parsed := postFault(id, "recover")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("recover %s want 200, got %d: %s", id, resp.StatusCode, string(raw))
+		}
+		if parsed.StatusAfter != "NORMAL" {
+			t.Fatalf("recover %s want StatusAfter=NORMAL, got %q", id, parsed.StatusAfter)
+		}
+		assertInvariants("recover-"+id, parsed.Snapshot)
+		if idx < 2 {
+			if parsed.Snapshot.PrimaryRoute != nil {
+				t.Fatalf("after recovering %d relays, PrimaryRoute must remain nil", idx+1)
+			}
+		} else {
+			if parsed.Snapshot.PrimaryRoute == nil || len(parsed.Snapshot.PrimaryRoute.Hops) != 3 || parsed.Snapshot.ActiveCircuitID == "" {
+				t.Fatalf("after recovering %d distinct-AS relays, expected valid 3-hop PrimaryRoute + active circuit, got primary=%+v circ=%q",
+					idx+1, parsed.Snapshot.PrimaryRoute, parsed.Snapshot.ActiveCircuitID)
+			}
+		}
+		finalSnap = parsed.Snapshot
+	}
+
+	if finalSnap.PrimaryRoute == nil || finalSnap.BackupRoute == nil || !finalSnap.BackupRoute.DisjointFromMain {
+		t.Fatalf("after full recovery want valid PrimaryRoute + disjoint BackupRoute, got primary=%+v backup=%+v",
+			finalSnap.PrimaryRoute, finalSnap.BackupRoute)
+	}
+	if finalSnap.Summary.OnlineRelays != 8 || finalSnap.Summary.NormalCount != 8 || finalSnap.Summary.RestrictedCount != 0 {
+		t.Fatalf("after full recovery unexpected summary: %+v", finalSnap.Summary)
+	}
+
+	// Verify restored FailoverController works cleanly for both jitter suppression and HardFault failover.
+	jitOK, jitRaw, jitParsed := postFault(finalSnap.PrimaryRoute.Hops[0].RelayID, "jitter")
+	if jitOK.StatusCode != http.StatusOK || !jitParsed.HysteresisSuppressed {
+		t.Fatalf("post-recovery jitter want 200 suppressed, got %d: %s", jitOK.StatusCode, string(jitRaw))
+	}
+	outOK, outRaw, outParsed := postFault(finalSnap.PrimaryRoute.Hops[0].RelayID, "outage")
+	if outOK.StatusCode != http.StatusOK || !outParsed.FailoverTriggered {
+		t.Fatalf("post-recovery outage want 200 failover, got %d: %s", outOK.StatusCode, string(outRaw))
+	}
+	assertInvariants("post-recovery-failover", outParsed.Snapshot)
+
+	// 6. Verify UpdateQuote price-hike budget exhaustion enters clean degraded state (PrimaryRoute==nil)
+	// and price reduction restores routing.
+	recBack, recBackRaw, _ := postFault(finalSnap.PrimaryRoute.Hops[0].RelayID, "recover")
+	if recBack.StatusCode != http.StatusOK {
+		t.Fatalf("recover before budget test failed: %d %s", recBack.StatusCode, string(recBackRaw))
+	}
+	// Require high_assurance (only relay-1=6, relay-2=7, relay-3=5 -> biPrice = 2*(6+7+5)=36).
+	stResp, stRaw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/strategy", headers, []*http.Cookie{cookie}, StrategyRequest{
+		Strategy:            "low_cost",
+		RequiredTier:        "high_assurance",
+		MaxPathPricePerByte: 36,
+	})
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("strategy high_assurance cap=36 failed: %d %s", stResp.StatusCode, string(stRaw))
+	}
+	// Hike relay-3 from 5 -> 9 (biPrice becomes 44 > 36) -> must degrade cleanly (200, PrimaryRoute==nil).
+	hikeResp, hikeRaw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:      "relay-3",
+		Mode:         "manual",
+		PricePerByte: 9,
+	})
+	if hikeResp.StatusCode != http.StatusOK {
+		t.Fatalf("budget-exceeding quote hike want 200 degraded, got %d: %s", hikeResp.StatusCode, string(hikeRaw))
+	}
+	var hikeParsed QuoteResponse
+	if err := json.Unmarshal(hikeRaw, &hikeParsed); err != nil {
+		t.Fatal(err)
+	}
+	if hikeParsed.Snapshot.PrimaryRoute != nil {
+		t.Fatalf("expected PrimaryRoute==nil after budget-exceeding quote hike, got %+v", hikeParsed.Snapshot.PrimaryRoute)
+	}
+	assertInvariants("after-budget-hike-degraded", hikeParsed.Snapshot)
+
+	// Lower relay-3 back to 5 -> biPrice=36 <= 36 -> restores PrimaryRoute cleanly!
+	dropResp, dropRaw := doJSONReq(t, http.MethodPost, srv.URL+"/api/market/quote", headers, []*http.Cookie{cookie}, QuoteRequest{
+		RelayID:      "relay-3",
+		Mode:         "manual",
+		PricePerByte: 5,
+	})
+	if dropResp.StatusCode != http.StatusOK {
+		t.Fatalf("quote drop recovery want 200, got %d: %s", dropResp.StatusCode, string(dropRaw))
+	}
+	var dropParsed QuoteResponse
+	if err := json.Unmarshal(dropRaw, &dropParsed); err != nil {
+		t.Fatal(err)
+	}
+	if dropParsed.Snapshot.PrimaryRoute == nil || len(dropParsed.Snapshot.PrimaryRoute.Hops) != 3 {
+		t.Fatalf("expected PrimaryRoute restored after price drop, got %+v", dropParsed.Snapshot.PrimaryRoute)
+	}
+	assertInvariants("after-budget-drop-restored", dropParsed.Snapshot)
+}

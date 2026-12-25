@@ -208,9 +208,12 @@ func (e *PricingEngine) ActiveOffer() (VerifiedOffer, bool) {
 // OfferForHandshake returns the verified offer governing a voucher order on a
 // circuit whose trusted handshake began at startedAt. A retired grace offer is
 // ONLY returned when allowGrace is true (initial funding, never renewals),
-// startedAt falls in [g.since, g.retiredAt), now < g.graceUntil, and the
-// retired offer itself remains valid at now. Otherwise it returns the current
-// active offer (never weakening the current floor).
+// startedAt falls in [g.since, g.retiredAt), now < g.graceUntil, the retired
+// offer itself remains valid at now, and its price does not exceed the current
+// active price (so grace protects in-flight handshakes across price hikes and
+// same-price refreshes, while a mid-handshake price decrease immediately lets
+// clients pay the newly lowered current price). Otherwise it returns the
+// current active offer (never weakening the current floor).
 func (e *PricingEngine) OfferForHandshake(startedAt time.Time, allowGrace bool) (VerifiedOffer, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -224,7 +227,8 @@ func (e *PricingEngine) OfferForHandshake(startedAt time.Time, allowGrace bool) 
 	if allowGrace && !startedAt.IsZero() && startedAt.Before(e.current.since) {
 		for _, g := range e.grace {
 			if !startedAt.Before(g.since) && startedAt.Before(g.retiredAt) &&
-				now.Before(g.graceUntil) && g.offer.validAt(now) {
+				now.Before(g.graceUntil) && g.offer.validAt(now) &&
+				g.offer.record.PricePerByte <= e.current.offer.record.PricePerByte {
 				return g.offer, true
 			}
 		}

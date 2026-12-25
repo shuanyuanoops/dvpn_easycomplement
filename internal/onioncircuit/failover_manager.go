@@ -1283,6 +1283,9 @@ func (m *ManagedCircuit) revalidateRouteBeforeDial(
 				}
 				offer = vo
 			} else if m.cfg.OfferLookup != nil {
+				if m.cfg.MinStake > 0 && rec.VirtualStake < m.cfg.MinStake {
+					return out, fmt.Errorf("%w: hop %d virtual stake %d below min_stake %d", ErrRouteRevalidationFailed, i, rec.VirtualStake, m.cfg.MinStake)
+				}
 				vo, ook := m.cfg.OfferLookup.LookupVerifiedOffer(nodePub, now)
 				if !ook || !vo.ValidAt(now) {
 					return out, fmt.Errorf("%w: hop %d missing or expired verified offer", ErrRouteRevalidationFailed, i)
@@ -1290,6 +1293,7 @@ func (m *ManagedCircuit) revalidateRouteBeforeDial(
 				orec := vo.Record()
 				if vo.Epoch() != bundle.Epoch ||
 					orec.X25519Pub != rec.X25519Pub ||
+					orec.VirtualStake != rec.VirtualStake ||
 					orec.QuoteHash != rec.QuoteHash ||
 					orec.QuoteNonce != rec.QuoteNonce ||
 					orec.PricePerByte != rec.PricePerByte ||
@@ -1312,6 +1316,9 @@ func (m *ManagedCircuit) revalidateRouteBeforeDial(
 			if vo.Epoch() != bundle.Epoch || !rec.Online ||
 				(rec.Status != market.StatusNormal && rec.Status != market.StatusWatch) {
 				return out, fmt.Errorf("%w: hop %d offer not admissible", ErrRouteRevalidationFailed, i)
+			}
+			if m.cfg.MinStake > 0 && rec.VirtualStake < m.cfg.MinStake {
+				return out, fmt.Errorf("%w: hop %d virtual stake %d below min_stake %d", ErrRouteRevalidationFailed, i, rec.VirtualStake, m.cfg.MinStake)
 			}
 			if rec.X25519Pub != hopX25519 {
 				return out, fmt.Errorf("%w: hop %d X25519 key rotated after route issuance", ErrRouteRevalidationFailed, i)
