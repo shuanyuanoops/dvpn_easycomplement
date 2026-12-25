@@ -513,7 +513,7 @@
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     const vh = window.innerHeight || document.documentElement.clientHeight || 800;
 
-    menu.style.minWidth = Math.max(Math.round(rect.width), 120) + "px";
+    menu.style.minWidth = Math.round(rect.width) + "px";
     menu.style.maxWidth = Math.max(240, vw - margin * 2) + "px";
     menu.style.visibility = "hidden";
     menu.style.left = "0px";
