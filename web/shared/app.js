@@ -602,9 +602,10 @@
 
     function syncTrigger() {
       const idx = sel.selectedIndex;
-      const opt = idx >= 0 && sel.options[idx] ? sel.options[idx] : sel.options[0];
+      const opt = idx >= 0 && sel.options[idx] ? sel.options[idx] : null;
       labelSpan.textContent = opt ? opt.textContent : "";
       btn.disabled = !!sel.disabled;
+      wrapper.hidden = !!sel.hidden;
       wrapper.classList.toggle("is-disabled", !!sel.disabled);
 
       // Keep invisible width sizers so inline selects never jump horizontally when switching options.
@@ -650,7 +651,7 @@
       focusedIdx = Math.max(0, sel.selectedIndex);
       for (let i = 0; i < sel.options.length; i++) {
         const opt = sel.options[i];
-        const isSel = opt.value === curVal && (sel.selectedIndex === i || sel.selectedIndex < 0);
+        const isSel = sel.selectedIndex === i && opt.value === curVal;
         const item = document.createElement("button");
         item.type = "button";
         item.className = "dvpn-select-opt" + (isSel ? " is-selected" : "");
@@ -742,8 +743,9 @@
         get: function () { return nativeSelectValDesc.get.call(sel); },
         set: function (v) {
           const prev = nativeSelectValDesc.get.call(sel);
+          const prevIdx = sel.selectedIndex;
           nativeSelectValDesc.set.call(sel, v);
-          if (prev !== String(v)) syncTrigger();
+          if (prev !== nativeSelectValDesc.get.call(sel) || prevIdx !== sel.selectedIndex) syncTrigger();
         },
       });
     }
@@ -757,7 +759,7 @@
           positionMenu(btn, menu);
         }
       });
-      mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "selected"] });
+      mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "selected", "hidden"] });
     }
 
     syncTrigger();
