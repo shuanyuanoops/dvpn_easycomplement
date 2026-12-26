@@ -308,6 +308,10 @@ func (v *BlindVoucher) Clone() *BlindVoucher {
 // (SHA-384, 48B salt), and blinds it with uniform random r coprime to N.
 // Returns the 256-byte blindedMsg to send to the Issuer and the client-local BlindingState.
 func PrepareAndBlind(ks *PublicKeySet) (blindedMsg []byte, state *BlindingState, err error) {
+	return prepareSalt(ks, nil)
+}
+
+func prepareSalt(ks *PublicKeySet, bind func([]byte) [16]byte) ([]byte, *BlindingState, error) {
 	if err := ks.Validate(); err != nil {
 		return nil, nil, err
 	}
@@ -322,6 +326,9 @@ func PrepareAndBlind(ks *PublicKeySet) (blindedMsg []byte, state *BlindingState,
 	rPub, rPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, err
+	}
+	if bind != nil {
+		salt = bind(rPub)
 	}
 	ti, err := TokenInput(salt[:], rPub)
 	if err != nil {

@@ -199,6 +199,7 @@ func startEscrowd(cfg escrowdConfig) (*runningEscrowd, error) {
 		}
 		var err error
 		evmBe, err = escrow.NewEVMTreasuryBackend(escrow.EVMBackendConfig{
+			ReviewDir:               os.Getenv("DVPN_REVIEW_DIR"),
 			RPCURL:                  cfg.EVMRPC,
 			LabAnvilGasCap:          cfg.LabAnvilGasCap,
 			ContractAddr:            cfg.EVMTreasury,

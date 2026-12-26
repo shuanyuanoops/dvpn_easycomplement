@@ -36,7 +36,9 @@
     }
 
     const msgs = data.messages || [];
-    const bobMsgs = msgs.filter((m) => m.to === "bob" || m.to === "public");
+    const boxSel = document.getElementById("sel-dest-box");
+    const boxFilter = (boxSel && boxSel.value) || "all";
+    const bobMsgs = boxFilter === "all" ? msgs : msgs.filter((m) => m.to === boxFilter);
     setTextIfChanged("d-bob-count", bobMsgs.length + " 条");
     if (bobMsgs.length > 0) {
       setTextIfChanged("d-last-remote", bobMsgs[bobMsgs.length - 1].observed_remote || "-");
@@ -71,7 +73,7 @@
             : "";
           return (
             '<div class="chat-row incoming">' +
-            '  <div class="chat-meta"><strong>' + U.esc(from) + '</strong>' + proto +
+            '  <div class="chat-meta"><strong>' + U.esc(from) + ' → ' + U.esc(m.to || "bob") + '</strong>' + proto +
             '  <span class="mono">' + U.esc(m.observed_remote || "") + '</span>' +
             '  <span>' + U.esc(m.received_at || "") + '</span></div>' +
             '  <div class="chat-bubble">' + U.esc(m.body) + '</div>' +
@@ -87,6 +89,10 @@
     const inp = document.getElementById("inp-bob-reply");
     if (inp) {
       inp.oninput = () => { replyDirty = true; };
+    }
+    const boxSel = document.getElementById("sel-dest-box");
+    if (boxSel) {
+      boxSel.onchange = () => { if (lastData) { lastChatSig = ""; render(lastData); } };
     }
     document.getElementById("btn-d-refresh").onclick = () => scheduler.requestNow();
     document.getElementById("btn-save-reply").onclick = async () => {

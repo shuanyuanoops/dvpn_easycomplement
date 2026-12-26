@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>区块浏览 · dVPN-sim</title>
+  <link rel="stylesheet" href="/static/styles.css"/>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-left"><span class="brand"><span class="brand-dot"></span>区块浏览</span>
+    <span class="pill info">Anvil · 31337</span><span class="pill ok">只读 RPC</span>
+  </div>
+  <span id="stamp" class="muted" aria-live="polite">正在查询…</span>
+</header>
+<main class="container chain">
+  <section class="panel">
+    <div class="panel-head"><h1 class="panel-title">积分账本 <span class="mono" id="height"></span></h1>
+      <button id="latest" type="button">刷新最新块</button>
+    </div>
+    <div class="panel-body">
+      <div id="identity" class="chain-identity"></div>
+      <div class="kpi-strip" id="buckets"></div>
+      <details><summary>在另一终端独立核验</summary>
+        <p class="muted">只需回环 RPC 与合约地址。可追加 <code>-q 块号</code> 或 <code>-q 交易哈希</code>。</p>
+        <code id="verify"></code>
+      </details>
+    </div>
+  </section>
+  <section class="panel">
+    <div class="panel-head"><h2 class="panel-title">合约交易</h2>
+      <form id="lookup"><input type="text" id="query" placeholder="输入块号或完整交易哈希" aria-label="块号或完整交易哈希" autocomplete="off"/><button class="primary">查询</button></form>
+    </div>
+    <div id="fault" class="notice err" hidden role="alert"></div>
+    <div id="transactions"></div>
+    <div class="panel-body"><button type="button" id="older" hidden>更早的区块</button> <span class="muted">展开交易核对回执、事件和余额变化。金额单位为 μCR。</span></div>
+  </section>
+</main>
+<script src="/static/app.js"></script><script src="/auditor/chain.js"></script>
+</body></html>

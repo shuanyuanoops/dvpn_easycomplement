@@ -33,6 +33,7 @@ type OnChainAuditEvent struct {
 // directly from the on-chain DVPNVoucherTreasury contract without admin tokens
 // or private keys.
 type TreasuryAuditSnapshot struct {
+	Paid            map[string]uint64   `json:"-"`
 	Source          string              `json:"source"`
 	LatestBlock     uint64              `json:"latest_block"`
 	ContractAddress string              `json:"contract_address"`
@@ -81,13 +82,17 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, fmt.Errorf("auditor: invalid contract address: %w", err)
 	}
 	cli := NewEVMClient(rpcURL, 0)
+	defer cli.http.CloseIdleConnections()
 
 	latestBlk, err := cli.BlockNumber(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("auditor: eth_blockNumber: %w", err)
 	}
 
-	rawCons, err := cli.Call(ctx, nil, contract, abiEncodeCall("conservationStatus()"))
+	read := func(method string) ([]byte, error) {
+		return cli.callAt(ctx, nil, contract, abiEncodeCall(method), fmt.Sprintf("0x%x", latestBlk))
+	}
+	rawCons, err := read("conservationStatus()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: conservationStatus(): %w", err)
 	}
@@ -119,7 +124,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	rawAdmin, err := cli.Call(ctx, nil, contract, abiEncodeCall("admin()"))
+	rawAdmin, err := read("admin()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: admin(): %w", err)
 	}
@@ -128,7 +133,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	rawVva, err := cli.Call(ctx, nil, contract, abiEncodeCall("vva()"))
+	rawVva, err := read("vva()")
 	if err != nil {
 		return nil, fmt.Errorf("auditor: vva(): %w", err)
 	}
@@ -137,7 +142,19 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		return nil, err
 	}
 
-	paused, err := cli.TreasuryPaused(ctx, contract)
+	st, err := read("totalStaked()")
+	if err != nil {
+		return nil, err
+	}
+	staked, err := decodeWordUint64(st, 0)
+	if err != nil {
+		return nil, err
+	}
+	pa, err := read("paused()")
+	if err != nil {
+		return nil, err
+	}
+	paused, err := decodeWordBool(pa, 0)
 	if err != nil {
 		return nil, fmt.Errorf("auditor: paused(): %w", err)
 	}
@@ -176,6 +193,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		"grant_refunded":          0,
 	}
 
+	paid := make(map[string]uint64)
 	events := make([]OnChainAuditEvent, 0, len(logs))
 	for _, lg := range logs {
 		if lg.Removed || len(lg.Topics) == 0 {
@@ -186,12 +204,14 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		data := decodeHexData(lg.Data)
 		ev := OnChainAuditEvent{
 			Block:  blk,
-			TxHash: shortAddrHex(lg.TxHash),
+			TxHash: lg.TxHash,
 		}
 		switch t0 {
 		case tDep:
 			counts["credit_deposited"]++
-			counts["admin_actions"]++
+			if blk > fromBlock {
+				counts["admin_actions"]++
+			}
 			amt, _ := decodeWordUint64(data, 0)
 			acct := ""
 			if len(lg.Topics) >= 2 {
@@ -201,7 +221,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			ev.Severity = "warn"
 			ev.Amount = amt
-			ev.Summary = fmt.Sprintf("管理员增发积分 +%d μCR → %s", amt, acct)
+			ev.Summary = fmt.Sprintf("积分入账 +%d μCR → %s", amt, acct)
 		case tPaused:
 			counts["paused_updated"]++
 			counts["admin_actions"]++
@@ -210,10 +230,10 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			if p {
 				ev.Severity = "warn"
-				ev.Summary = "管理员暂停了全网账本"
+				ev.Summary = "多签暂停购券、授权及结算"
 			} else {
 				ev.Severity = "ok"
-				ev.Summary = "管理员恢复了全网账本"
+				ev.Summary = "多签恢复账本"
 			}
 		case tAdmin:
 			if blk > fromBlock {
@@ -223,9 +243,9 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			ev.Severity = "warn"
 			if len(lg.Topics) >= 3 {
-				ev.Summary = fmt.Sprintf("管理员地址变更 %s → %s", topicAddrShort(lg.Topics[1]), topicAddrShort(lg.Topics[2]))
+				ev.Summary = fmt.Sprintf("部署账户更新 %s → %s", topicAddrShort(lg.Topics[1]), topicAddrShort(lg.Topics[2]))
 			} else {
-				ev.Summary = "管理员地址变更"
+				ev.Summary = "部署账户更新"
 			}
 		case tVva:
 			if blk > fromBlock {
@@ -235,9 +255,9 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "admin"
 			ev.Severity = "warn"
 			if len(lg.Topics) >= 3 {
-				ev.Summary = fmt.Sprintf("发券验签方(VVA)地址变更 %s → %s", topicAddrShort(lg.Topics[1]), topicAddrShort(lg.Topics[2]))
+				ev.Summary = fmt.Sprintf("提交账户更新 %s → %s", topicAddrShort(lg.Topics[1]), topicAddrShort(lg.Topics[2]))
 			} else {
-				ev.Summary = "发券验签方(VVA)地址变更"
+				ev.Summary = "提交账户更新"
 			}
 		case tGrace:
 			if blk > fromBlock {
@@ -280,11 +300,14 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "ledger"
 			ev.Severity = "info"
 			ev.Amount = funded
-			ev.Summary = fmt.Sprintf("匿名盲券兑换锁仓（%d μCR，无买单人关联）", funded)
+			ev.Summary = fmt.Sprintf("盲券兑换锁仓（%d μCR）", funded)
 		case tSettle:
 			counts["receipt_settled"]++
 			deltaBytes, _ := decodeWordUint64(data, 2)
 			deltaAmt, _ := decodeWordUint64(data, 3)
+			if len(lg.Topics) >= 3 {
+				paid[strings.TrimPrefix(strings.ToLower(lg.Topics[2]), "0x")] += deltaAmt
+			}
 			ev.Event = "ReceiptSettled"
 			ev.Category = "ledger"
 			ev.Severity = "ok"
@@ -297,7 +320,7 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Category = "ledger"
 			ev.Severity = "ok"
 			ev.Amount = amt
-			ev.Summary = fmt.Sprintf("过期锁仓匿名退回 +%d μCR（退回地址已隐藏）", amt)
+			ev.Summary = fmt.Sprintf("过期锁仓退回 +%d μCR（退回地址已隐藏）", amt)
 		case tUnused:
 			counts["grant_refunded"]++
 			amt, _ := decodeWordUint64(data, 0)
@@ -307,7 +330,17 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 			ev.Amount = amt
 			ev.Summary = fmt.Sprintf("未用盲券退回 +%d μCR", amt)
 		default:
-			continue
+			hash, err := parseHexBytes32(t0)
+			if err != nil {
+				continue
+			}
+			ev.Event = eventsByTopic[hash]
+			ev.Category = "ledger"
+			ev.Severity = "info"
+			ev.Summary = map[string]string{"Registered": "节点登记", "Staked": "锁定质押", "ExitRequested": "退出，等待解锁", "Released": "质押已解锁", "Collected": "收益转入节点账户", "Vote": "多签管理投票", "Committee": "固定管理与服务验证成员", "Verified": "两名验证者已签署"}[ev.Event]
+			if ev.Summary == "" {
+				continue
+			}
 		}
 		events = append(events, ev)
 	}
@@ -315,18 +348,18 @@ func ReadTreasuryAuditSnapshot(ctx context.Context, rpcURL, contractAddrHex stri
 		events = events[len(events)-60:]
 	}
 
-	sum := accts + reserve + locked + relays
+	sum := accts + reserve + locked + relays + staked
 	diff := int64(sum) - int64(issued)
 
 	return &TreasuryAuditSnapshot{
-		Source:          "evm-direct-rpc",
+		Paid: paid, Source: "evm-direct-rpc",
 		LatestBlock:     latestBlk,
 		ContractAddress: canonAddr,
 		AdminAddress:    adminAddr.Hex(),
 		VvaAddress:      vvaAddr.Hex(),
 		Paused:          paused,
 		Conservation: ConservationReport{
-			TotalDeposited:    issued,
+			Staked: staked, SumCheck: sum, TotalDeposited: issued,
 			AccountsTotal:     accts,
 			IssuerReserve:     reserve,
 			GrantLockedTotal:  locked,

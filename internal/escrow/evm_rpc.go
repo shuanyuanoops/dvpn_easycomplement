@@ -815,7 +815,8 @@ func NewEVMClient(rpcURL string, confirmations uint64) *EVMClient {
 	trimmed := strings.TrimSpace(rpcURL)
 	local := isLocalRPCURL(trimmed)
 	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		IdleConnTimeout: 10 * time.Second,
+		Proxy:           http.ProxyFromEnvironment,
 	}
 	initPoll := 500 * time.Millisecond
 	maxPoll := 8 * time.Second

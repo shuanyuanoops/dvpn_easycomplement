@@ -143,7 +143,7 @@ func (m *Manager) readBook(ctx context.Context, grants []*onionmeter.LinkGrant) 
 					rowsOK = false
 					break
 				}
-				v.blocked = paused
+				v.blocked = paused && !b.now.After(time.Unix(int64(r.ExpiresAt+r.SettlementGrace), 0))
 				v.paidPackets, v.lastDigest = r.PaidPackets, hex.EncodeToString(r.LastDigest[:])
 				v.locked, v.paidBytes, v.lastSeq = r.LockedBalance, r.PaidBytes, r.LastSeq
 				v.refunded, v.refundedAmount, v.dest = r.Refunded, r.RefundedAmount, r.RefundedTo.Hex()

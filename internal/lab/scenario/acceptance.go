@@ -99,7 +99,7 @@ func selectedRelayIDs(hops []runtimeview.HopSummary, idents map[string]DPRelayId
 			active = append(active, rid)
 		}
 	}
-	for _, id := range DefaultRelayIDs {
+	for _, id := range poolIDs(idents) {
 		if !selectedSet[id] {
 			unselected = append(unselected, id)
 		}
@@ -115,8 +115,19 @@ func (m *Manager) waitCounters(ctx context.Context, prev *flowBaseline, activeID
 	defer timer.Stop()
 	for {
 		b := m.counters()
-		if prev == nil && b.circ != "" && len(b.relays) == len(DefaultRelayIDs) {
-			return b, nil
+		if prev == nil && b.circ != "" {
+			// A fresh preset run also needs baseline counters on the idle relays.
+			ready := true
+			for _, group := range [][]string{DefaultRelayIDs, activeIDs} {
+				for _, id := range group {
+					if _, ok := b.relays[id]; !ok {
+						ready = false
+					}
+				}
+			}
+			if ready {
+				return b, nil
+			}
 		}
 		if prev != nil {
 			for id, old := range prev.relays {
@@ -499,7 +510,7 @@ func (m *Manager) checkRefund(ctx context.Context, rd *supervisor.RunDir, grants
 		return nil, err
 	}
 	cons := st.Conservation
-	if !cons.Conserved || cons.Overflow || cons.AuditError != "" || cons.TotalDeposited != seed || cons.SumCheck != seed || cons.GrantLockedTotal != 0 || cons.RelayBalanceTotal != stats.Paid || cons.IssuerReserve != uint64(m.transfer.Vouchers-len(grants))*m.transfer.Denomination || cons.AccountsTotal != seed-m.transfer.cost()+locked {
+	if !cons.Conserved || cons.Overflow || cons.AuditError != "" || cons.TotalDeposited != seed+cons.Staked || cons.SumCheck != seed+cons.Staked || cons.GrantLockedTotal != 0 || cons.RelayBalanceTotal != stats.Paid || cons.IssuerReserve != uint64(m.transfer.Vouchers-len(grants))*m.transfer.Denomination || cons.AccountsTotal != seed-m.transfer.cost()+locked {
 		return nil, errors.New("final credit conservation mismatch")
 	}
 	if m.transfer.streaming() {

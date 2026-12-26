@@ -121,6 +121,7 @@ func (s *Server) registerRoutes() {
 
 	// Independent Read-Only Auditor UI API (strictly auth.ScopeAuditor, ZERO write endpoints!).
 	s.mux.HandleFunc("/api/auditor/session", s.requireRole(auth.ScopeAuditor, false, s.handleSessionInfo))
+	s.mux.HandleFunc("/api/auditor/chain", s.requireRole(auth.ScopeAuditor, false, s.handleChain))
 	s.mux.HandleFunc("/api/auditor/state", s.requireRole(auth.ScopeAuditor, false, s.handleAuditorState))
 	s.mux.HandleFunc("/api/auditor/events", s.requireRole(auth.ScopeAuditor, false, s.handleRoleEvents))
 
@@ -261,6 +262,17 @@ func (s *Server) handleAuditorAsset(w http.ResponseWriter, r *http.Request) {
 		s.handleAuditorPage(w, r)
 		return
 	}
+	if rel == "chain" {
+		if !s.mgr.Auth().StrictAuth() {
+			_ = s.mgr.Auth().IssueRoleCookie(w, auth.ScopeAuditor)
+		}
+		serveEmbedFile(w, "auditor/chain.html", "text/html; charset=utf-8")
+		return
+	}
+	if rel == "chain.js" {
+		serveEmbedFile(w, "auditor/chain.js", "application/javascript")
+		return
+	}
 	if rel == "auditor.js" {
 		serveEmbedFile(w, "auditor/auditor.js", "application/javascript; charset=utf-8")
 		return
@@ -289,7 +301,7 @@ func (s *Server) handleRelayRoute(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/relay/relay-1", http.StatusFound)
 		return
 	}
-	if !isKnownRelay(relayID) {
+	if !s.mgr.knownRelay(relayID) {
 		http.NotFound(w, r)
 		return
 	}
@@ -804,7 +816,7 @@ func (s *Server) handleRelayAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	relayID := parts[0]
 	action := parts[1]
-	if !isKnownRelay(relayID) {
+	if !s.mgr.knownRelay(relayID) {
 		writeAPIError(w, http.StatusNotFound, "unknown relay_id")
 		return
 	}

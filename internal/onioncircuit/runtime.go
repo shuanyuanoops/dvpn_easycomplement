@@ -80,6 +80,7 @@ const (
 // circuitHop holds one relay's per-circuit state. A single RelayNode can hold
 // many concurrent circuitHops across different roles (hop 0, 1, or 2).
 type circuitHop struct {
+	directory                           *privroute.RelayDirectory
 	standby                             [3]standbySlot // up reverse, down forward, down reverse
 	streaming                           bool
 	streamFwd, streamRev, streamInstall sync.Mutex
@@ -149,6 +150,7 @@ type RelayStats struct {
 // circuit (Entry=0, Middle=1, Exit=2) and next hop come strictly from the
 // verified 2-of-3 AS-committee-signed HopTicket.
 type RelayNode struct {
+	LoadDirectory   func() (*privroute.RelayDirectory, error)
 	Label           string
 	Suite           *edwards25519.SuiteEd25519
 	PubDKG          *threshold.PublicDKG
@@ -177,6 +179,7 @@ type RelayNode struct {
 	batcher    *receiptBatcher
 
 	done             chan struct{}
+	startOnce        sync.Once
 	closeOnce        sync.Once
 	observedRoleMask atomic.Uint32
 
@@ -195,6 +198,16 @@ func NewRelayNode(label, listenAddr string, relayPriv []byte, pubDKG *threshold.
 // NewRelayNodeWithGuard starts a multi-circuit onion relay with an optional
 // persistent TicketReplayGuard.
 func NewRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *threshold.PublicDKG, onExit func(CircID, []byte), guard *privroute.TicketReplayGuard) (*RelayNode, error) {
+	r, err := BindRelayNodeWithGuard(label, listenAddr, relayPriv, pubDKG, onExit, guard)
+	if err == nil {
+		r.Start()
+	}
+	return r, err
+}
+
+// BindRelayNodeWithGuard leaves packet processing stopped so the CLI can
+// install the meter, signed directory source and callbacks before any probes.
+func BindRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *threshold.PublicDKG, onExit func(CircID, []byte), guard *privroute.TicketReplayGuard) (*RelayNode, error) {
 	if pubDKG == nil {
 		return nil, errors.New("onioncircuit: nil public DKG")
 	}
@@ -233,9 +246,14 @@ func NewRelayNodeWithGuard(label, listenAddr string, relayPriv []byte, pubDKG *t
 		grants:       make(map[string]*onionmeter.LinkGrant),
 		done:         make(chan struct{}),
 	}
-	go r.serve()
-	go r.gcLoop()
 	return r, nil
+}
+
+func (r *RelayNode) Start() {
+	r.startOnce.Do(func() {
+		go r.serve()
+		go r.gcLoop()
+	})
 }
 
 // Receipts returns a deterministic sorted snapshot of all dual-signed
@@ -830,7 +848,9 @@ func (r *RelayNode) serve() {
 			continue
 		}
 		pkt := append([]byte(nil), buf[:n]...)
-		r.handlePacket(pkt, remote)
+		if !r.probe(pkt, remote) {
+			r.handlePacket(pkt, remote)
+		}
 	}
 }
 
@@ -903,6 +923,21 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 		log.Printf("onion relay %s: reject CREATE: %v", r.Label, err)
 		return
 	}
+	var directory *privroute.RelayDirectory
+	if r.Meter != nil {
+		directory = r.Meter.Directory
+	}
+	if r.LoadDirectory != nil {
+		directory, err = r.LoadDirectory()
+		if err != nil || directory == nil || directory.Epoch != ticket.Epoch {
+			r.Stats.TicketsRejected.Add(1)
+			return
+		}
+		if _, ok := directory.Lookup(r.RelayPub); !ok {
+			r.Stats.TicketsRejected.Add(1)
+			return
+		}
+	}
 	var downAddr *net.UDPAddr
 	if ticket.Hop < privroute.HopExit {
 		downAddr, err = net.ResolveUDPAddr("udp", ticket.NextAddr)
@@ -923,7 +958,7 @@ func (r *RelayNode) handleCreate(raw []byte, remote *net.UDPAddr) {
 		}
 	}
 	stCtx, stCancel := context.WithCancel(context.Background())
-	st := &circuitHop{
+	st := &circuitHop{directory: directory,
 		streaming:     r.Meter != nil && r.Meter.StreamPolicy != "",
 		upCircID:      upCircID,
 		upAddr:        copyUDPAddr(remote),
@@ -1045,8 +1080,8 @@ func (r *RelayNode) handleDownstreamCreated(raw []byte) {
 	// mode (RequireEscrowBacked == true), relays NEVER issue unbacked local Grants;
 	// instead they wait for Client's onion-delivered CmdVoucherFund orders,
 	// redeem them anonymously at Escrow, and then confirm CmdLinkHello v3.
-	if r.Meter != nil && !r.Meter.RequireEscrowBacked && len(r.Meter.ReceiptPriv) == ed25519.PrivateKeySize && r.Meter.Directory != nil {
-		if desc, found := r.Meter.Directory.Lookup(st.nextPub); found && len(desc.ReceiptPub) == ed25519.PublicKeySize {
+	if r.Meter != nil && !r.Meter.RequireEscrowBacked && len(r.Meter.ReceiptPriv) == ed25519.PrivateKeySize && st.directory != nil {
+		if desc, found := st.directory.Lookup(st.nextPub); found && len(desc.ReceiptPub) == ed25519.PublicKeySize {
 			now := time.Now().UTC()
 			fwdGrant, revGrant, gerr := r.Meter.issueLinkGrants(st.epoch, downCircID, r.Meter.ReceiptPriv, desc.ReceiptPub, now)
 			if gerr == nil {
@@ -1277,7 +1312,7 @@ func (r *RelayNode) handleLinkHello(raw []byte) {
 	// reverse credit window. On hop 0, clients use fresh ephemeral keys.
 	peerStatus := ""
 	if st.hop > privroute.HopEntry {
-		desc, ok := directoryLookupReceiptPub(r.Meter.Directory, peerPub)
+		desc, ok := directoryLookupReceiptPub(st.directory, peerPub)
 		if !ok {
 			r.Stats.DroppedAuth.Add(1)
 			return

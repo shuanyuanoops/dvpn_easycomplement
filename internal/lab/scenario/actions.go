@@ -17,6 +17,9 @@ var (
 // freshLocked is shared by the UI and the authoritative operation guard.
 // A surviving snapshot is enough to reject reuse even without a live client.
 func (m *Manager) freshLocked() bool {
+	if u := m.demoUsers["alice"]; u != nil && u.External {
+		return false
+	}
 	if m.used || m.clientReserved || m.hasConnectedOnce || m.lastReport != nil || m.lastTraffic != nil || m.lastRefund != nil || len(m.lastSettleByRelay) > 0 {
 		return false
 	}

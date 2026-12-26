@@ -19,8 +19,8 @@ contract DVPNVoucherTreasury {
     // Constants & Types
     // -------------------------------------------------------------------------
 
-    string public constant SCOPE =
-        "dvpn-sim/scheme-a/virtual-test-credits/v1 (non-monetary test ledger; hybrid VVA trust model)";
+    function SCOPE() public pure virtual returns (string memory) { return
+        "dvpn-sim/scheme-a/virtual-test-credits/v1 (non-monetary test ledger; hybrid VVA trust model)"; }
 
     uint64 public constant MAX_SETTLEMENT_GRACE = 30 days;
 
@@ -241,24 +241,25 @@ contract DVPNVoucherTreasury {
     uint256 public totalIssuerReserve;
     uint256 public totalGrantLocked;
     uint256 public totalRelayBalance;
+    uint256 public totalStaked;
 
     mapping(address => uint256) public accounts;
     mapping(bytes16 => KeySet) private _keySets;
     mapping(bytes32 => MintBatch) private _mintBatches;
     mapping(bytes32 => NullifierRecord) private _nullifiers;
-    mapping(bytes32 => GrantRecord) private _grants;
+    mapping(bytes32 => GrantRecord) internal _grants;
     mapping(bytes32 => uint256) public relayBalances;
 
     // -------------------------------------------------------------------------
     // Modifiers
     // -------------------------------------------------------------------------
 
-    modifier onlyAdmin() {
+    modifier onlyAdmin() virtual {
         if (msg.sender != admin) revert UnauthorizedAdmin();
         _;
     }
 
-    modifier onlyVva() {
+    modifier onlyVva() virtual {
         if (msg.sender != vva) revert UnauthorizedVva();
         _;
     }
@@ -317,6 +318,10 @@ contract DVPNVoucherTreasury {
 
     /// @notice Credits non-monetary virtual test credits to `account`.
     function depositCredit(address account, uint256 amount) external onlyAdmin {
+        _deposit(account, amount);
+    }
+
+    function _deposit(address account, uint256 amount) internal {
         if (account == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
 
@@ -623,6 +628,10 @@ contract DVPNVoucherTreasury {
         bytes32 grantHash,
         address recipient
     ) external onlyVva whenNotPaused returns (uint64 refundedAmount) {
+        return _refund(grantHash, recipient);
+    }
+
+    function _refund(bytes32 grantHash, address recipient) internal returns (uint64 refundedAmount) {
         if (recipient == address(0)) revert ZeroAddress();
 
         GrantRecord storage g = _grants[grantHash];
@@ -762,7 +771,7 @@ contract DVPNVoucherTreasury {
         grantLockedTotal = totalGrantLocked;
         relayTotal = totalRelayBalance;
         conserved =
-            accountsTotal + reserveTotal + grantLockedTotal + relayTotal == issued;
+            accountsTotal + reserveTotal + grantLockedTotal + relayTotal + totalStaked == issued;
     }
 
     // -------------------------------------------------------------------------
@@ -799,7 +808,7 @@ contract DVPNVoucherTreasury {
             totalAccountsBalance +
                 totalIssuerReserve +
                 totalGrantLocked +
-                totalRelayBalance !=
+                totalRelayBalance + totalStaked !=
             totalIssued
         ) {
             revert ConservationViolated();

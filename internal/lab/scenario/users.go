@@ -70,6 +70,7 @@ func allAnvilDevSecretKeys() []string {
 
 // DemoUser is the strictly secret-free public profile of one local demo client user.
 type DemoUser struct {
+	External   bool   `json:"external,omitempty"`
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Account    string `json:"account"`
