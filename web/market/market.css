@@ -1,0 +1,556 @@
+/* Scoped refinements for /market — inherits design tokens from /static/styles.css */
+
+.m-container {
+  max-width: 1180px;
+}
+
+.m-panel-head {
+  padding: 15px 20px;
+}
+
+.m-panel-body {
+  padding: 20px;
+}
+
+.m-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.m-subhead {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-left: 4px;
+}
+
+/* Live Clock Pill */
+.m-clock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface-alt);
+  color: var(--text-soft);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.m-clock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+  flex-shrink: 0;
+}
+
+/* Strategy Config Grid — clean baseline alignment */
+.m-form-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+
+.m-form-grid {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.25fr) minmax(150px, 1fr) minmax(145px, 0.9fr) minmax(160px, 1fr) auto;
+  gap: 14px;
+  align-items: end;
+}
+
+.m-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.m-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+  white-space: nowrap;
+}
+
+.m-field select,
+.m-field input[type="number"] {
+  width: 100%;
+  height: 36px;
+  font-size: 13px;
+}
+
+.m-field input[type="number"] {
+  padding: 6px 11px;
+}
+
+.m-field select {
+  padding: 6px 32px 6px 11px;
+}
+
+.m-field .dvpn-select {
+  width: 100%;
+  display: flex;
+}
+
+.m-input-unit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-input-unit input {
+  min-width: 0;
+  flex: 1;
+}
+
+.m-unit-tag {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.m-check-box {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.m-check-box input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.m-apply-btn {
+  height: 36px;
+  padding: 0 18px;
+  white-space: nowrap;
+}
+
+.m-strategy-hint {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Strictly Balanced 4-Column / 2x2 KPI Strip (never 3+1 orphan row) */
+.m-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.m-kpi {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--surface-alt);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.m-kpi.highlight {
+  background: linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%);
+  border-color: #c7d2fe;
+}
+
+.m-kpi.highlight-ok {
+  background: linear-gradient(135deg, #ecfdf5 0%, #f0fdfa 100%);
+  border-color: var(--ok-border);
+}
+
+.m-kpi-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-kpi-val {
+  margin-top: 6px;
+  font-size: 20px;
+  font-weight: 800;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-kpi-sub {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Section Label Row */
+.m-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.m-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-soft);
+}
+
+.m-section-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Crisp 3-Hop Primary Route Topology */
+.m-hop-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+  margin-bottom: 12px;
+}
+
+.m-hop-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 12px 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.m-hop-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--accent);
+  border-radius: 9px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.m-hop-card.hop-entry  { border-top-color: #4f46e5; }
+.m-hop-card.hop-middle { border-top-color: #7c3aed; }
+.m-hop-card.hop-exit   { border-top-color: #0d9488; }
+
+.m-hop-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.m-hop-role {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.m-hop-price {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid #bfdbfe;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.m-hop-name {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.m-hop-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.m-hop-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.m-hop-stat-k {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.m-hop-stat-v {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.m-hop-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font-weight: 800;
+  font-size: 16px;
+}
+
+/* Backup Route Strip */
+.m-backup-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-soft);
+}
+
+.m-backup-bar.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-fg);
+}
+
+.m-backup-bar.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-fg);
+}
+
+.m-backup-hops {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.m-backup-meta {
+  font-size: 12px;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+/* Relay Action Split (Pricing + Fault Drills) */
+.m-action-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.m-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.m-action-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.m-action-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-soft);
+  white-space: nowrap;
+  padding-right: 4px;
+}
+
+.m-action-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.m-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.m-btn-group button {
+  height: 34px;
+  padding: 0 13px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Clean Non-Wrapping Tables */
+.m-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.m-table th {
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-alt);
+  padding: 10px 12px;
+}
+
+.m-table td {
+  padding: 10px 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.m-table td.m-wrap {
+  white-space: normal;
+  min-width: 240px;
+}
+
+.m-table tbody tr:hover {
+  background: #f8fafd;
+}
+
+.m-num {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.m-table th.m-num {
+  text-align: right;
+  font-family: var(--sans);
+}
+
+.m-node-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-as-tag {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--muted);
+  background: var(--neutral-bg);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+.m-nonce {
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+
+.m-score-hi  { color: var(--ok-fg); font-weight: 700; }
+.m-score-mid { color: var(--warn-fg); font-weight: 700; }
+.m-score-lo  { color: var(--err-fg); font-weight: 700; }
+
+.m-drawer {
+  margin-bottom: 0;
+}
+
+.m-drawer-outer {
+  margin-top: 2px;
+  margin-bottom: 18px;
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 1024px) {
+  .m-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .m-apply-btn {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+
+@media (max-width: 860px) {
+  .m-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .m-hop-grid {
+    grid-template-columns: 1fr;
+  }
+  .m-hop-arrow {
+    transform: rotate(90deg);
+    padding: 2px 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .m-kpi-grid,
+  .m-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

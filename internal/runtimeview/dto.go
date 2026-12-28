@@ -49,6 +49,7 @@ const (
 	EventReceiptBatchClosed         = "receipt.batch_closed"
 	EventSettlementCompleted        = "settlement.completed"
 	EventDestInboxUpdated           = "dest.inbox_updated"
+	EventMarketStateChanged         = "market.state_changed"
 	EventRuntimeError               = "runtime.error"
 )
 
@@ -58,6 +59,7 @@ const (
 	ScopeClient  = "client"
 	ScopeDest    = "dest"
 	ScopeAuditor = "auditor"
+	ScopeMarket  = "market"
 )
 
 // RelayScope returns the isolated event/auth scope for a single relay ID.

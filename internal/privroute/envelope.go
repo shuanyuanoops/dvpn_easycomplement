@@ -178,10 +178,14 @@ func (b *ClientRouteBundle) Validate() error {
 // SealRoute encrypts bundle exclusively to clientPub using ephemeral X25519
 // ECDH + AES-256-GCM with header-bound AAD.
 func SealRoute(clientPub []byte, bundle *ClientRouteBundle) (*EncryptedRouteEnvelope, error) {
+	return sealRouteAt(clientPub, bundle, 0)
+}
+
+func sealRouteAt(clientPub []byte, bundle *ClientRouteBundle, slot int) (*EncryptedRouteEnvelope, error) {
 	if err := bundle.Validate(); err != nil {
 		return nil, err
 	}
-	tag, err := LookupTag(bundle.DKGHash, bundle.Epoch, clientPub)
+	tag, err := LookupTagForSlot(bundle.DKGHash, bundle.Epoch, clientPub, slot)
 	if err != nil {
 		return nil, err
 	}
@@ -245,6 +249,10 @@ func OpenRoute(
 	dir *RelayDirectory,
 	now time.Time,
 ) (*ClientRouteBundle, error) {
+	return openRouteAt(clientPriv, env, suite, pubDKG, dir, now, 0)
+}
+
+func openRouteAt(clientPriv []byte, env *EncryptedRouteEnvelope, suite *edwards25519.SuiteEd25519, pubDKG *threshold.PublicDKG, dir *RelayDirectory, now time.Time, slot int) (*ClientRouteBundle, error) {
 	if env == nil {
 		return nil, errors.New("privroute: nil encrypted route envelope")
 	}
@@ -260,7 +268,7 @@ func OpenRoute(
 		return nil, fmt.Errorf("privroute: invalid client X25519 priv: %w", err)
 	}
 	clientPub := privKey.PublicKey().Bytes()
-	wantTag, err := LookupTag(env.DKGHash, env.Epoch, clientPub)
+	wantTag, err := LookupTagForSlot(env.DKGHash, env.Epoch, clientPub, slot)
 	if err != nil {
 		return nil, err
 	}

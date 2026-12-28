@@ -87,6 +87,7 @@ func setupMeteredThreeHopNet(t *testing.T, windowBytes, ackIntervalBytes, maxByt
 		t.Fatal(err)
 	}
 	for _, r := range relays {
+		r.node.mu.Lock()
 		r.node.Meter = &MeterConfig{
 			ReceiptPriv:  r.rcptPriv,
 			Directory:    dir,
@@ -100,6 +101,7 @@ func setupMeteredThreeHopNet(t *testing.T, windowBytes, ackIntervalBytes, maxByt
 			},
 			AckIntervalBytes: ackIntervalBytes,
 		}
+		r.node.mu.Unlock()
 	}
 	return d, dir, signer, relays
 }
@@ -446,11 +448,15 @@ func TestStageP4ThresholdDropAndBackpressureSignal(t *testing.T) {
 			midEnv = r
 		}
 	}
+	midEnv.node.mu.Lock()
 	midEnv.node.Meter.DisableAcks = true
+	midEnv.node.mu.Unlock()
+	entryEnv.node.mu.Lock()
 	entryEnv.node.Meter.QueueDepth = 8
 	entryEnv.node.Meter.SoftWatermarkPct = 50
 	entryEnv.node.Meter.DropWatermarkPct = 75
 	entryEnv.node.Meter.CreditWindow.BackpressureTimeout = 600 * time.Millisecond
+	entryEnv.node.mu.Unlock()
 
 	// Client starts with a large dynamic window (256 KiB .. 1 MiB) so Link-0 can
 	// fire a fast burst into Entry and visibly shrink when Entry signals backpressure.
